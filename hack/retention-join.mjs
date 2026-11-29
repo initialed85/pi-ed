@@ -33,7 +33,7 @@ const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it
 // 98b6af9c-8da1-408b-a84f-209aaafd9432, recorded 12:56:01Z). Buckets below are printed against both.
 const CROSSOVER = [
   ["<= 22 min (rooter: hot tier warm)", (g) => g <= 22],
-  ["22-35 min (rooter: live crossover bracket)", (g) => g > 22 && g <= 35],
+  ["22-35 min (rooter: live Sushi Bracket)", (g) => g > 22 && g <= 35],
   ["35-52.8 min (hot cold, SSD second life)", (g) => g > 35 && g <= 52.8],
   ["52.8-59.4 min (SSD hit to aged out)", (g) => g > 52.8 && g <= 59.4],
   ["> 59.4 min (aged out)", (g) => g > 59.4],
@@ -239,6 +239,7 @@ for (const [session, list] of bySession) {
     const sincePrev = (Date.parse(e.ts) - Date.parse(prev.ts)) / 60_000;
     const t = Date.parse(e.ts);
     const compactionBetween = comp.some((ms) => ms > Date.parse(prev.ts) && ms <= t);
+    const crossBoot = e.id.split("/")[0] !== prev.id.split("/")[0]; // rooter restarted between the two calls
     const h = hit(e);
     population.push({
       pod,
@@ -246,6 +247,7 @@ for (const [session, list] of bySession) {
       sincePrev,
       delta: prompt - (prev.prompt_tokens ?? 0),
       compactionBetween,
+      crossBoot,
       status: e.status,
       backend: e.backend,
       prompt,
@@ -258,8 +260,7 @@ for (const [session, list] of bySession) {
 
 const GAP_BUCKETS = [
   ["0-5 min", (g) => g < 5],
-  ["5-15 min", (g) => g >= 5 && g < 15],
-  ["15-30 min", (g) => g >= 15 && g < 30],
+  ["5-15 min", (g) => g >= 5 && g < 15],  ["15-30 min", (g) => g >= 15 && g < 30],
   ["30-47.7 min", (g) => g >= 30 && g < BAND.low],
   [`${BAND.low}-${BAND.high} min`, (g) => g >= BAND.low && g <= BAND.high],
   [`> ${BAND.high} min`, (g) => g > BAND.high],
@@ -337,7 +338,7 @@ for (const [name, fn] of CROSSOVER) {
 out.push("");
 out.push("Named sessions that held a large prefix past the band with no compaction between:");
 const survivors = population
-  .filter((p) => !p.compactionBetween && p.sincePrev > BAND.high && Number.isFinite(p.rate))
+  .filter((p) => !p.compactionBetween && !p.crossBoot && p.sincePrev > BAND.high && Number.isFinite(p.rate))
   .sort((a, b) => b.sincePrev - a.sincePrev)
   .slice(0, 12);
 for (const p of survivors) {
