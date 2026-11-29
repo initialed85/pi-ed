@@ -179,6 +179,16 @@ export interface WarmConfig {
    * falls past 30 minutes after the request started, so a catalogue declaring `promptCache.short: 1800` re-arms
    * every 1,620s and nothing larger can be scheduled at all. A bar wider than the interval would be a bar that
    * never fires, which is how this knob must not be written.
+   *
+   * Rooter's clean one-write-one-read rungs (2026-11-29, untouched, `promptCache.short: 1800`): **hit at 22.3 min**
+   * (`cached=57,135`, `prompt_ms=1,390`, hot tier), **miss at 35.1** (`computed=57,166`, `prompt_ms=127,825`,
+   * 447 tok/s, 132 s wall), with misses at 47.7 and 59.4 as well, and comparable queue pressure on either side of
+   * 47.7 versus 35.1 - so untouched survival at large prefix is a band, not a ceiling. That 22-35 band straddles the
+   * only window this fleet can ever ask in (27 to 30 minutes, from the two constants above), which is why the bar
+   * stays at 27 and is not lowered to a number that merely sounds safer: a bar below 27 minutes vetoes every
+   * decision Pi can emit, and an extension cannot dispatch a warm itself - `ExtensionContext` carries
+   * `modelRegistry` and `model`, not a models/stream API. Making a ~20-minute policy reachable needs a shorter
+   * `promptCache.short` in the catalogue (`1200` schedules the ask at 18 min), which is rooter's file, not this one.
    */
   maxIdleMs: number;
   /** How many of the session's most recent calls the median is taken over. */

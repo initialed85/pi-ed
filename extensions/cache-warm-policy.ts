@@ -46,10 +46,13 @@
  *     `promptCache.short` is therefore a re-arm interval, never a claim about how long a prefix lives, and
  *     `maxIdleMs` in `lib/cache-warm.ts` is set to that same 27-minute interval so the two move together. Rooter's
  *     probe on 2026-11-27 measured a 33,761-token prefix on sushi surviving to 56.7 min (read off SSD) and missing
- *     at 77.0 min, with age counted *from the last write* — so both 1,800 and 1,500 sit well inside real survival,
- *     and the choice between them is which tier the refresh reads back from, not whether it misses. The earlier
- *     ~99-minute figure in this file's history is retired: it was age-from-first-write, and the point that
- *     produced it was an entry 24.2 minutes old at its last write.
+ *     at 77.0 min, with age counted *from the last write*. Read it as a *touched* age: that leg read the entry more
+ *     than once, and rooter's clean 2026-11-29 rungs (one write, one read) put untouched survival at a 22–35 minute
+ *     band — hit 22.3, miss 35.1 — so 56.7 shows a recently-read entry surviving, not an untouched one. Both 1,800
+ *     and 1,500 still sit inside real survival at the ages Pi can ask at, so the choice between them is which tier
+ *     the refresh reads back from, not whether it misses. The earlier ~99-minute figure in this file's history is
+ *     retired: it was age-from-first-write, and the point that produced it was an entry 24.2 minutes old at its
+ *     last write.
  *   - Pi's idle `continuationProbability` is the constant 0.15, whose source comment reports that
  *     per-session estimates were not better than it. The rhythm here is logged next to that constant so
  *     the claim "busy sessions are the ones worth warming" is measured rather than assumed.
