@@ -94,9 +94,10 @@ having started 14:28:39–14:28:45Z:
 - 263 rooter route rows across the two sub-windows (246 × 200, 17 × 400 - and every 400 is our proxy's own
   probe rung `route=gen backend=sushi`, not an agent session).
 - Five sessions passed the ask deadline (`promptCache.short: 1800` → `delayMs` 1,620 s). Exactly one is clean:
-  `home-ops 01a1d5c1-8`, last route row 14:42:33Z, deadline 15:09:33Z, idle 3,075 s and still idle at read
-  time, `restartCount` 0 since its 14:28:43Z start, and its idle-compaction log holds only a `prune-report`
-  and a `skip` at 14:42:53 - no compaction.
+  `home-ops 01a1d5c1-8`: last route row 14:42:33Z, ask deadline 15:09:33Z, `restartCount` 0 since its
+  14:28:43Z start, idle-compaction log holds only a `prune-report` and a `skip` at 14:42:53 - no compaction -
+  and still idle at 17:46Z, i.e. 184 min (3 h 04 m) since its last request and 2 h 37 m past the deadline,
+  with nothing written.
 - The other four are confounded by a compaction before their deadline, so they are not evidence: pi-bot
   `01a1f966-8` (gap 2,424 s, compacted 14:50:00, deadline 15:13:27; a second gap of 7,126 s compacted
   15:41:27), slopyphus `01a1a6d9-b` (idle since 14:42:31, compacted 14:46:41, deadline 15:09:31), and pi-ed
@@ -105,9 +106,9 @@ having started 14:28:39–14:28:45Z:
   returns 0 across 24 pod workspaces, and every pod's own rows stamp `build b75c58b32a89`.
 
 So the fleet half is corroboration at n=1, and it is stated that way on purpose: one uncompacted, unrestarted
-session ran past its deadline and the log stayed empty. The instrumented traces above are what carry the
-mechanism; this only rules out the alternative explanation that our fleet has never been quiet long enough to
-be asked.
+session is now more than three hours past the point where an idle warm should have been asked, and the log
+stayed empty. The instrumented traces above are what carry the mechanism; this only rules out the alternative
+explanation that our fleet has never been quiet long enough to be asked.
 
 ## `streaming` is not a workaround
 
