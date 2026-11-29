@@ -324,10 +324,11 @@ describe("armDecision", () => {
 
   it("refuses a session that has already been silent longer than a refresh would have to cover", () => {
     // The sharpest bar, checked first: a warm protects the entry until the next call, and this session has gone
-    // 50 minutes without one against a 33-minute interval.
+    // 50 minutes without one against the 22-minute bar (the top of rooter's measured-resident side: resident at
+    // 18.7 and 22.3 minutes, gone by 30.9).
     const decision = armDecision([row({ computedTokens: 40000 })], WAKE_ONCE, cfg({ mode: "arm" }), "stop", HUMAN);
     expect(decision.action).toBe("stop");
-    expect(decision.reason).toContain("nothing has arrived for 50m, longer than the 27m a refresh would have to cover");
+    expect(decision.reason).toContain("nothing has arrived for 50m, longer than the 22m a refresh would have to cover");
     expect(decision.detail.sinceLastMs).toBe(3_000_000);
   });
 
@@ -830,7 +831,8 @@ describe("cache-warm-policy extension", () => {
     const pi = createFakePi();
     mod.default(pi as any);
     const branch = [
-      ...humanBranch(40, 25),
+      // Quiet enough to stay under the 22-minute idle bar, so the catalyst veto is what this test observes.
+      ...humanBranch(40, 12),
       { type: "custom_message", customType: "pi-team-room-wake", content: "a peer asked", timestamp: ago(4) },
     ];
     const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190", model: rooterModel, branch });

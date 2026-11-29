@@ -27,8 +27,8 @@
  *      when a warm would be wanted. The catalogue value therefore has to be a *re-arm interval* Pi can
  *      actually schedule, not a statement about how long a prefix lives: 2,000s is the largest number whose
  *      refresh (1,800s) merely touches the idle horizon, and it is measured from the request that started the
- *      run, so any elapsed time puts it past. `1,800` is the value that schedules a refresh 27 minutes out
- *      with headroom, and `maxIdleMs` below is set to that interval.
+ *      run, so any elapsed time puts it past. `1,800` scheduled a refresh 27 minutes out; rooter's ladder of
+ *      2026-11-29 moved the catalogue to `1200` (ask at 18 min), and `maxIdleMs` below tracks that decision.
  *   3. Upstream tested the busyness idea already, and their own comment on that constant says
  *      "per-session estimates were not better than this constant". A score only earns its complexity
  *      if it beats a flat 0.15, so the score is measured and logged, and the arm itself rests on
@@ -174,21 +174,24 @@ export interface WarmConfig {
    *
    * It is read against the interval a warm would run on: a refresh only protects the entry until the next call
    * arrives, so a session already silent for longer than that interval is a session the refresh would have
-   * protected nobody. The default is 27 minutes because that is what a refresh interval actually is on this
-   * fleet: Pi schedules the idle refresh at `min(short x 0.9, short - 10s)` and refuses a run whose next refresh
-   * falls past 30 minutes after the request started, so a catalogue declaring `promptCache.short: 1800` re-arms
-   * every 1,620s and nothing larger can be scheduled at all. A bar wider than the interval would be a bar that
-   * never fires, which is how this knob must not be written.
+   * protected nobody, so the bar has to sit between the age a warm is actually asked at and the age at which the
+   * entry it would protect is gone. Both ends are now measured.
    *
-   * Rooter's clean one-write-one-read rungs (2026-11-29, untouched, `promptCache.short: 1800`): **hit at 22.3 min**
-   * (`cached=57,135`, `prompt_ms=1,390`, hot tier), **miss at 35.1** (`computed=57,166`, `prompt_ms=127,825`,
-   * 447 tok/s, 132 s wall), with misses at 47.7 and 59.4 as well, and comparable queue pressure on either side of
-   * 47.7 versus 35.1 - so untouched survival at large prefix is a band, not a ceiling. That 22-35 band straddles the
-   * only window this fleet can ever ask in (27 to 30 minutes, from the two constants above), which is why the bar
-   * stays at 27 and is not lowered to a number that merely sounds safer: a bar below 27 minutes vetoes every
-   * decision Pi can emit, and an extension cannot dispatch a warm itself - `ExtensionContext` carries
-   * `modelRegistry` and `model`, not a models/stream API. Making a ~20-minute policy reachable needs a shorter
-   * `promptCache.short` in the catalogue (`1200` schedules the ask at 18 min), which is rooter's file, not this one.
+   * Ask side: Pi schedules the idle refresh at `min(short x 0.9, short - 10s)` from the request that opened the run,
+   * so a catalogue declaring `promptCache.short: 1800` asks at 27 minutes and `1200` asks at 18. Rooter's ladder of
+   * 2026-11-29 chose `1200` and published six clean one-write-one-read rungs on a 57,166-token prefix: **resident at
+   * 18.7 min** (`age_from_write=21.0 min`, `cached=57,135 computed=31`, hot tier) and **22.3** (`prompt_ms 1,390`),
+   * **gone by 30.9** (`cached=0 computed=57,166`, 132 s wall, 444.7 tok/s) and 35.1 - eviction, not a timer, and a
+   * touched entry died at 30.9 too. So 18 minutes is the only ask point inside the resident band, and the
+   * 27-to-30-minute window `1800` produced sits on the wrong side of the crossover: a coin flip between a ~1.2 s
+   * restore and a 132 s cold re-prefill for the same re-arm.
+   *
+   * 22 minutes therefore sits at the top of the measured-hit side: above the 18-minute ask with room for timer
+   * lateness, below the 27-minute ask that a `1800` catalogue still produces on any pod whose catalogue has not been
+   * updated, which this bar vetoes on purpose. Caveat carried from the same table: a 69.8-minute hit came off **SSD**
+   * rather than the hot prefix cache, so wall times either side of the crossover are not comparable on cached tokens
+   * alone. Earlier versions of this comment held 27 minutes (matching the ask interval when the catalogue said 1800)
+   * and argued against lowering it; that argument died with the `1200` decision, and this bar moves with it.
    */
   maxIdleMs: number;
   /** How many of the session's most recent calls the median is taken over. */
@@ -252,7 +255,7 @@ export const DEFAULT_WARM_CONFIG: WarmConfig = {
   logRetryMs: 120000,
   minSavedSeconds: 30,
   vetoCacheHitRate: 0.99,
-  maxIdleMs: 1_620_000,
+  maxIdleMs: 1_320_000,
   evidenceCalls: 8,
   evidenceWindowMs: 60 * 60_000,
   evidenceTimeoutMs: 1500,
