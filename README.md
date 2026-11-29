@@ -485,7 +485,10 @@ neither is the quiet window this section used to blame:
 
    So the fleet's zero decision rows are not a fleet that was too busy to ask: on the set of extensions every pod
    actually loads, the only kind of ask this design wants - an idle refresh after the run has settled - is the kind Pi
-   discards.
+   discards. Reproduce it with `hack/cache-warm-trace/trace.mjs` (copies the installed release to /tmp, adds logging
+   to `cache-warmer.js` and `sdk.js`, drives one `--mode rpc` prompt, prints the trace): `--packages '[]'` reaches
+   the ask, the default package set discards it. The question written for Pi's maintainer, with line numbers and
+   the same traces, is `hack/cache-warm-trace/UPSTREAM.md`.
 2. **`rooter/auto` declares no `cost`.** With no prices, `evaluateCacheWarming` returns `economicsAvailable=false`
    (`warmCost 0, missCost 0`) and Pi's own action is `stop` with reason `cache economics unavailable` - and this gate
    honours a Pi stop, since it exists to veto a warm and never to grant one Pi declined. Adding prices flips the

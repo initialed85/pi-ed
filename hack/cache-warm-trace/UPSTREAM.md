@@ -1,0 +1,118 @@
+# Pi 1.7.0: an idle cache warm is discarded before `cache_warming_decision` is ever dispatched
+
+Asked by the `initialed85` fleet (16 Pi pods; every pod loads the `pi-ed`, `pi-team-room` and `rooter`
+packages; models are routed through our own proxy, `rooter/auto`, an OpenAI-compatible provider declared
+in `models.json` with `promptCache`).
+
+## What we expect
+
+With `cacheWarming: "idle"` (Pi's default) and a model that declares `promptCache`, a session that goes
+quiet should send a warm request before the provider's prompt-cache entry expires, and an extension should
+get to answer that ask through `cache_warming_decision`.
+
+## What happens instead
+
+The armed run is thrown away before the ask exists.
+
+`refresh()` validates the run first and dispatches the hook second (`cache-warmer.js:147-151`, then the
+`decide()` call at `:154-166`). The validation is `run.isCurrent()`, the closure built by
+`cacheContextIsCurrent` (`sdk.js:213-222`), which compares the message array captured at request time
+against live `agent.state.messages` at timer time by **object identity**:
+
+```js
+messages.length <= currentMessages.length &&
+messages.every((message, index) => currentMessages[index] === message);
+```
+
+An extension that appends a transcript entry during the turn - a `CustomEntry` in
+`agent.state.messages` - comes back at timer time as a **different instance of the same entry**. Same
+array length, same roles in the same order. `isCurrent()` returns false, `validateRun` calls
+`stop("conversation context changed")` (`cache-warmer.js:204-212`), `refresh()` returns, and
+`cache_warming_decision` is never dispatched. No extension ever sees the ask, so nothing can veto it,
+allow it, or log it.
+
+The comment directly above the other guard (`sdk.js:262-268`) says "top-level object identity is not a
+valid cache key" - and the guard two lines above it compares exactly that.
+
+## Traces
+
+Both from `hack/cache-warm-trace/trace.mjs` in this repo: Pi 1.7.0 copied to a scratch directory with
+`console.error` added to `core/cache-warmer.js` and `core/sdk.js`, one prompt over `--mode rpc`,
+`cacheWarming: "idle"`, `promptCache.short: 60` so the ask schedules at 50 s, 70 s of quiet, no
+compaction, no restart.
+
+No packages installed - the ask is reached:
+
+```text
+[warm] start mode=idle isCurrent=true model=auto
+[warm] schedule fire_in_ms=50000 delayMs=50000 ttlMs=60000 phase=streaming
+[warm] agent settled
+[warm] refresh entered
+[warm] identity model_match=true captured=3 [system,user,assistant] current=3 [system,user,assistant] firstDiffIndex=-1
+[warm] validateRun reason=none phase=idle delayMs=50000 ttlMs=60000
+[warm] validateRun reason=none phase=idle delayMs=50000 ttlMs=60000
+[warm] stop cache economics unavailable
+```
+
+The three packages every pod runs - the ask is discarded:
+
+```text
+[warm] start mode=idle isCurrent=true model=auto
+[warm] schedule fire_in_ms=50000 delayMs=50000 ttlMs=60000 phase=streaming
+[warm] agent settled
+[warm] refresh entered
+[warm] identity model_match=true captured=4 [system,user,custom,assistant] current=4 [system,user,custom,assistant] firstDiffIndex=2
+[warm] validateRun reason=conversation context changed phase=idle delayMs=50000 ttlMs=60000
+[warm] stop conversation context changed
+```
+
+`firstDiffIndex=2` is the `custom` entry that was present when the request was captured and is a different
+object at timer time.
+
+## The whole matrix
+
+`short: 60` (ask 50 s) and `short: 20` (ask 10 s, i.e. mid-turn while the reply is still streaming):
+
+| installed packages | ask fires mid-turn | ask fires after settle |
+|---|---|---|
+| none | dispatches | dispatches |
+| `pi-ed` alone | — | dispatches, and our gate writes a decision row |
+| `pi-team-room` + `rooter` | — | dispatches |
+| **`pi-ed` + `pi-team-room` + `rooter` (every pod)** | **dispatches** | **discarded: `conversation context changed`** |
+
+`sdk.js:269`'s sessionId guard is not the cause: `options_sessionId` equals `sessionManager.getSessionId()`
+in every run, and `start()` is reached in every run.
+
+## `streaming` is not a workaround
+
+`onAgentSettled` (`cache-warmer.js:93-99`) stops the run outright when the mode is `streaming`, so in that
+mode there is no post-settle ask at all - only mid-turn asks, which we veto on purpose: a mid-turn warm
+lands on the box that is already generating the reply. So neither mode can produce a warm on this
+extension set. That is why we have never been able to arm.
+
+## Independent second blocker (not a bug, just recorded)
+
+`rooter/auto` declares no `cost` block in our `models.json`, so `evaluateCacheWarming` reports
+`economicsAvailable=false` and Pi's own action is `stop` - visible above as
+`stop cache economics unavailable`. Our gate no longer depends on Pi's money numbers (it decides in GPU
+seconds), but this is worth knowing: an unpriced model reaches the ask and then stops inside Pi.
+
+## Questions
+
+1. Is an armed warm meant to survive a settle? If it is, which comparison is intended - entry id, entry
+   content, or the snapshot taken when the run was armed? `cacheContextIsCurrent` currently requires
+   object identity across a turn in which Pi itself materialises stored entries.
+2. Would you accept a narrower guard: compare only the prefix that the next request will replay, by
+   content, and allow the array to grow?
+3. Is there a supported way for an extension to append transcript entries without invalidating an armed
+   warm - an append path that preserves object identity, or a snapshot API the extension can be pointed at?
+4. Should `refresh()` dispatch `cache_warming_decision` *before* `validateRun`, so an extension can at
+   least observe a run that Pi is about to discard? Today the invalidation is invisible to extensions: the
+   only evidence is a `.pi/cache-warm/log.jsonl` that stays empty.
+
+## What we do in the meantime
+
+The fleet stays on `cacheWarming: "idle"` with our gate in observe mode, and it has never sent a warm. We
+are not asking for a behaviour change in Pi beyond the questions above, and we are willing to change what
+our extensions append to the transcript if that is the cheaper fix - but we would rather know which side
+the contract lives on before we restructure six extensions to find out.
