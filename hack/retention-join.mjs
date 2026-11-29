@@ -22,16 +22,21 @@ const ROOT = join(import.meta.dirname, "..");
 const WORKSPACE = process.env.WORKSPACE_ROOT ?? "/workspace";
 const LARGE_PREFIX_TOKENS = 20_000; // "large prefix" for this read
 const MUTATION_TOKENS = 5_000; // a prompt_tokens jump this big counts as prefix mutation
-const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it; see the crossover table below for what rooter's own probe documents
+const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it
 // rooter/docs/sushi-prefix-lifetime-probe.md, "Where the crossover sits": hot tier warm at 18.7-22.3 min at lookup
 // (cold by 30.9), an SSD-backed re-read that still hits at 52.8 min on the same 57k prefix, and the same prefix
 // aged out at 59.4 min. Those are the boundaries the fleet actually has a measurement for.
+//
+// The request's 47.7 is a superseded figure and that is worth knowing before any bucket is read: the fleet graph
+// records "ladder tightened the large-prefix retention low end to 47.7 minutes" as valid 00:00Z -> 12:52:43Z
+// (id 0886408e-9b80-4fec-9fc9-420bf4c4239f, expired), and the live bracket is 22-35 min (id
+// 98b6af9c-8da1-408b-a84f-209aaafd9432, recorded 12:56:01Z). Buckets below are printed against both.
 const CROSSOVER = [
-  ["<= 20 min (rooter: hot tier warm)", (g) => g <= 20],
-  ["20-28.7 min (rooter: unmeasured edge)", (g) => g > 20 && g <= 28.7],
-  ["28.7-52.8 min (rooter: hot cold, SSD possible)", (g) => g > 28.7 && g <= 52.8],
-  ["52.8-59.4 min (rooter: SSD hit to hot-tier death)", (g) => g > 52.8 && g <= 59.4],
-  ["> 59.4 min (rooter: aged out)", (g) => g > 59.4],
+  ["<= 22 min (rooter: hot tier warm)", (g) => g <= 22],
+  ["22-35 min (rooter: live crossover bracket)", (g) => g > 22 && g <= 35],
+  ["35-52.8 min (hot cold, SSD second life)", (g) => g > 35 && g <= 52.8],
+  ["52.8-59.4 min (SSD hit to aged out)", (g) => g > 52.8 && g <= 59.4],
+  ["> 59.4 min (aged out)", (g) => g > 59.4],
 ];
 const BUCKETS = [
   ["< 15 min", (g) => g < 15],
@@ -313,7 +318,7 @@ for (const [name, fn] of GAP_BUCKETS) {
 }
 
 out.push("");
-out.push("Same population bucketed by rooter's documented crossover instead of the band the request gave:");
+out.push("Same population bucketed by rooter's live bracket instead of the superseded band the request quoted:");
 for (const [name, fn] of CROSSOVER) {
   const inBucket = population.filter((p) => fn(p.sincePrev));
   const a = agg(inBucket);
