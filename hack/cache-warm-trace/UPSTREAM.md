@@ -88,29 +88,53 @@ in every run, and `start()` is reached in every run.
 The traces above are a scratch pod. On the real fleet, sessions have been quiet long enough for the ask to be
 due, uncompacted and unrestarted the whole time, and produced no warm and no row.
 
-Measured 21:39Z 2026-11-29, all agent pods on image `ce6db76`, started 14:28:39–14:28:45Z with `restartCount` 0
-since. Request gaps come from `.pi/rooter-route/log.jsonl` (field `ts`), compaction from
-`.pi/idle-compaction/log.jsonl` (field `at`, `kind` - those rows stamp `at`, not `ts`, and a scan keyed on `ts`
-looks like "no compaction"). Ask deadline = last request + 1,620 s (`promptCache.short: 1800`, Pi's 0.9 factor).
+Measured 21:59:20Z 2026-11-29 with `hack/ask-window.mjs` (committed alongside this file), keyed to image
+`ce6db76`, all agent pods started 14:28:39–14:28:45Z with `restartCount` 0 since. Request gaps come from
+`.pi/rooter-route/log.jsonl` (field `ts`), compaction from `.pi/idle-compaction/log.jsonl` (field `at`, `kind` -
+those rows stamp `at`, not `ts`, and a scan keyed on `ts` looks like "no compaction").
 
-| session | quiet window | idle | ask due | past deadline | compaction inside the window | warm rows |
-|---|---|---|---|---|---|---|
-| `home-ops 01a1d5c1` | 14:42:33.924Z → 18:35:16.316Z | 232.7 min | 15:09:33Z | **205.7 min** at close | none - only `prune-report` + `skip` at 14:42:53Z | 0 |
-| `pi-ed 01a1a9b1` | 17:47:38Z → 19:47:17Z | 119.7 min | 18:14:38Z | **92.7 min** at close | none - `skip` at 17:44:57Z and 17:47:46Z | 0 |
-| `home-ops 01a1d5c1` | 19:36:24Z → still open | 122.6 min | 20:06:24Z | **92.6 min** and counting | none | 0 |
-| `pi-ed 01a1a9b1` | 20:00:14Z → still open | 99.0 min | 20:30:14Z | **69.0 min** and counting | none - `skip` at 20:00:24Z | 0 |
+Three clocks, all Pi's, all worth naming because a reader checking our arithmetic will want them. Line numbers
+below are against **1.7.0**, which is what every pod runs; the 1.5.0 build our repo pins has the same shape at
+different lines.
 
-**Two sessions, four idle periods past the 1,620 s deadline, zero warm, zero rows.** The two `compacted` rows
-for home-ops (18:57:36Z gate, 19:04:13Z and 19:33:13Z) are both after its first window closed, so they do not
-touch it; the `skip` reasons are idle-compaction declining to run ("context at 30-39% is under the 65% floor"),
-which is a compaction that did *not* happen.
+- `ttlMs = getPromptCacheTtlMs(model, options)` (`pi-ai/dist/cache-warming.js:26-33`) reads
+  `model.promptCache?.[retention]`. The fleet catalogue is `{"id":"auto","promptCache":{"short":1800}}` with **no
+  `long` tier**, so `ttlMs = 1_800_000`.
+- `getCacheWarmingDelayMs(1_800_000) = max(1, floor(min(ttl*0.9, ttl-10_000))) = ` **1,620 s - this is when the
+  ask fires** (`pi-ai/dist/cache-warming.js:17-22`).
+- `refreshDeadlineAt = nextWarmAt + floor((ttlMs - delayMs)/2)` = **+90 s** after that (`cache-warmer.js:138`),
+  and both guards fire *before* `decide()` (`:149-151`). So a timer that fires more than 90 seconds late is
+  dropped as `cache refresh deadline missed` (`:198-203`) - a second silent path to zero rows.
+- `CACHE_WARMING_MAX_IDLE_AGE_MS = 30 * 60_000` (`pi-ai/dist/cache-warming.js:8`, applied at `cache-warmer.js:102`
+  and `:139`) kills the run at **start + 1,800 s**. That is the run's death time, not the ask time: **the whole
+  ask window is 180 s wide, and only 90 s of it tolerates a late timer.**
+
+Route rows stamp a completed turn, so every anchor below is the end of a turn, not its start: each deadline sits
+late by that turn's duration (2-4 min on these). Conservative, never generous.
+
+| session | quiet window | idle | ask due | late-timer cutoff | run killed | past the ask deadline | compaction before the deadline | warm rows |
+|---|---|---|---|---|---|---|---|---|
+| `home-ops 01a1d5c1` | 14:42:33Z → 18:35:16Z | 232.7 min | 15:09:33Z | 15:11:03Z | 15:12:33Z | **205.7 min** at close | none - only `prune-report` + `skip` at 14:42:53Z | 0 |
+| `home-ops 01a1d5c1` | 19:36:24Z → still open | 142.9 min | 20:03:24Z | 20:04:54Z | 20:06:24Z | **115.9 min** and counting | none | 0 |
+| `pi-ed 01a1a9b1` | 17:47:38Z → 19:47:17Z | 119.6 min | 18:14:38Z | 18:16:08Z | 18:17:38Z | **92.6 min** at close | none - `skip` at 17:44:57Z and 17:47:46Z | 0 |
+| `pi-ed 01a1a9b1` | 20:00:14Z → 21:38:41Z | 98.5 min | 20:27:14Z | 20:28:44Z | 20:30:14Z | **71.5 min** at close | none - `skip` at 20:00:24Z | 0 |
+
+**Two sessions, four idle periods past the 1,620 s ask deadline, zero warm, zero rows.** In the sharpest of them
+the ask was due 27 minutes into a **3 h 53 m** idle stretch on a run that was neither compacted nor restarted, and
+nothing was written for another 205 minutes.
+
+The `compacted` rows on home-ops (18:57:36Z gate, 19:04:13Z and 19:33:13Z) are all after its first window closed,
+so they do not touch it; the `skip` reasons are idle-compaction declining to run ("context at 30-39% is under the
+65% floor"), which is a compaction that did *not* happen.
 
 Caveats, stated because they narrow what the fleet half can carry:
 
-- **Six of the ten windows screened since 14:33Z are confounded** - compacted before their deadline, so they
-  are not evidence: pi-bot `01a1f966-8` four times (14:50:00Z, 15:41:27Z, 17:51:16Z, 20:04:04Z), pi-ed once
-  (16:05:27Z), slopyphus `01a1a6d9-b` once (14:46:41Z). That is a property of how often these sessions compact,
-  not of the bug.
+- **Of the 23 request gaps longer than 3 minutes since 14:33Z, only 11 were long enough for an ask to be due** -
+  the other 12 ended before +1,620 s and are uninformative by construction. Of those 11, **7 are confounded** by
+  a compaction before their deadline: pi-bot `01a1f966-8` four times (14:50:00Z, 15:41:27Z, 17:51:16Z,
+  20:04:04Z), pi-ed once (16:05:27Z), slopyphus `01a1a6d9-b` once (14:46:41Z), rooter once (15:04:51Z). Leaving
+  four clean windows, which is what the table lists. That is a property of how often these sessions compact, not
+  of the bug.
 - **Our proxy was itself unavailable twice**: 18 route rows with `status 503` and no `route`/`backend`/model,
   in two ~5 s fleet-wide bursts - 09:48:31–36Z (mcbot, rooter, macker, home-ops, pi-ed) and 14:24:11–16Z
   (rooter, pi-bot, slopyphus, pi-ed). A warm refresh in those windows could not have landed anyway. Neither
@@ -119,12 +143,26 @@ Caveats, stated because they narrow what the fleet half can carry:
 - Decision rows written by our gate anywhere on the fleet: none. `find /workspace -maxdepth 3 -name cache-warm`
   returns 0 across 24 pod workspaces, and every pod's own rows stamp `build b75c58b32a89`.
 
-So the fleet half is corroboration at two subjects and four windows, and it is stated that way on purpose: two
-uncompacted, unrestarted sessions have each sat one and two hours past the point where an idle warm should have
-been asked, and both logs stayed empty. The instrumented traces above are what carry the mechanism; this only
-rules out the alternative explanation that our fleet has never been quiet long enough to be asked. It is not a
-measure of what a refresh would have achieved - the ask is never dispatched, and in two of these windows the
-proxy was down.
+So the fleet half is corroboration at two subjects and four windows, and it is stated that way on purpose. The
+instrumented traces above are what carry the mechanism; this only rules out the alternative explanation that our
+fleet has never been quiet long enough to be asked. It is not a measure of what a refresh would have achieved -
+the ask is never dispatched, and in two of these windows the proxy was down.
+
+## Two more silent paths to zero rows (found while checking our own arithmetic)
+
+Neither is the identity race. A maintainer who fixed only the race would still see nothing:
+
+1. **A late timer is dropped, not retried.** `schedule()` sets
+   `refreshDeadlineAt = nextWarmAt + floor((ttlMs - delayMs)/2)` = +90 s (`cache-warmer.js:138`), and `refresh()`
+   opens with `if (!this.validateRun(run)) return; if (this.refreshDeadlineMissed(run)) return;` (`:149-151`)
+   where `refreshDeadlineMissed` stops the run with `"cache refresh deadline missed"` (`:198-203`). Both are
+   checked again after the hook returns (`:168`). Under `short: 1800` the run's ceiling is `startedAt + 1,800 s`,
+   so there is no second attempt: 90 seconds of tolerance, then a 90-second gap to the 30-minute kill.
+2. **`PI_CACHE_RETENTION=long` would switch warming off here rather than slow it.** `getPromptCacheTtlMs` reads
+   `model.promptCache?.[retention]` (`pi-ai/dist/cache-warming.js:26-33`); our `auto` entry declares only `short`,
+   so the lookup is `undefined` and `start()` stops with `"cache lifetime unavailable"` (`cache-warmer.js:67-72`)
+   before a timer exists. If long retention is offered as the answer to a cache that decays too fast, on this
+   catalogue it is a downgrade to nothing, not a slower warm.
 
 ## `streaming` is not a workaround
 
