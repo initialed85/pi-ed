@@ -83,6 +83,30 @@ object at timer time.
 `sdk.js:269`'s sessionId guard is not the cause: `options_sessionId` equals `sessionManager.getSessionId()`
 in every run, and `start()` is reached in every run.
 
+## The fleet half of the evidence
+
+The traces above are a scratch pod. On the real fleet, three sessions were quiet long enough for the ask to
+be due and produced no warm and no row. Window `2026-11-29T14:33:00Z → 15:33:49Z` (60.8 min), taken from a
+hand-run audit by pi-bot at 15:32:53–15:33:49Z, keyed to image `ce6db76` / digest `75ca03ef`, home-ops
+`65a8dcf`, all 16 agent pods plus the front having started 14:28:39–14:28:45Z:
+
+- 5 sessions across 4 pods made rooter-bound requests: 198 route rows (188 × 200, 10 × 400 - and all ten
+  400s are our proxy's own probe rungs `route=gen backend=sushi`, not agent sessions).
+- Three sessions passed the ask deadline (`promptCache.short: 1800` → `delayMs` 1,620 s) while their process
+  stayed alive:
+  - `pi-bot 01a1f966-8`: 14:46:27 → 15:26:51 = 2,423 s quiet, deadline passed at 15:13:27Z.
+  - `slopyphus 01a1a6d9-b`: idle 3,077 s, still idle at read time, deadline 15:09:31Z.
+  - `home-ops 01a1d5c1-8`: idle 3,075 s, still idle at read time, deadline 15:09:33Z.
+- Control held on all three: `restartCount` 0 since their 14:28:4x start (0 on all 17 pods) and no
+  `compact`/`compacted` event inside the window. The only in-window compactions were on two other pods,
+  which wrote no route row in the window.
+- Decision rows written by our gate in that window: none. `find /workspace -maxdepth 3 -name cache-warm`
+  returns 0 across 24 pod workspaces.
+
+Three deadlines passed inside live, unrestarted, uncompacted sessions and nothing appeared. That does not
+prove the mechanism by itself - the instrumented traces above do - but it rules out the alternative
+explanation that this fleet has simply never been quiet long enough to be asked.
+
 ## `streaming` is not a workaround
 
 `onAgentSettled` (`cache-warmer.js:93-99`) stops the run outright when the mode is `streaming`, so in that
