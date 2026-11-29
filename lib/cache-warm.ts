@@ -434,6 +434,8 @@ export interface ArmDecision {
      * produce: how often Ed's rule would have mattered, without spending a GPU second to find out.
      */
     catalystVetoed?: boolean;
+    /** True when a request of this session was still generating at decision time. Warms belong to the quiet window. */
+    agentActive?: boolean;
     medianComputedTokens?: number;
     lastComputedTokens?: number;
     lastCacheHitRate?: number;
@@ -553,7 +555,7 @@ function gateDecision(
   rhythm: SessionRhythm,
   cfg: WarmConfig,
   piAction: "warm" | "stop",
-  session: { compacting: boolean; catalyst?: CatalystRead },
+  session: { compacting: boolean; catalyst?: CatalystRead; active?: boolean },
 ): ArmDecision {
   const recent = evidence.slice(-cfg.evidenceCalls);
   const detail: ArmDecision["detail"] = {
@@ -561,6 +563,7 @@ function gateDecision(
     compacting: session.compacting,
     catalyst: session.catalyst?.catalyst ?? "unknown",
     catalystBasis: session.catalyst?.basis ?? "not supplied to the gate",
+    agentActive: session.active === true,
     evidenceCalls: recent.length,
     humanArrivalsPerHour: Math.round(rhythm.humanArrivalsPerHour * 100) / 100,
     medianGapMs: rhythm.medianGapMs === undefined ? undefined : Math.round(rhythm.medianGapMs / 100) * 100,
@@ -577,6 +580,15 @@ function gateDecision(
   // not depend on which of the two extensions Pi happened to load first.
   if (session.compacting) {
     return stop(`${base}; a summarisation is in flight, so a refresh would replay the pre-compaction prompt onto a busy box`);
+  }
+
+  // A warm sent while a turn is live is a second request queued on the box that is already generating this one.
+  // It buys nothing (the turn's own call rewrites the prefix it would have protected) and it is precisely the
+  // slot contention rooter has said it cannot price. Note what this implies for configuration: Pi's default
+  // `cacheWarming: "streaming"` asks for a refresh only mid-turn, so this rule warms nothing until the setting
+  // becomes `idle` - which is the intent, not an accident.
+  if (session.active) {
+    return stop(`${base}; the agent is mid-turn, so a refresh would queue onto the box already generating this one`);
   }
 
   // Checked before the recompute evidence, because it is the sharper of the two questions. A warm protects the
@@ -669,7 +681,7 @@ export function armDecision(
   rhythm: SessionRhythm,
   cfg: WarmConfig,
   piAction: "warm" | "stop",
-  session: { compacting: boolean; catalyst?: CatalystRead } = { compacting: false },
+  session: { compacting: boolean; catalyst?: CatalystRead; active?: boolean } = { compacting: false },
 ): ArmDecision {
   const gate = gateDecision(evidence, rhythm, cfg, piAction, session);
   if (cfg.mode === "arm") return gate;

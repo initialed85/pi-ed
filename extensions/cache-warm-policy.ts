@@ -425,7 +425,11 @@ export default function extension(pi: ExtensionAPI): void {
     } catch (error) {
       catalyst = { catalyst: "unknown", basis: `catalyst read failed: ${error instanceof Error ? error.name : String(error)}` };
     }
-    const decision = armDecision(evidence.rows, rhythm, cfg, event.action, { compacting, catalyst });
+    // `continuationProbability >= 1` is Pi's own statement that the run is still streaming; `isIdle()` is the
+    // session's. Either one being mid-turn is enough to veto, so a warm never lands on a box that is already
+    // generating this session's request.
+    const active = !ctx.isIdle() || event.continuationProbability >= 1;
+    const decision = armDecision(evidence.rows, rhythm, cfg, event.action, { compacting, catalyst, active });
     // Pi sends a warm it has just been approved for down the same provider path as a human turn, with nothing on
     // the request telling them apart. Say it here, where the approval is actually made, so the request can be
     // labelled at the header hook; a veto retracts the claim instead of leaving an older one standing.

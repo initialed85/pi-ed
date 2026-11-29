@@ -499,7 +499,11 @@ rows for this session (`GET /rooter/events?key=h:<first 10 chars of the Pi sessi
 own arrival rhythm off the branch, and the **catalyst** of the newest entry that opened a request. It arms only when
 the catalyst is human-shaped, nothing has been idle past `maxIdleMs`, median recompute clears
 `minRecomputeTokens`, `humanArrivalsPerHour` clears `minArrivalsPerHour` (1/h), and the last call was not already a
-cache read. Three corrections are carried in the code, from review and from measurement:
+cache read, and the session is idle at decision time (`ctx.isIdle()` false, or Pi's `continuationProbability >= 1`,
+veto it). The idle requirement is the deliberate consequence of the paragraph above: a refresh sent mid-turn queues
+onto the box already generating this session's request, and the turn's own call rewrites the prefix that refresh
+would have protected, so under `cacheWarming: "streaming"` this gate arms nothing. Warming the fleet therefore needs
+the setting flipped to `idle`, not just a priced model. Three corrections are carried in the code, from review and from measurement:
 
 - a *high* cache hit rate is not a precondition, it is a **veto**. A session reading 99% of its prompt from cache is
   a session a refresh cannot help, and it is the fleet's normal state: this session's 148 calls in 139 minutes

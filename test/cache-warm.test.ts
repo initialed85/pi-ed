@@ -623,6 +623,76 @@ describe("cache-warm-policy extension", () => {
     delete process.env.CACHE_WARM_MODE;
   });
 
+  it("refuses to warm while this session's own request is still generating", async () => {
+    // Pi's default mode asks for a refresh mid-turn only. A warm sent then is a second request on the box that
+    // is already generating this session's turn, and the turn's own call rewrites the prefix it would protect.
+    process.env.CACHE_WARM_MODE = "arm";
+    stubFetch(() => ({
+      ok: true,
+      body: {
+        events: [
+          { ts: ago(10), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.52, status: 200 },
+          { ts: ago(5), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 44000, prompt_tokens_computed: 24000, cache_hit_rate: 0.45, status: 200 },
+        ],
+      },
+    }));
+    const mod = await load();
+    const pi = createFakePi();
+    mod.default(pi as any);
+    const ctx = createContext({
+      cwd,
+      sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0",
+      model: rooterModel,
+      branch: humanBranch(50, 30, 10),
+      idle: false,
+    });
+    const [result] = await pi.emit("cache_warming_decision", {
+      type: "cache_warming_decision",
+      warmCost: 0.0041,
+      missCost: 0.0219,
+      continuationProbability: 0.15,
+      action: "warm",
+    }, ctx.context);
+
+    expect(result).toEqual({ action: "stop" });
+    const [record] = await readLog();
+    expect(record.reason).toContain("the agent is mid-turn");
+    expect(record.evidence.agentActive).toBe(true);
+    delete process.env.CACHE_WARM_MODE;
+  });
+
+  it("reads Pi's own streaming phase as mid-turn as well, so the default mode arms nothing", async () => {
+    // `continuationProbability` is 1 exactly when the warmer is in its streaming phase, which is all `cacheWarming:
+    // "streaming"` ever produces. A session that happens to report idle must not arm on that either.
+    process.env.CACHE_WARM_MODE = "arm";
+    stubFetch(() => ({
+      ok: true,
+      body: {
+        events: [
+          { ts: ago(10), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.52, status: 200 },
+          { ts: ago(5), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 44000, prompt_tokens_computed: 24000, cache_hit_rate: 0.45, status: 200 },
+        ],
+      },
+    }));
+    const mod = await load();
+    const pi = createFakePi();
+    mod.default(pi as any);
+    const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(50, 30, 10) });
+    const [result] = await pi.emit("cache_warming_decision", {
+      type: "cache_warming_decision",
+      warmCost: 0.0041,
+      missCost: 0.0219,
+      continuationProbability: 1,
+      action: "warm",
+    }, ctx.context);
+
+    expect(result).toEqual({ action: "stop" });
+    const [record] = await readLog();
+    expect(record.reason).toContain("the agent is mid-turn");
+    expect(record.phase).toBe("streaming");
+    delete process.env.CACHE_WARM_MODE;
+  });
+
   it("refuses to arm a warm when the turn that opened the run came from a peer, and still writes the row", async () => {
     // Ed's case, in arm mode, on evidence that clears every other bar: the prefix at the end of this run is the
     // one a peer's one-off question was built on, and the session goes back to dormant after it answers.
