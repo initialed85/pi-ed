@@ -85,30 +85,46 @@ in every run, and `start()` is reached in every run.
 
 ## The fleet half of the evidence
 
-The traces above are a scratch pod. On the real fleet, one session was quiet long enough for the ask to be
-due, was neither compacted nor restarted in the meantime, and produced no warm and no row. Window
-`2026-11-29T14:33:00Z → 17:38:45Z`, from a hand-run audit by pi-bot (measured 15:32:53–15:33:49Z, re-run at
-17:41Z), keyed to image `ce6db76` / digest `75ca03ef`, home-ops `65a8dcf`, all 16 agent pods plus the front
-having started 14:28:39–14:28:45Z:
+The traces above are a scratch pod. On the real fleet, sessions have been quiet long enough for the ask to be
+due, uncompacted and unrestarted the whole time, and produced no warm and no row.
 
-- 263 rooter route rows across the two sub-windows (246 × 200, 17 × 400 - and every 400 is our proxy's own
-  probe rung `route=gen backend=sushi`, not an agent session).
-- Five sessions passed the ask deadline (`promptCache.short: 1800` → `delayMs` 1,620 s). Exactly one is clean:
-  `home-ops 01a1d5c1-8`: last route row 14:42:33Z, ask deadline 15:09:33Z, `restartCount` 0 since its
-  14:28:43Z start, idle-compaction log holds only a `prune-report` and a `skip` at 14:42:53 - no compaction -
-  and still idle at 17:46Z, i.e. 184 min (3 h 04 m) since its last request and 2 h 37 m past the deadline,
-  with nothing written.
-- The other four are confounded by a compaction before their deadline, so they are not evidence: pi-bot
-  `01a1f966-8` (gap 2,424 s, compacted 14:50:00, deadline 15:13:27; a second gap of 7,126 s compacted
-  15:41:27), slopyphus `01a1a6d9-b` (idle since 14:42:31, compacted 14:46:41, deadline 15:09:31), and pi-ed
-  `01a1a9b1-…` (idle 5,923 s since 16:00:57, compacted 16:05:27).
+Measured 21:39Z 2026-11-29, all agent pods on image `ce6db76`, started 14:28:39–14:28:45Z with `restartCount` 0
+since. Request gaps come from `.pi/rooter-route/log.jsonl` (field `ts`), compaction from
+`.pi/idle-compaction/log.jsonl` (field `at`, `kind` - those rows stamp `at`, not `ts`, and a scan keyed on `ts`
+looks like "no compaction"). Ask deadline = last request + 1,620 s (`promptCache.short: 1800`, Pi's 0.9 factor).
+
+| session | quiet window | idle | ask due | past deadline | compaction inside the window | warm rows |
+|---|---|---|---|---|---|---|
+| `home-ops 01a1d5c1` | 14:42:33.924Z → 18:35:16.316Z | 232.7 min | 15:09:33Z | **205.7 min** at close | none - only `prune-report` + `skip` at 14:42:53Z | 0 |
+| `pi-ed 01a1a9b1` | 17:47:38Z → 19:47:17Z | 119.7 min | 18:14:38Z | **92.7 min** at close | none - `skip` at 17:44:57Z and 17:47:46Z | 0 |
+| `home-ops 01a1d5c1` | 19:36:24Z → still open | 122.6 min | 20:06:24Z | **92.6 min** and counting | none | 0 |
+| `pi-ed 01a1a9b1` | 20:00:14Z → still open | 99.0 min | 20:30:14Z | **69.0 min** and counting | none - `skip` at 20:00:24Z | 0 |
+
+**Two sessions, four idle periods past the 1,620 s deadline, zero warm, zero rows.** The two `compacted` rows
+for home-ops (18:57:36Z gate, 19:04:13Z and 19:33:13Z) are both after its first window closed, so they do not
+touch it; the `skip` reasons are idle-compaction declining to run ("context at 30-39% is under the 65% floor"),
+which is a compaction that did *not* happen.
+
+Caveats, stated because they narrow what the fleet half can carry:
+
+- **Six of the ten windows screened since 14:33Z are confounded** - compacted before their deadline, so they
+  are not evidence: pi-bot `01a1f966-8` four times (14:50:00Z, 15:41:27Z, 17:51:16Z, 20:04:04Z), pi-ed once
+  (16:05:27Z), slopyphus `01a1a6d9-b` once (14:46:41Z). That is a property of how often these sessions compact,
+  not of the bug.
+- **Our proxy was itself unavailable twice**: 18 route rows with `status 503` and no `route`/`backend`/model,
+  in two ~5 s fleet-wide bursts - 09:48:31–36Z (mcbot, rooter, macker, home-ops, pi-ed) and 14:24:11–16Z
+  (rooter, pi-bot, slopyphus, pi-ed). A warm refresh in those windows could not have landed anyway. Neither
+  clean window overlaps either burst. Every `400` in the same period (28) is our proxy's own probe rung
+  `route=gen backend=sushi`, not an agent session.
 - Decision rows written by our gate anywhere on the fleet: none. `find /workspace -maxdepth 3 -name cache-warm`
   returns 0 across 24 pod workspaces, and every pod's own rows stamp `build b75c58b32a89`.
 
-So the fleet half is corroboration at n=1, and it is stated that way on purpose: one uncompacted, unrestarted
-session is now more than three hours past the point where an idle warm should have been asked, and the log
-stayed empty. The instrumented traces above are what carry the mechanism; this only rules out the alternative
-explanation that our fleet has never been quiet long enough to be asked.
+So the fleet half is corroboration at two subjects and four windows, and it is stated that way on purpose: two
+uncompacted, unrestarted sessions have each sat one and two hours past the point where an idle warm should have
+been asked, and both logs stayed empty. The instrumented traces above are what carry the mechanism; this only
+rules out the alternative explanation that our fleet has never been quiet long enough to be asked. It is not a
+measure of what a refresh would have achieved - the ask is never dispatched, and in two of these windows the
+proxy was down.
 
 ## `streaming` is not a workaround
 
@@ -143,3 +159,9 @@ The fleet stays on `cacheWarming: "idle"` with our gate in observe mode, and it 
 are not asking for a behaviour change in Pi beyond the questions above, and we are willing to change what
 our extensions append to the transcript if that is the cheaper fix - but we would rather know which side
 the contract lives on before we restructure six extensions to find out.
+
+One thing we found in our own package while writing this, so it is not mistaken for a fourth Pi defect: our
+gate names the catalyst of the newest transcript entry that opened a request, and `pi-team-room` appends a
+`pi-team-room-pulse` entry in the same second as a human turn, so a person's turn reads as `peer`. That is a
+bug in our read and we are fixing it. It does not affect anything above - under this defect the ask is never
+dispatched, so no catalyst read is ever consulted.
