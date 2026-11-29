@@ -100,7 +100,9 @@ const EXPECTED: Record<string, Surface> = {
     // (runner.js `emitCacheWarmingDecision`), and idle-compaction also answers it - with `stop` only while a
     // summarisation is in flight. So this file watches the same compaction events and holds the veto itself:
     // a warm must not depend on which of the two Pi loaded first.
-    events: ["session_before_compact", "session_compact", "session_compact_failed", "cache_warming_decision"],
+    // It also stamps `X-Turn-Catalyst` on the way out, which is a provider event and not a session one, and clears
+    // its own warm approval when a real turn starts.
+    events: ["agent_start", "before_provider_headers", "session_before_compact", "session_compact", "session_compact_failed", "cache_warming_decision"],
     tools: [],
     commands: ["cache-warm"],
     flags: [],
@@ -439,6 +441,11 @@ describe("extensions directory", () => {
           // The provider-facing events. They are the only place a client can see response headers, and
           // the only honest way to time a call and hear which model a stream actually used.
           "before_provider_request",
+          // Verified against the installed pi rather than assumed: typed as its own overload in
+          // dist/core/extensions/types.d.ts (`headers: ProviderHeaders`) and dispatched from sdk.js, where
+          // `transformHeaders` hands the composed request headers to `emitBeforeProviderHeaders` for every request
+          // built through `buildRequestOptions` - including the one the cache warmer reuses.
+          "before_provider_headers",
           "after_provider_response",
           "provider_stream_event",
         ]);

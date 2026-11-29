@@ -32,6 +32,13 @@
  * on a row is the count of how often this rule alone would have stopped a spend, which is what observe mode exists
  * to produce.
  *
+ * The same catalyst also goes out on the wire, as `X-Turn-Catalyst`, on requests bound for rooter. Rooter started
+ * recording it on 2026-11-29 and cannot derive it — a POST looks identical whether a person, a peer, a schedule or a
+ * cache refresh put it there — so the caller that knows has to say. This file is the only one that can answer the
+ * harder half of that question: Pi dispatches a warm it approved down the same path as a turn, reusing the very
+ * options that carry the header hook, so the request leaving is only still distinguishable from the code that
+ * approved it. That is why the stamp lives here and not in the telemetry extension.
+ *
  * Two ceilings Pi imposes, recorded here because they decide what the catalogue may say:
  *
  *   - A refresh is scheduled at `min(short × 0.9, short − 10s)`, timed from the request that opened the run, and
@@ -68,6 +75,7 @@ import {
   type CallEvidence,
   type Catalyst,
   type CatalystRead,
+  type RhythmEntry,
   type WarmConfig,
 } from "../lib/cache-warm.ts";
 
@@ -281,12 +289,68 @@ async function logDecision(ctx: ExtensionContext, record: LoggedDecision, cfg: R
   }
 }
 
+/**
+ * The label rooter asked callers to send: what opened the turn this request belongs to.
+ *
+ * Rooter records it verbatim and cannot derive it (`docs/usage-attribution.md`, rooter `d0cd9ce`), and without it a
+ * rooter event row says nothing about whether a prefix was kept warm for a person or for a scheduled job.
+ */
+const HEADER_CATALYST = "X-Turn-Catalyst";
+/** Requests bound for rooter only. `strata` and `sushi` are direct providers in the fleet catalogue, and a header
+ *  describing our turn shape is rooter's business, not theirs. */
+const ROOTER_PROVIDER = "rooter";
+/** A warm is dispatched within milliseconds of being approved, so this window only has to cover the dispatch, not
+ *  the response. It is not a lease: an approval that never dispatched is cleared by the next decision or turn. */
+const WARM_STAMP_WINDOW_MS = 10_000;
+
+/**
+ * What this request out of the session is, as far as the header hook can still tell.
+ *
+ * An approval we just made outranks everything else, because nothing else can still tell a warm from a turn. After
+ * that it is the catalyst of the newest request-opening entry, with `unknown` dropped rather than sent: an
+ * unattributable turn (a harness nudge, a scheduled job) is exactly the case where nobody has claimed the prefix,
+ * and rooter omits an absent catalyst instead of inventing one.
+ */
+function catalystStamp(ctx: ExtensionContext, warmApprovedAt: number | undefined, nowMs = Date.now()): string | null {
+  if (warmApprovedAt !== undefined && nowMs - warmApprovedAt <= WARM_STAMP_WINDOW_MS) return "warm";
+  try {
+    const read = latestRequestCatalyst(ctx.sessionManager.getBranch() as unknown as RhythmEntry[]);
+    return read.catalyst === "unknown" ? null : read.catalyst;
+  } catch {
+    return null;
+  }
+}
+
 /** The last decision this process made, for `/cache-warm`. */
 let lastDecision: LoggedDecision | undefined;
 /** A summarisation in flight on this session, whoever asked for it. See `armDecision`. */
 let compacting = false;
 
 export default function extension(pi: ExtensionAPI): void {
+  /** When this session was last approved to warm, or `undefined`. Closure state, not module state: a warm decision
+   *  belongs to one session, and two sessions sharing a process must not label each other's requests. */
+  let warmApprovedAt: number | undefined;
+
+  // Pi dispatches a warm it has just approved down the same provider path as a human turn - same prefix, same
+  // header hook (sdk.js wires `transformHeaders` into the very options the warmer reuses), nothing on the request
+  // saying which it is. This extension is the only one that knows whether the request leaving is a refresh it
+  // approved, so the catalyst label rooter asked for is written here and nowhere else.
+  pi.on("before_provider_headers", (event, ctx) => {
+    if (ctx.model?.provider !== ROOTER_PROVIDER) return;
+    const label = catalystStamp(ctx, warmApprovedAt);
+    if (!label) return;
+    // Stamped once per approval: Pi dispatches the warm it approved milliseconds after deciding, so the first
+    // request to ask after an approval is that warm. A later request in the same turn is a turn.
+    if (label === "warm") warmApprovedAt = undefined;
+    event.headers[HEADER_CATALYST] = label;
+  });
+
+  pi.on("agent_start", () => {
+    // A real turn is starting. Whatever warm this session was approved for has either gone out or been overtaken,
+    // and a stale approval must not label a human request as a refresh.
+    warmApprovedAt = undefined;
+  });
+
   pi.on("session_before_compact", () => {
     compacting = true;
   });
@@ -314,6 +378,10 @@ export default function extension(pi: ExtensionAPI): void {
       catalyst = { catalyst: "unknown", basis: `catalyst read failed: ${error instanceof Error ? error.name : String(error)}` };
     }
     const decision = armDecision(evidence.rows, rhythm, cfg, event.action, { compacting, catalyst });
+    // Pi sends a warm it has just been approved for down the same provider path as a human turn, with nothing on
+    // the request telling them apart. Say it here, where the approval is actually made, so the request can be
+    // labelled at the header hook; a veto retracts the claim instead of leaving an older one standing.
+    warmApprovedAt = decision.action === "warm" ? nowMs : undefined;
     const record: LoggedDecision = {
       at: new Date(nowMs).toISOString(),
       session: ctx.sessionManager.getSessionName?.() || ctx.sessionManager.getSessionId(),

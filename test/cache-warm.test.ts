@@ -870,4 +870,116 @@ describe("cache-warm-policy extension", () => {
     const notice = ctx.ui.notifications.at(-1)?.message ?? "";
     expect(notice).toContain("log problem: 1 write(s) failed (no write inside 2000ms) and 1 decision(s) were not written while a wedged write was outstanding");
   });
+
+  describe("the catalyst label stamped on the way out", () => {
+    // Rooter cannot tell a human turn from a scheduled job or a cache refresh by looking at the request, and it
+    // asked callers to say (`docs/usage-attribution.md`, rooter `d0cd9ce`). This extension is the only one that can
+    // answer both halves of the question, so it writes `X-Turn-Catalyst` and nobody else does.
+    const openedBy = (text: string): unknown[] => [
+      { type: "message", message: { role: "user", content: [{ type: "text", text }] }, timestamp: ago(1) },
+    ];
+
+    async function stampFor(branch: unknown[], model: unknown = rooterModel): Promise<string | null> {
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c", model, branch });
+      const headers: Record<string, string | null> = { authorization: "Bearer kept-by-pi" };
+      await pi.emit("before_provider_headers", { type: "before_provider_headers", headers }, ctx.context);
+      // An extension that clobbers a provider's own headers is the failure mode worth asserting against.
+      expect(headers.authorization).toBe("Bearer kept-by-pi");
+      return headers["X-Turn-Catalyst"] ?? null;
+    }
+
+    it("names a terminal turn, a chat turn and a peer turn, and says nothing about one it cannot attribute", async () => {
+      expect(await stampFor(openedBy("ship it"))).toBe("terminal");
+      expect(await stampFor(openedBy("[pi-chat:ab12cd] hello"))).toBe("chat");
+      expect(await stampFor([{ type: "custom_message", customType: "pi-team-room-wake", timestamp: ago(1), content: "ask" }])).toBe("peer");
+      expect(await stampFor(openedBy("(auto-resume) This session stopped and was resumed."))).toBeNull();
+      expect(await stampFor([])).toBeNull();
+    });
+
+    it("leaves a request that is not bound for rooter exactly as it found it", async () => {
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({
+        cwd,
+        sessionId: "01a1a9b1-795c",
+        model: { provider: "openai", id: "gpt-5.6-luna", maxTokens: 32000 },
+        branch: openedBy("ship it"),
+      });
+      const headers: Record<string, string | null> = { "X-Turn-Catalyst": "pre-set" };
+      await pi.emit("before_provider_headers", { type: "before_provider_headers", headers }, ctx.context);
+      expect(headers).toEqual({ "X-Turn-Catalyst": "pre-set" });
+    });
+
+    it("labels the request a warm approval produced as a warm, and the request after it as the turn again", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(10), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.52, status: 200 },
+            { ts: ago(5), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 44000, prompt_tokens_computed: 24000, cache_hit_rate: 0.45, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(50, 30, 10) });
+      const [decision] = await pi.emit("cache_warming_decision", {
+        type: "cache_warming_decision",
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "stop",
+      }, ctx.context);
+      expect(decision).toEqual({ action: "warm" });
+
+      // Pi dispatches the warm it was just approved for before anything else asks, so the first request out after
+      // an approval is the warm and the second one is a turn.
+      const warm: Record<string, string | null> = {};
+      await pi.emit("before_provider_headers", { type: "before_provider_headers", headers: warm }, ctx.context);
+      expect(warm["X-Turn-Catalyst"]).toBe("warm");
+
+      const turn: Record<string, string | null> = {};
+      await pi.emit("before_provider_headers", { type: "before_provider_headers", headers: turn }, ctx.context);
+      expect(turn["X-Turn-Catalyst"]).toBe("terminal");
+      delete process.env.CACHE_WARM_MODE;
+    });
+
+    it("drops the warm label when a real turn starts, so an approval that never dispatched cannot follow it", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(10), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.52, status: 200 },
+            { ts: ago(5), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 44000, prompt_tokens_computed: 24000, cache_hit_rate: 0.45, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(50, 30, 10) });
+      const [decision] = await pi.emit("cache_warming_decision", {
+        type: "cache_warming_decision",
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "stop",
+      }, ctx.context);
+      expect(decision).toEqual({ action: "warm" });
+
+      // Pi can approve a warm and then not send it (its own deadline), and the next thing to send is a person.
+      await pi.emit("agent_start", { type: "agent_start" }, ctx.context);
+      const headers: Record<string, string | null> = {};
+      await pi.emit("before_provider_headers", { type: "before_provider_headers", headers }, ctx.context);
+      expect(headers["X-Turn-Catalyst"]).toBe("terminal");
+      delete process.env.CACHE_WARM_MODE;
+    });
+  });
 });
