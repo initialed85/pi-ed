@@ -85,27 +85,29 @@ in every run, and `start()` is reached in every run.
 
 ## The fleet half of the evidence
 
-The traces above are a scratch pod. On the real fleet, three sessions were quiet long enough for the ask to
-be due and produced no warm and no row. Window `2026-11-29T14:33:00Z → 15:33:49Z` (60.8 min), taken from a
-hand-run audit by pi-bot at 15:32:53–15:33:49Z, keyed to image `ce6db76` / digest `75ca03ef`, home-ops
-`65a8dcf`, all 16 agent pods plus the front having started 14:28:39–14:28:45Z:
+The traces above are a scratch pod. On the real fleet, one session was quiet long enough for the ask to be
+due, was neither compacted nor restarted in the meantime, and produced no warm and no row. Window
+`2026-11-29T14:33:00Z → 17:38:45Z`, from a hand-run audit by pi-bot (measured 15:32:53–15:33:49Z, re-run at
+17:41Z), keyed to image `ce6db76` / digest `75ca03ef`, home-ops `65a8dcf`, all 16 agent pods plus the front
+having started 14:28:39–14:28:45Z:
 
-- 5 sessions across 4 pods made rooter-bound requests: 198 route rows (188 × 200, 10 × 400 - and all ten
-  400s are our proxy's own probe rungs `route=gen backend=sushi`, not agent sessions).
-- Three sessions passed the ask deadline (`promptCache.short: 1800` → `delayMs` 1,620 s) while their process
-  stayed alive:
-  - `pi-bot 01a1f966-8`: 14:46:27 → 15:26:51 = 2,423 s quiet, deadline passed at 15:13:27Z.
-  - `slopyphus 01a1a6d9-b`: idle 3,077 s, still idle at read time, deadline 15:09:31Z.
-  - `home-ops 01a1d5c1-8`: idle 3,075 s, still idle at read time, deadline 15:09:33Z.
-- Control held on all three: `restartCount` 0 since their 14:28:4x start (0 on all 17 pods) and no
-  `compact`/`compacted` event inside the window. The only in-window compactions were on two other pods,
-  which wrote no route row in the window.
-- Decision rows written by our gate in that window: none. `find /workspace -maxdepth 3 -name cache-warm`
-  returns 0 across 24 pod workspaces.
+- 263 rooter route rows across the two sub-windows (246 × 200, 17 × 400 - and every 400 is our proxy's own
+  probe rung `route=gen backend=sushi`, not an agent session).
+- Five sessions passed the ask deadline (`promptCache.short: 1800` → `delayMs` 1,620 s). Exactly one is clean:
+  `home-ops 01a1d5c1-8`, last route row 14:42:33Z, deadline 15:09:33Z, idle 3,075 s and still idle at read
+  time, `restartCount` 0 since its 14:28:43Z start, and its idle-compaction log holds only a `prune-report`
+  and a `skip` at 14:42:53 - no compaction.
+- The other four are confounded by a compaction before their deadline, so they are not evidence: pi-bot
+  `01a1f966-8` (gap 2,424 s, compacted 14:50:00, deadline 15:13:27; a second gap of 7,126 s compacted
+  15:41:27), slopyphus `01a1a6d9-b` (idle since 14:42:31, compacted 14:46:41, deadline 15:09:31), and pi-ed
+  `01a1a9b1-…` (idle 5,923 s since 16:00:57, compacted 16:05:27).
+- Decision rows written by our gate anywhere on the fleet: none. `find /workspace -maxdepth 3 -name cache-warm`
+  returns 0 across 24 pod workspaces, and every pod's own rows stamp `build b75c58b32a89`.
 
-Three deadlines passed inside live, unrestarted, uncompacted sessions and nothing appeared. That does not
-prove the mechanism by itself - the instrumented traces above do - but it rules out the alternative
-explanation that this fleet has simply never been quiet long enough to be asked.
+So the fleet half is corroboration at n=1, and it is stated that way on purpose: one uncompacted, unrestarted
+session ran past its deadline and the log stayed empty. The instrumented traces above are what carry the
+mechanism; this only rules out the alternative explanation that our fleet has never been quiet long enough to
+be asked.
 
 ## `streaming` is not a workaround
 
