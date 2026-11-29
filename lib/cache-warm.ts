@@ -256,6 +256,13 @@ export interface CallEvidence {
   promptTokens: number;
   /** Tokens the runner actually evaluated: prompt minus the cached prefix it reused. */
   computedTokens: number;
+  /**
+   * Where that figure came from. `rooter` means the runner published it; `derived` means this file subtracted
+   * `cached_tokens` from `prompt_tokens`, which is what strata leaves available. It is recorded because a derived
+   * number has no measured `prefill_ms` behind it, and the gate prices differently when it is measuring versus
+   * when it is estimating.
+   */
+  computedSource?: "rooter" | "derived";
   cacheHitRate?: number;
   /** Rooter's own measured time to make that prompt available, milliseconds. */
   prefillMs?: number;
@@ -436,6 +443,8 @@ export interface ArmDecision {
     catalystVetoed?: boolean;
     /** True when a request of this session was still generating at decision time. Warms belong to the quiet window. */
     agentActive?: boolean;
+    /** Whether the recompute figures were published by the runner or subtracted here: `rooter`, `derived` or `mixed`. */
+    evidenceAccounting?: "rooter" | "derived" | "mixed";
     medianComputedTokens?: number;
     lastComputedTokens?: number;
     lastCacheHitRate?: number;
@@ -466,6 +475,13 @@ function numberOrUndefined(value: unknown): number | undefined {
  * Non-generation rows (`kind` other than "gen") and rows with no token accounting are dropped: rooter
  * also logs health probes and proxied calls that never touched a prompt, and a median over those reads
  * as a session that never recomputes anything.
+ *
+ * Measured 2026-11-29 on `.pi/telemetry/events.jsonl` (726 rows): the accounting fields are not uniform across
+ * backends. Of 217 sushi rows, 208 carry `prompt_tokens_computed`, `prefill_ms` and `cache_hit_rate`; of 509
+ * strata rows, none carry any of those three, but 507 carry `cached_tokens`. Dropping the strata shape made a
+ * session that made 509 calls read as a session that made none, so the recompute is derived there instead.
+ * A strata session therefore has no measured prefill time and is priced from the rate table, which is stated
+ * in the decision row rather than hidden behind a number that looks measured.
  */
 export function parseCallEvents(body: unknown, key: string, nowMs: number, cfg: WarmConfig): CallEvidence[] {
   const rows = Array.isArray(body)
@@ -479,8 +495,15 @@ export function parseCallEvents(body: unknown, key: string, nowMs: number, cfg: 
     if (row.key !== key) continue;
     if (typeof row.kind === "string" && row.kind !== "gen") continue;
     const promptTokens = numberOrUndefined(row.prompt_tokens);
-    const computedTokens = numberOrUndefined(row.prompt_tokens_computed);
-    if (promptTokens === undefined || computedTokens === undefined) continue;
+    if (promptTokens === undefined) continue;
+    const cachedTokens = numberOrUndefined(row.cached_tokens);
+    let computedTokens = numberOrUndefined(row.prompt_tokens_computed);
+    let computedSource: CallEvidence["computedSource"] = "rooter";
+    if (computedTokens === undefined && cachedTokens !== undefined) {
+      computedTokens = Math.max(0, promptTokens - cachedTokens);
+      computedSource = "derived";
+    }
+    if (computedTokens === undefined) continue;
     const stamp: unknown = typeof row.ts === "string" ? Date.parse(row.ts) : row.ts;
     const atMs = typeof stamp === "number" && Number.isFinite(stamp) ? stamp : undefined;
     if (atMs === undefined) continue;
@@ -491,7 +514,10 @@ export function parseCallEvents(body: unknown, key: string, nowMs: number, cfg: 
       model: typeof row.model === "string" ? row.model : undefined,
       promptTokens,
       computedTokens,
-      cacheHitRate: numberOrUndefined(row.cache_hit_rate),
+      computedSource,
+      cacheHitRate:
+        numberOrUndefined(row.cache_hit_rate) ??
+        (cachedTokens !== undefined && promptTokens > 0 ? cachedTokens / promptTokens : undefined),
       prefillMs: numberOrUndefined(row.prefill_ms),
       aborted: row.aborted === true || numberOrUndefined(row.status) === 499,
     });
@@ -605,6 +631,8 @@ function gateDecision(
 
   const last = recent[recent.length - 1] as CallEvidence;
   const medians = median(recent.map((row) => row.computedTokens)) as number;
+  const sources = new Set(recent.map((row) => row.computedSource ?? "rooter"));
+  detail.evidenceAccounting = sources.size > 1 ? "mixed" : (sources.values().next().value as "rooter" | "derived");
   detail.medianComputedTokens = Math.round(medians);
   detail.lastComputedTokens = last.computedTokens;
   detail.lastCacheHitRate = last.cacheHitRate;

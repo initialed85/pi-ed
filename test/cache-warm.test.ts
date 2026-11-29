@@ -693,6 +693,44 @@ describe("cache-warm-policy extension", () => {
     delete process.env.CACHE_WARM_MODE;
   });
 
+  it("derives the recompute from cached_tokens when a backend publishes no accounting", async () => {
+    // Measured on the fleet harvest 2026-11-29: 208 of 217 sushi rows carry prompt_tokens_computed, prefill_ms and
+    // cache_hit_rate; no strata row carries any of them, but 507 of 509 carry cached_tokens. Before this rule a
+    // session that had made 509 strata calls read to the gate as a session that had made none.
+    process.env.CACHE_WARM_MODE = "arm";
+    stubFetch(() => ({
+      ok: true,
+      body: {
+        events: [
+          { ts: ago(12), kind: "gen", key: "h:01a1a9b1-7", backend: "strata", prompt_tokens: 120000, cached_tokens: 20000, status: 200 },
+          { ts: ago(6), kind: "gen", key: "h:01a1a9b1-7", backend: "strata", prompt_tokens: 110000, cached_tokens: 15000, status: 200 },
+        ],
+      },
+    }));
+    const mod = await load();
+    const pi = createFakePi();
+    mod.default(pi as any);
+    const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(50, 30, 10) });
+    const [result] = await pi.emit("cache_warming_decision", {
+      type: "cache_warming_decision",
+      warmCost: 0.0041,
+      missCost: 0.0219,
+      continuationProbability: 0.15,
+      action: "warm",
+    }, ctx.context);
+
+    expect(result).toEqual({ action: "warm" });
+    const [record] = await readLog();
+    expect(record.evidence.evidenceAccounting).toBe("derived");
+    expect(record.evidence.medianComputedTokens).toBe(97500);
+    expect(record.evidence.lastCacheHitRate).toBeCloseTo(15000 / 110000, 4);
+    // No strata row carries prefill_ms, so the cost avoided is priced from the rate table, not measured, and the
+    // decision row has to say which one it is.
+    expect(record.evidence.coldSource).toBe("rate table");
+    expect(record.reason).toContain("strata's measured 2147 tok/s");
+    delete process.env.CACHE_WARM_MODE;
+  });
+
   it("refuses to arm a warm when the turn that opened the run came from a peer, and still writes the row", async () => {
     // Ed's case, in arm mode, on evidence that clears every other bar: the prefix at the end of this run is the
     // one a peer's one-off question was built on, and the session goes back to dormant after it answers.

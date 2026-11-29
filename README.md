@@ -500,7 +500,12 @@ own arrival rhythm off the branch, and the **catalyst** of the newest entry that
 the catalyst is human-shaped, nothing has been idle past `maxIdleMs`, median recompute clears
 `minRecomputeTokens`, `humanArrivalsPerHour` clears `minArrivalsPerHour` (1/h), and the last call was not already a
 cache read, and the session is idle at decision time (`ctx.isIdle()` false, or Pi's `continuationProbability >= 1`,
-veto it). The idle requirement is the deliberate consequence of the paragraph above: a refresh sent mid-turn queues
+veto it). The evidence fields are not uniform across backends, measured on 726 harvested rows: 208 of 217 sushi rows
+carry `prompt_tokens_computed`, `prefill_ms` and `cache_hit_rate`, while no strata row carries any of those three and
+507 of 509 carry `cached_tokens` instead. So the recompute is derived there as prompt minus cached and priced from the
+rate table, and the decision row records `evidenceAccounting:"derived"` rather than presenting an estimate as a
+measurement. Dropping the strata shape instead was a real defect: a session that had made 509 strata calls read to
+the gate as a session that had made none. The idle requirement is the deliberate consequence of the paragraph above: a refresh sent mid-turn queues
 onto the box already generating this session's request, and the turn's own call rewrites the prefix that refresh
 would have protected, so under `cacheWarming: "streaming"` this gate arms nothing. Warming the fleet therefore needs
 the setting flipped to `idle`, not just a priced model. Three corrections are carried in the code, from review and from measurement:
