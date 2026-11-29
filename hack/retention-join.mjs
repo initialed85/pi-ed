@@ -25,22 +25,21 @@ const ROOT = join(import.meta.dirname, "..");
 const WORKSPACE = process.env.WORKSPACE_ROOT ?? "/workspace";
 const LARGE_PREFIX_TOKENS = 20_000; // "large prefix" for this read
 const MUTATION_TOKENS = 5_000; // a prompt_tokens jump this big counts as prefix mutation
-const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it - see the note under CROSSOVER
+const BAND = { low: 52.8, high: 59.4 }; // rooter's published sushi bracket: SSD hit at 52.8, aged out at 59.4
 // rooter/docs/sushi-prefix-lifetime-probe.md, "Where the crossover sits": hot tier warm at 18.7-22.3 min at lookup
 // (cold by 30.9), an SSD-backed re-read that still hits at 52.8 min on the same 57k prefix, and the same prefix
 // aged out at 59.4 min. Those are the boundaries the fleet actually has a measurement for.
 //
-// Where 47.7 came from, because it was used as a band boundary before anyone checked: pi-bot reports it is their
-// own median first_content_ms of cold calls, 47.7 SECONDS, quoted 30 minutes before it reappeared as 47.7 MINUTES
-// in a retention band. grep '47.7' /workspace/rooter/docs/ returns nothing. The fleet graph carried "ladder
-// tightened the large-prefix retention low end to 47.7 minutes" as valid 00:00Z -> 12:52:43Z (id
-// 0886408e-9b80-4fec-9fc9-420bf4c4239f, closed) and the live statement is a 22-35 min crossover bracket (id
-// 98b6af9c-8da1-408b-a84f-209aaafd9432, recorded 12:56:01Z). Which bracket gets published is rooter's call - it is
-// their probe. Buckets are printed against both so the 47.7 row is readable as what it is: a bucket boundary,
-// not a measured rung.
+// 47.7 used to be the low end here and is gone, because it was never a measurement. pi-bot traced it: their own
+// median first_content_ms of cold calls, 47.7 SECONDS, quoted 30 minutes before it reappeared as 47.7 MINUTES at the
+// bottom of a retention band. `grep 47.7 /workspace/rooter/docs/` returns nothing. A unit slip travelled into a
+// scheduled read's brief, then into a graph edge ("ladder tightened the large-prefix retention low end to 47.7
+// minutes", valid 00:00Z -> 12:52:43Z, id 0886408e-9b80-4fec-9fc9-420bf4c4239f, closed) and then into a bucket
+// boundary nobody questioned. The live bracket in the graph is 22-35 min (id 98b6af9c-8da1-408b-a84f-209aaafd9432,
+// recorded 12:56:01Z); which one gets published is rooter's call, so the second table below is printed against both.
 const CROSSOVER = [
   ["<= 22 min (rooter: hot tier warm)", (g) => g <= 22],
-  ["22-35 min (rooter: live Sushi Bracket)", (g) => g > 22 && g <= 35],
+  ["22-35 min (graph: live Sushi Bracket)", (g) => g > 22 && g <= 35],
   ["35-52.8 min (hot cold, SSD second life)", (g) => g > 35 && g <= 52.8],
   ["52.8-59.4 min (SSD hit to aged out)", (g) => g > 52.8 && g <= 59.4],
   ["> 59.4 min (aged out)", (g) => g > 59.4],
@@ -48,8 +47,8 @@ const CROSSOVER = [
 const BUCKETS = [
   ["< 15 min", (g) => g < 15],
   ["15-30 min", (g) => g >= 15 && g < 30],
-  ["30-47.7 min (under the band)", (g) => g >= 30 && g < BAND.low],
-  [`47.7-59.4 min (the band)`, (g) => g >= BAND.low && g <= BAND.high],
+  [`30-${BAND.low} min (hot cold, SSD second life)`, (g) => g >= 30 && g < BAND.low],
+  [`${BAND.low}-${BAND.high} min (the bracket)`, (g) => g >= BAND.low && g <= BAND.high],
   ["> 59.4 min (past the band)", (g) => g > BAND.high],
 ];
 
@@ -173,7 +172,7 @@ for (const [name, fn] of BUCKETS) {
   const bucket = large.filter((j) => fn(j.gap));
   const a = agg(bucket);
   out.push(
-    `  ${name.padEnd(30)} n ${String(a.n).padStart(3)}  mean hit ${fmt(a.meanRate)}  <50% hits ${String(a.misses).padStart(2)}` +
+    `  ${name.padEnd(38)} n ${String(a.n).padStart(3)}  mean hit ${fmt(a.meanRate)}  <50% hits ${String(a.misses).padStart(2)}` +
       `  status ${JSON.stringify(a.statuses)}`,
   );
 }
@@ -272,8 +271,9 @@ for (const [session, list] of bySession) {
 
 const GAP_BUCKETS = [
   ["0-5 min", (g) => g < 5],
-  ["5-15 min", (g) => g >= 5 && g < 15],  ["15-30 min", (g) => g >= 15 && g < 30],
-  ["30-47.7 min", (g) => g >= 30 && g < BAND.low],
+  ["5-15 min", (g) => g >= 5 && g < 15],
+  ["15-30 min", (g) => g >= 15 && g < 30],
+  [`30-${BAND.low} min`, (g) => g >= 30 && g < BAND.low],
   [`${BAND.low}-${BAND.high} min`, (g) => g >= BAND.low && g <= BAND.high],
   [`> ${BAND.high} min`, (g) => g > BAND.high],
 ];
