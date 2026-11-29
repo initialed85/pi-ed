@@ -38,6 +38,10 @@ const EXPECTED_EXTENSIONS = [
   "loop-guard.ts",
   "plan.ts",
   "queue-reload.ts",
+  // The only reader of rooter's response headers in the fleet. It is in the load path because the cache evidence is
+  // otherwise unreadable: a backend decision, a spill or a rebind is visible in a header Pi receives and the
+  // transcript does not keep, so without this file a cache observation cannot be joined to a session at all.
+  "rooter-route.ts",
   "schedule.ts",
   "searxng.ts",
   "session-commands.ts",

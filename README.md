@@ -56,7 +56,7 @@ class registries.
 
 ## The extensions
 
-Sixteen of them live in `extensions/` and are what `pi install git:github.com/initialed85/pi-ed` loads. One more,
+Seventeen of them live in `extensions/` and are what `pi install git:github.com/initialed85/pi-ed` loads. One more,
 `memory.ts`, is in **`parked/`**: compiled, tested and swept against the live store, but outside the directory Pi
 discovers, so no session is given its tools. Ed turned Postgres memory off on 2026-11-10 to make a graph memory door
 the fleet's only memory; `parked/README.md` keeps the measurements taken while that call was being made, and how to
