@@ -469,13 +469,23 @@ second, and it decides in GPU units.
 It has sent nothing, and the reason is now measured instead of inferred. Two blockers sit upstream of this gate, and
 neither is the quiet window this section used to blame:
 
-1. **Pi stops the armed run before it ever asks.** Instrumented 2026-11-29 on a copied Pi 1.7.0 release with logging
-   added to `cache-warmer.js` and `sdk.js`, the catalogue's `short` lowered to 20 so the ask schedules at ten seconds,
-   driven over `--mode rpc` against real rooter, with no compaction and no restart in any window: the arm path
-   completes - `start(mode=idle, isCurrent=true) → schedule(fire_in_ms=10000) → settled → refresh` - and `validateRun`
-   then reports `isCurrent=false`, so Pi calls `stop("conversation context changed")` and
-   `cache_warming_decision` **is never dispatched**. A fleet with zero decision rows is showing the expected shape,
-   not a fleet that has been too busy to ask.
+1. **On the fleet's own extension set, Pi stops the armed run before an idle ask can be made.** Instrumented
+   2026-11-29 on a copied Pi 1.7.0 release with logging added to `cache-warmer.js` and `sdk.js`, extensions loaded the
+   way a pod loads them (settings `packages`, no `-e` flags), driven over `--mode rpc` against real rooter, no
+   compaction and no restart in any window, with `promptCache.short` lowered so the ask is reachable inside a test run.
+   The arm path always completes - `start(mode=idle, isCurrent=true) → schedule(fire_in_ms) → settled → refresh`. What
+   happens next depends on *when* the ask lands and *which packages are installed*:
+
+   | installed packages | ask fires mid-turn (`short: 20`, 10 s) | ask fires after settle (`short: 60`, 50 s) |
+   |---|---|---|
+   | none | dispatches | dispatches |
+   | pi-ed alone | — | dispatches, and writes a decision row |
+   | pi-team-room + rooter | — | dispatches |
+   | **pi-ed + pi-team-room + rooter (what every pod runs)** | dispatches, 6 rows written | **`isCurrent=false` → `stop("conversation context changed")`, no hook, no row** |
+
+   So the fleet's zero decision rows are not a fleet that was too busy to ask: on the set of extensions every pod
+   actually loads, the only kind of ask this design wants - an idle refresh after the run has settled - is the kind Pi
+   discards.
 2. **`rooter/auto` declares no `cost`.** With no prices, `evaluateCacheWarming` returns `economicsAvailable=false`
    (`warmCost 0, missCost 0`) and Pi's own action is `stop` with reason `cache economics unavailable` - and this gate
    honours a Pi stop, since it exists to veto a warm and never to grant one Pi declined. Adding prices flips the
@@ -487,15 +497,13 @@ The identity check is `messages.every((m, i) => current[i] === message)` (`sdk.j
 actually differs: same array length, same roles in the same order, and the entry that fails is a `custom` message that
 was present when the request was captured and comes back as a **different object instance** at timer time. Pi's own
 comment calls that check "a transcript-shape guard, not a proven provider cache-key equality test" - this is the guard
-rejecting a context the provider still sees as identical. Runs with no extensions, and runs loading only the rooter
-package or only pi-team-room, keep `isCurrent=true` and Pi does dispatch the decision; loading the pi-ed extension set
-breaks it every time. It is not one extension: it still breaks with `turn-stats` removed, removing any one of
-`session-markers`, `plan` or `schedule` suppresses the pre-request `custom` entry, and no pair of the three reproduces
-it alone - so attribution inside pi-ed is unresolved. What is resolved is that the trigger is in what pi-ed writes into
-the transcript, that it is downstream of neither `cacheWarming` mode nor `promptCache.short` nor compaction nor a pod
-restart, and that `sdk.js:268`'s sessionId guard is not involved (`sameSessionId=true` in all fourteen instrumented
-runs). In observe the ask would still write its row whenever a run is alive at `delayMs`; only the spend is withheld,
-which is exactly what re-arming is a decision about - and today no run is alive at `delayMs`.
+rejecting a context the provider still sees as identical. Attribution is narrower than it looked and still open: pi-ed
+loaded alone does not churn it, neither does pi-team-room plus rooter, and loading pi-ed's extensions individually
+with `-e` flags churns it even without pi-team-room, so the trigger is an interaction in what these extensions append
+to the transcript around a turn, not one file. It is downstream of neither `cacheWarming` mode nor `promptCache.short`
+nor compaction nor a pod restart, and `sdk.js:268`'s sessionId guard is not involved (`sameSessionId=true` in every
+run). What is proven is enough to decide the plan: an idle ask on the fleet's extension set is discarded before the
+hook, so seeing observe rows is not a precondition `arm` can wait for, and prices alone will not produce a warm either.
 
 **Measured 2026-11-29: the ask does not arrive on this fleet - and the explanation written here earlier is retracted.**
 What was written: `settings.cacheWarming` defaults to `"streaming"`. It defaults to **`idle`** - `settings-defaults.js:60`
