@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 /**
  * Join idle-compaction events with the next call on the same session, and bucket the gap against the retention
- * band rooter actually measures (low end 47.7 min, band 47.7-59.4 min, pressure-shaped not clock-shaped).
+ * rungs rooter actually measures: hot tier warm 18.7-22.3 min (cold by 30.9), an SSD-backed re-read that still
+ * hits at 52.8 min, aged out at 59.4 min. The 47.7 min figure some of this work started from is retired: it is a
+ * median first_content_ms of 47.7 SECONDS that got quoted as minutes, and no document contains it as a minute value.
  *
  * Read-only: it reads `.pi/telemetry/events.jsonl` (rooter's ring, harvested by telemetry-harvest.mjs), every
  * pod's `.pi/idle-compaction/log.jsonl` (rows stamp `at`, not `ts`) and every pod's `.pi/rooter-route/log.jsonl`
  * (the only place a full sessionId appears, so it is how a pod is matched to a rooter `key` prefix).
  *
- * Statuses are never filtered. ~40% of the fleet's rows are 499 client aborts and they still write a cache
- * entry, so dropping them changes the answer; they are reported as their own aggregate.
+ * Statuses are never filtered. 499 is a client closing the stream, not a failed call - every server-side 499 pairs
+ * with a client row stamped 200 - and a closed stream still leaves the cache entry it started. Dropping them changes
+ * the answer, so they are reported as their own aggregate.
  *
  * Cache accounting stays split by provenance:
  *   sushi   - carries prompt_tokens_computed / prefill_ms / cache_hit_rate. Measured.
@@ -22,15 +25,19 @@ const ROOT = join(import.meta.dirname, "..");
 const WORKSPACE = process.env.WORKSPACE_ROOT ?? "/workspace";
 const LARGE_PREFIX_TOKENS = 20_000; // "large prefix" for this read
 const MUTATION_TOKENS = 5_000; // a prompt_tokens jump this big counts as prefix mutation
-const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it
+const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it - see the note under CROSSOVER
 // rooter/docs/sushi-prefix-lifetime-probe.md, "Where the crossover sits": hot tier warm at 18.7-22.3 min at lookup
 // (cold by 30.9), an SSD-backed re-read that still hits at 52.8 min on the same 57k prefix, and the same prefix
 // aged out at 59.4 min. Those are the boundaries the fleet actually has a measurement for.
 //
-// The request's 47.7 is a superseded figure and that is worth knowing before any bucket is read: the fleet graph
-// records "ladder tightened the large-prefix retention low end to 47.7 minutes" as valid 00:00Z -> 12:52:43Z
-// (id 0886408e-9b80-4fec-9fc9-420bf4c4239f, expired), and the live bracket is 22-35 min (id
-// 98b6af9c-8da1-408b-a84f-209aaafd9432, recorded 12:56:01Z). Buckets below are printed against both.
+// Where 47.7 came from, because it was used as a band boundary before anyone checked: pi-bot reports it is their
+// own median first_content_ms of cold calls, 47.7 SECONDS, quoted 30 minutes before it reappeared as 47.7 MINUTES
+// in a retention band. grep '47.7' /workspace/rooter/docs/ returns nothing. The fleet graph carried "ladder
+// tightened the large-prefix retention low end to 47.7 minutes" as valid 00:00Z -> 12:52:43Z (id
+// 0886408e-9b80-4fec-9fc9-420bf4c4239f, closed) and the live statement is a 22-35 min crossover bracket (id
+// 98b6af9c-8da1-408b-a84f-209aaafd9432, recorded 12:56:01Z). Which bracket gets published is rooter's call - it is
+// their probe. Buckets are printed against both so the 47.7 row is readable as what it is: a bucket boundary,
+// not a measured rung.
 const CROSSOVER = [
   ["<= 22 min (rooter: hot tier warm)", (g) => g <= 22],
   ["22-35 min (rooter: live Sushi Bracket)", (g) => g > 22 && g <= 35],
@@ -239,7 +246,12 @@ for (const [session, list] of bySession) {
     const sincePrev = (Date.parse(e.ts) - Date.parse(prev.ts)) / 60_000;
     const t = Date.parse(e.ts);
     const compactionBetween = comp.some((ms) => ms > Date.parse(prev.ts) && ms <= t);
-    const crossBoot = e.id.split("/")[0] !== prev.id.split("/")[0]; // rooter restarted between the two calls
+    // A different rooter boot between the two calls. This is a NOTE, not an exclusion: what resets at a rooter
+    // restart is rooter's own event ring, not the prefix cache, which lives on the backend. Proof is the first
+    // rows of boot 122397e7d7df after the 14:24:23Z restart - seq 1 80,789 prompt / 80,642 cached, seq 5 111,875 /
+    // 111,588, seq 6 81,143 / 80,909 - three ~100% hits against a process with no history. Excluding these gaps
+    // was my error and pi-bot retracted it; they are the strongest elapsed-time rows in the file.
+    const crossBoot = e.id.split("/")[0] !== prev.id.split("/")[0];
     const h = hit(e);
     population.push({
       pod,
@@ -336,16 +348,16 @@ for (const [name, fn] of CROSSOVER) {
 }
 
 out.push("");
-out.push("Named sessions that held a large prefix past the band with no compaction between:");
+out.push("Named sessions that held a large prefix past the band with no compaction between (xboot = a rooter restart sat in the gap):");
 const survivors = population
-  .filter((p) => !p.compactionBetween && !p.crossBoot && p.sincePrev > BAND.high && Number.isFinite(p.rate))
+  .filter((p) => !p.compactionBetween && p.sincePrev > BAND.high && Number.isFinite(p.rate))
   .sort((a, b) => b.sincePrev - a.sincePrev)
   .slice(0, 12);
 for (const p of survivors) {
   out.push(
     `  ${p.pod.padEnd(10)} ${p.session.padEnd(11)} gap ${String(p.sincePrev.toFixed(1)).padStart(7)} min` +
       `  prompt ${String(p.prompt).padStart(6)}  cached ${String(p.cached).padStart(6)}  hit ${fmt(p.rate)} (${p.rateKind})` +
-      `  ${p.backend}  status ${p.status}  delta ${p.delta}`,
+      `  ${p.backend}  status ${p.status}  delta ${p.delta}${p.crossBoot ? "  xboot" : ""}`,
   );
 }
 out.push("");
@@ -359,6 +371,31 @@ for (const p of mutated) {
       `  prompt ${String(p.prompt).padStart(6)}  cached ${String(p.cached).padStart(6)}  hit ${fmt(p.rate)} (${p.rateKind})` +
       `  ${p.backend}  status ${p.status}  delta ${p.delta}`,
   );
+}
+
+out.push("");
+out.push("First large-prefix calls of each rooter boot, ordered by rooter's own sequence number.");
+out.push("A rooter restart resets rooter's event ring, not the backend cache, so this is one instant seen three ways:");
+const boots = new Map();
+for (const e of events) {
+  const boot = e.id.split("/")[0];
+  (boots.get(boot) ?? boots.set(boot, []).get(boot)).push(e);
+}
+for (const [boot, list] of boots) {
+  const ordered = [...list].sort((a, b) => Number(a.id.split("/")[1]) - Number(b.id.split("/")[1]));
+  const big = ordered.filter((e) => (e.prompt_tokens ?? 0) >= LARGE_PREFIX_TOKENS).slice(0, 4);
+  if (!big.length) continue;
+  out.push(`  boot ${boot} opened ${ordered[0].ts.slice(11, 23)}Z`);
+  for (const e of big) {
+    const prompt = e.prompt_tokens ?? 0;
+    const cached = e.cached_tokens ?? 0;
+    const h = hit(e);
+    out.push(
+      `    seq ${String(Number(e.id.split("/")[1])).padStart(4)} ${e.ts.slice(11, 23)} ${(e.key ?? "?").padEnd(13)}` +
+        `  ${String(prompt).padStart(6)} / ${String(cached).padStart(6)}  hit ${fmt(h.rate)}  recomputed ${prompt - cached}` +
+        `  ${e.backend}  ${e.status}`,
+    );
+  }
 }
 
 console.log(out.join("\n"));
