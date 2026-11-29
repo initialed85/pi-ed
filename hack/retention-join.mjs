@@ -2,8 +2,13 @@
 /**
  * Join idle-compaction events with the next call on the same session, and bucket the gap against the retention
  * rungs rooter actually measures: hot tier warm 18.7-22.3 min (cold by 30.9), an SSD-backed re-read that still
- * hits at 52.8 min, aged out at 59.4 min. The 47.7 min figure some of this work started from is retired: it is a
- * median first_content_ms of 47.7 SECONDS that got quoted as minutes, and no document contains it as a minute value.
+ * hits at 52.8 min, aged out at 59.4 min.
+ *
+ * "47.7 minutes" is retired and appears nowhere in this file's boundaries. It is two real numbers colliding, neither
+ * of which is a cache lifetime: pi-bot's median first_content_ms of cold calls is 47.7 SECONDS, and rooter's
+ * synthetic probe fired 47.8 minutes after the previous probe (10:35:25.776Z -> 11:23:13.721Z). A probe-to-probe
+ * interval says when rooter next fired, not how long an entry lived. Whether the crossover sits at 52.8 or in the
+ * 22-35 bracket is a live disagreement about one prefix, and it is rooter's call to settle.
  *
  * Read-only: it reads `.pi/telemetry/events.jsonl` (rooter's ring, harvested by telemetry-harvest.mjs), every
  * pod's `.pi/idle-compaction/log.jsonl` (rows stamp `at`, not `ts`) and every pod's `.pi/rooter-route/log.jsonl`
@@ -63,8 +68,16 @@ function rows(path) {
   }).filter(Boolean);
 }
 
-const events = rows(join(ROOT, ".pi/telemetry/events.jsonl"))
-  .filter((r) => typeof r.ts === "string" && Number.isFinite(Date.parse(r.ts)))
+// rooter's synthetic probe traffic lives in the same ring: key `h:probe-sush`, prompt_tokens 57,166 on every row,
+// which is the exact prefix rooter/docs/sushi-prefix-lifetime-probe.md measures. It is a harness, not a session, and
+// three of its four rows are the largest cold calls in the file, so it has to be out of any fleet statistic.
+// The predicate matters: the key is `h:probe-sush`, so key.startsWith("probe") matches nothing and .includes("probe")
+// catches all four rows.
+const isProbe = (e) => typeof e.key === "string" && e.key.includes("probe");
+const rawEvents = rows(join(ROOT, ".pi/telemetry/events.jsonl"));
+const probeRows = rawEvents.filter(isProbe);
+const events = rawEvents
+  .filter((r) => typeof r.ts === "string" && Number.isFinite(Date.parse(r.ts)) && !isProbe(r))
   .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
 
 const pods = readdirSync(WORKSPACE, { withFileTypes: true })
@@ -163,8 +176,17 @@ const agg = (list) => {
 };
 
 const fmt = (n) => (n === null || n === undefined ? "-" : typeof n === "number" ? n.toFixed(2) : n);
+const fmt2 = (n) => (n === null || n === undefined ? "-" : n.toFixed(1));
+const median = (vs) => {
+  const v = vs.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const m = Math.floor(v.length / 2);
+  // an even count averages the two middle ranks, which is where my 62.6s and pi-bot's 57.1s came apart
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+};
 const out = [];
-out.push(`events ${events.length}  ts ${events[0]?.ts} -> ${events.at(-1)?.ts}`);
+out.push(`synthetic probe rows excluded ${probeRows.length} (key contains "probe")`);
+out.push(`ts ${events[0]?.ts} -> ${events.at(-1)?.ts}`);
 out.push(`compaction events ${compactions.length}  joins ${joins.length}  large-prefix joins (>= ${LARGE_PREFIX_TOKENS.toLocaleString()} prompt tokens) ${large.length}`);
 out.push("");
 out.push(`ALL STATUSES, large prefix. Band rooter measures: ${BAND.low}-${BAND.high} min.`);
@@ -265,6 +287,8 @@ for (const [session, list] of bySession) {
       cached: e.cached_tokens ?? 0,
       rate: h.rate,
       rateKind: h.kind,
+      firstContent: Number.isFinite(e.first_content_ms) ? e.first_content_ms : null,
+      recomputed: prompt - (e.cached_tokens ?? 0),
     });
   }
 }
@@ -303,10 +327,10 @@ for (const [name, fn] of GAP_BUCKETS) {
 out.push("");
 out.push("Same question with prefix change measured as a token delta instead of a compaction event (all large-prefix calls):");
 for (const [label, fn] of [
-  ["delta within +/-2,000", (d) => Math.abs(d) <= 2000],
-  ["shrank by 2,000-20,000", (d) => d < -2000 && d >= -20000],
-  ["shrank by >20,000", (d) => d < -20000],
-  ["grew by >2,000", (d) => d > 2000],
+  ["changed by <500", (d) => Math.abs(d) < 500],
+  ["changed by 500-2,000", (d) => Math.abs(d) >= 500 && Math.abs(d) < 2000],
+  ["changed by 2,000-10,000", (d) => Math.abs(d) >= 2000 && Math.abs(d) < 10_000],
+  ["changed by >10,000", (d) => Math.abs(d) >= 10_000],
 ]) {
   const list = population.filter((p) => fn(p.delta));
   const a = agg(list);
@@ -344,6 +368,24 @@ for (const [name, fn] of CROSSOVER) {
   out.push(
     `  ${name.padEnd(44)} n ${String(a.n).padStart(4)}  mean hit ${fmt(a.meanRate)}` +
       `  <50% ${String(a.misses).padStart(3)}  ${byRung}`,
+  );
+}
+
+out.push("");
+out.push("What a miss costs across the whole population (cold = hit < 0.5, warm = hit >= 0.9, all statuses).");
+out.push("first_content_ms is time to the first content token, so a 499 that closed early reports a short prefill:");
+for (const [label, sel] of [
+  ["cold", population.filter((p) => Number.isFinite(p.rate) && p.rate < 0.5)],
+  ["warm", population.filter((p) => Number.isFinite(p.rate) && p.rate >= 0.9)],
+]) {
+  const secs = sel.map((p) => p.firstContent).filter(Number.isFinite).map((ms) => ms / 1000);
+  const rec = sel.map((p) => p.recomputed);
+  const maxSec = secs.length ? Math.max(...secs) : null;
+  out.push(
+    `  ${label.padEnd(5)} n ${String(sel.length).padStart(4)}  median first content ${fmt2(median(secs))}s` +
+      `  mean ${fmt2(secs.length ? secs.reduce((a, b) => a + b, 0) / secs.length : null)}s` +
+      `  max ${fmt2(maxSec)}s  reported ${secs.length}/${sel.length}` +
+      `  median recomputed ${Math.round(median(rec) ?? 0)}  mean ${Math.round(rec.reduce((a, b) => a + b, 0) / (rec.length || 1))}`,
   );
 }
 
