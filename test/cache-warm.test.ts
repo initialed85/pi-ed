@@ -551,6 +551,37 @@ describe("cache-warm-policy extension", () => {
     expect(record.evidence.coldSecondsAvoided).toBe(101);
   });
 
+  it("answers stop when the gate itself cannot finish, so Pi's economics never decide a warm", async () => {
+    // Pi falls back to its own decision when a handler throws (`cache-warmer.js:220`). Today rooter declares no
+    // cost so that fallback stops; the moment it prices a model, a gate that threw mid-thought would be both
+    // invisible and armed. This is the arm-mode version of that hole.
+    process.env.CACHE_WARM_MODE = "arm";
+    stubFetch(() => ({ ok: true, body: { events: [] } }));
+    const mod = await load();
+    const pi = createFakePi();
+    mod.default(pi as any);
+    const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel });
+    // `sessionRhythm` reads the branch directly, which is the un-caught path in the decision.
+    ctx.context.sessionManager.getBranch = () => {
+      throw new Error("session store unavailable");
+    };
+    const [result] = await pi.emit("cache_warming_decision", {
+      type: "cache_warming_decision",
+      warmCost: 0.0041,
+      missCost: 0.09,
+      continuationProbability: 0.15,
+      action: "warm",
+    }, ctx.context);
+
+    expect(result).toEqual({ action: "stop" });
+    const [record] = await readLog();
+    expect(record.mode).toBe("arm");
+    expect(record.actionFromPi).toBe("warm");
+    expect(record.action).toBe("stop");
+    expect(record.reason).toContain("gate failed: Error: session store unavailable");
+    delete process.env.CACHE_WARM_MODE;
+  });
+
   it("reads this session's evidence from rooter keyed by the session id, and arms when it clears the bars", async () => {
     process.env.CACHE_WARM_MODE = "arm";
     stubFetch((url) => {

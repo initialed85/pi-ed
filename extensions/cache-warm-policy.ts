@@ -62,7 +62,7 @@ import { readFileSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import {
   armDecision,
@@ -362,6 +362,54 @@ export default function extension(pi: ExtensionAPI): void {
   });
 
   pi.on("cache_warming_decision", async (event, ctx) => {
+    try {
+      return await decideWarming(event, ctx);
+    } catch (error) {
+      // Pi's fallback when a handler throws is its own decision (`cache-warmer.js:220`). That fallback is safe
+      // only while no model declares `cost`: on a priced model Pi's own economics answer warm, so a gate that
+      // threw on the way to its answer would be invisible *and armed*. The failure path answers stop itself.
+      warmApprovedAt = undefined;
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      await logGateFailure(ctx, event, `gate failed: ${reason}`);
+      return { action: "stop" };
+    }
+  });
+
+  /** A decision this extension could not finish still has to show up, carrying the stop it answered with. */
+  async function logGateFailure(ctx: ExtensionContext, event: CacheWarmingDecisionEvent, reason: string): Promise<void> {
+    try {
+      const nowMs = Date.now();
+      const cfg = readConfig(ctx);
+      const key = rooterKey(ctx.sessionManager.getSessionId());
+      const record: LoggedDecision = {
+        at: new Date(nowMs).toISOString(),
+        session: ctx.sessionManager.getSessionName?.() || ctx.sessionManager.getSessionId(),
+        rooterKey: key,
+        mode: cfg.mode,
+        phase: event.continuationProbability >= 1 ? "streaming" : "idle",
+        warmCost: event.warmCost,
+        missCost: event.missCost,
+        continuationProbability: event.continuationProbability,
+        actionFromPi: event.action,
+        action: "stop",
+        gateVerdict: "stop",
+        reason,
+        evidence: { mode: cfg.mode, compacting, catalyst: "unknown", catalystBasis: reason, evidenceCalls: 0, humanArrivalsPerHour: 0 },
+        compacting,
+        catalyst: "unknown",
+        catalystBasis: reason,
+        evidenceSource: { ok: false, key, error: reason },
+        rhythm: { arrivals: 0, humanArrivalsPerHour: 0 },
+        configProblems: cfg.problems,
+      };
+      lastDecision = record;
+      await logDecision(ctx, record, cfg, nowMs);
+    } catch {
+      // A row that cannot be written must not turn into a warm.
+    }
+  }
+
+  async function decideWarming(event: CacheWarmingDecisionEvent, ctx: ExtensionContext): Promise<CacheWarmingDecisionEventResult> {
     const nowMs = Date.now();
     const cfg = readConfig(ctx);
     const branch = ctx.sessionManager.getBranch() as unknown as Parameters<typeof sessionRhythm>[0];
@@ -412,11 +460,10 @@ export default function extension(pi: ExtensionAPI): void {
     };
     lastDecision = record;
     await logDecision(ctx, record, cfg, nowMs);
-    // Pi falls back to its own decision if a handler throws, which is the wrong fallback here: Pi's own
-    // decision is always "stop" on this fleet, so a throw would silently disable the gate instead of
-    // leaving it armed. Always answer explicitly.
+    // Pi falls back to its own decision when a handler throws, so the answer is always given explicitly here
+    // and the throw path is answered by the caller above, not left to Pi's economics.
     return { action: decision.action };
-  });
+  }
 
   pi.registerCommand("cache-warm", {
     description: "Show the cache warming policy: mode, the last decision, and the rhythm it was judged from",
