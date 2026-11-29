@@ -26,6 +26,10 @@ import {
   isHumanCatalyst,
   latestRequestCatalyst,
   parseCallEvents,
+  postCompactionWarmDecision,
+  POST_COMPACTION_MAX_REFRESHES,
+  POST_COMPACTION_MAX_GAP_MS,
+  POST_COMPACTION_MIN_GAP_MS,
   rooterKey,
   sessionRhythm,
   type CallEvidence,
@@ -241,6 +245,28 @@ describe("sessionRhythm", () => {
     expect(rhythm.medianGapMs).toBeUndefined();
     expect(rhythm.lastArrivalMs).toBeUndefined();
     expect(rhythm.sinceLastMs).toBeUndefined();
+  });
+});
+
+describe("postCompactionWarmDecision", () => {
+  const human = { catalyst: "terminal" as const, basis: "terminal input" };
+
+  it("arms only for a human return predicted after the TTL but before two refreshes", () => {
+    const decision = postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS + 60_000 }, human);
+    expect(decision.action).toBe("warm");
+    expect(decision.refreshCount).toBe(0);
+  });
+
+  it("stops inside the TTL, beyond the two-refresh ceiling, or without a human catalyst", () => {
+    expect(postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS }, human).action).toBe("stop");
+    expect(postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MAX_GAP_MS + 1 }, human).action).toBe("stop");
+    expect(postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS + 1 }, { catalyst: "peer", basis: "team room" }).action).toBe("stop");
+  });
+
+  it("hard-stops after two refreshes", () => {
+    const decision = postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS + 1 }, human, POST_COMPACTION_MAX_REFRESHES);
+    expect(decision.action).toBe("stop");
+    expect(decision.reason).toContain("cap reached");
   });
 });
 

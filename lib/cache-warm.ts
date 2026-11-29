@@ -189,6 +189,51 @@ export interface WarmConfig {
   evidenceTimeoutMs: number;
 }
 
+/**
+ * A compacted prefix has already been written once. Re-prefilling immediately duplicates that write for
+ * sessions whose next human turn arrives inside the cache TTL; repeatedly refreshing a session that stays away
+ * is more expensive than simply writing it again. The measured useful band is therefore a bounded return window:
+ * one or two refreshes (1,800–5,400 seconds), never an unbounded keep-alive loop.
+ */
+export const POST_COMPACTION_MIN_GAP_MS = 1_800_000;
+export const POST_COMPACTION_MAX_GAP_MS = 5_400_000;
+export const POST_COMPACTION_MAX_REFRESHES = 2;
+
+export interface PostCompactionWarmDecision {
+  action: "warm" | "stop";
+  reason: string;
+  refreshCount: number;
+}
+
+/**
+ * Decide whether a post-compaction prefix is in the narrow band where a bounded warm can pay.
+ * This is deliberately pure: the extension supplies the actual provider request only through a request path that
+ * preserves Pi's normal context/payload transforms and usage accounting. A direct ad-hoc stream is not safe.
+ */
+export function postCompactionWarmDecision(
+  rhythm: SessionRhythm,
+  catalyst: CatalystRead | undefined,
+  refreshCount = 0,
+): PostCompactionWarmDecision {
+  if (refreshCount >= POST_COMPACTION_MAX_REFRESHES) {
+    return { action: "stop", reason: `post-compaction warm cap reached (${POST_COMPACTION_MAX_REFRESHES})`, refreshCount };
+  }
+  if (!isHumanCatalyst(catalyst?.catalyst)) {
+    return { action: "stop", reason: `post-compaction catalyst ${catalyst?.catalyst ?? "unknown"} is not human`, refreshCount };
+  }
+  const gap = rhythm.medianGapMs;
+  if (gap === undefined) {
+    return { action: "stop", reason: "post-compaction return gap is unknown", refreshCount };
+  }
+  if (gap <= POST_COMPACTION_MIN_GAP_MS) {
+    return { action: "stop", reason: `post-compaction median return gap ${Math.round(gap / 1000)}s is inside the cache TTL`, refreshCount };
+  }
+  if (gap > POST_COMPACTION_MAX_GAP_MS) {
+    return { action: "stop", reason: `post-compaction median return gap ${Math.round(gap / 1000)}s exceeds the two-refresh ceiling`, refreshCount };
+  }
+  return { action: "warm", reason: `human return gap ${Math.round(gap / 1000)}s is within the bounded post-compaction band`, refreshCount };
+}
+
 export const DEFAULT_WARM_CONFIG: WarmConfig = {
   mode: "observe",
   minRecomputeTokens: 10000,
