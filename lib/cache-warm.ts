@@ -620,9 +620,11 @@ function gateDecision(
 
   // A warm sent while a turn is live is a second request queued on the box that is already generating this one.
   // It buys nothing (the turn's own call rewrites the prefix it would have protected) and it is precisely the
-  // slot contention rooter has said it cannot price. Note what this implies for configuration: Pi's default
-  // `cacheWarming: "streaming"` asks for a refresh only mid-turn, so this rule warms nothing until the setting
-  // becomes `idle` - which is the intent, not an accident.
+  // slot contention rooter has said it cannot price. Note what this implies for configuration: Pi's default mode is
+  // already `idle` (`settings-defaults.js:60` on 1.6.0, `:64` on 1.7.0) and `shouldAsk` refuses asks once a run's
+  // phase is idle, so mid-turn refreshes are the opt-in `"streaming"` mode. This rule is what stops an opted-in
+  // streaming fleet from spending on them at all - it is not a prerequisite for warming, warming is reachable in the
+  // default mode once a session is quiet long enough (see README: the ask clock restarts at every request).
   if (session.active) {
     return stop(`${base}; the agent is mid-turn, so a refresh would queue onto the box already generating this one`);
   }

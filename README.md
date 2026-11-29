@@ -471,16 +471,24 @@ run that then goes quiet for `delayMs` (1,620 s at `short: 1800`) - across 210 r
 inter-arrival on any Pi session was 21.6 minutes. In observe the ask still arrives and still writes its row whenever a
 run is alive at `delayMs`; only the spend is withheld, which is exactly what re-arming is a decision about.
 
-**Measured 2026-11-29: under Pi's default it does not arrive while a session is quiet, at all.**
-`settings.cacheWarming` defaults to `"streaming"` (`core/settings-defaults.js:60`; modes `off|streaming|idle`), and
-`CacheWarmer.onAgentSettled()` stops the run the moment the turn settles in that mode (`core/cache-warmer.js:145`),
-while the ask is emitted only from `refresh()` - so a one-request-per-turn session never reaches its 27-minute timer
-and `.pi/cache-warm/log.jsonl` is never created. Measured: all 13 pods checked have `cacheWarming` unset and none has
-a decision log. Reproduced both halves in an isolated `PI_CODING_AGENT_DIR` against a stub upstream on a model with
-`promptCache.short: 60` (so `getCacheWarmingDelayMs` schedules 50 s): `cacheWarming: "streaming"` produced
-`agent_settled` and no row; `cacheWarming: "idle"` produced a row 50 s after the request carrying
-`phase:"idle"`, `continuationProbability:0.15` and `actionFromPi:"stop"`. Two consequences. The quiet-window path this
-section describes only exists with `cacheWarming: "idle"`, and that key is read from **global** settings -
+**Measured 2026-11-29: the ask does not arrive on this fleet - and the explanation written here earlier is retracted.**
+What was written: `settings.cacheWarming` defaults to `"streaming"`. It defaults to **`idle`** - `settings-defaults.js:60`
+on 1.6.0 and `:64` on 1.7.0, schema default at `settings-schema.js:277-279` - and slopyphus measured the same thing
+independently through Pi's own `SettingsManager.create()`: a file saying `"idle"`, a file with the key absent, and a
+file saying the invalid `"warm"` all yield `getCacheWarmingMode() === "idle"`; only `"streaming"` and `"off"` differ.
+The observation behind the wrong explanation stands - all 13 pods checked have the key unset and not one has a
+`.pi/cache-warm/log.jsonl` - but the cause is Pi's scheduling, not the mode. `CacheWarmer.start()` calls `clearRun()`
+on every request (`cache-warmer.js:55`), so the clock restarts at the last real call, and the ask is emitted only from
+`refresh()` on a run still alive at `delayMs`. Across 210 rooter rows since the roll the **longest quiet gap on any Pi
+session was 21.6 minutes**, so at `promptCache.short: 1800` (ask at 27 min) no session on this fleet has ever been
+quiet long enough for the ask to be reachable. The modes run the other way from how this paragraph had them: `idle`
+lets a settled run continue into the quiet window, while `streaming` stops it at settle (`onAgentSettled`,
+`cache-warmer.js:97-99`) and `shouldAsk` refuses asks once the phase is idle - `streaming` is the opt-in mid-turn mode,
+not the default. Reproduced in an isolated `PI_CODING_AGENT_DIR` against a stub upstream on a model with
+`promptCache.short: 60` (so `getCacheWarmingDelayMs` schedules 50 s): `"streaming"` produced `agent_settled` and no
+row; `"idle"` produced a row 50 s after the request carrying `phase:"idle"`, `continuationProbability:0.15` and
+`actionFromPi:"stop"`. Two consequences. The quiet-window path this section describes is what the default already
+selects, and that key is read from **global** settings -
 `SettingsManager.getCacheWarmingMode()` (settings-manager.js:725) looks at `globalSettings` only, so a project
 `.pi/settings.json` cannot set it - and on the pods the durable place is `docker-entrypoint.sh`, because
 `/root/.pi/agent/settings.json` is not mounted (the `pi install` hook writes it into the container layer). And a
@@ -507,8 +515,11 @@ rate table, and the decision row records `evidenceAccounting:"derived"` rather t
 measurement. Dropping the strata shape instead was a real defect: a session that had made 509 strata calls read to
 the gate as a session that had made none. The idle requirement is the deliberate consequence of the paragraph above: a refresh sent mid-turn queues
 onto the box already generating this session's request, and the turn's own call rewrites the prefix that refresh
-would have protected, so under `cacheWarming: "streaming"` this gate arms nothing. Warming the fleet therefore needs
-the setting flipped to `idle`, not just a priced model. Three corrections are carried in the code, from review and from measurement:
+would have protected, so a fleet that opted into `cacheWarming: "streaming"` would find this gate vetoing every one of
+its mid-turn refreshes. Nothing needs flipping - the default is already `idle`. What is missing is a quiet gap of 27
+minutes (longest measured: 21.6) and a priced model, which is why the catalogue's `promptCache.short` is the lever that
+decides whether this path is reachable at all: at `1200` the ask lands at 18 minutes, inside the gaps this fleet
+actually produces. Three corrections are carried in the code, from review and from measurement:
 
 - a *high* cache hit rate is not a precondition, it is a **veto**. A session reading 99% of its prompt from cache is
   a session a refresh cannot help, and it is the fleet's normal state: this session's 148 calls in 139 minutes
