@@ -22,7 +22,17 @@ const ROOT = join(import.meta.dirname, "..");
 const WORKSPACE = process.env.WORKSPACE_ROOT ?? "/workspace";
 const LARGE_PREFIX_TOKENS = 20_000; // "large prefix" for this read
 const MUTATION_TOKENS = 5_000; // a prompt_tokens jump this big counts as prefix mutation
-const BAND = { low: 47.7, high: 59.4 }; // rooter's measured retention band, minutes
+const BAND = { low: 47.7, high: 59.4 }; // the band as the request stated it; see the crossover table below for what rooter's own probe documents
+// rooter/docs/sushi-prefix-lifetime-probe.md, "Where the crossover sits": hot tier warm at 18.7-22.3 min at lookup
+// (cold by 30.9), an SSD-backed re-read that still hits at 52.8 min on the same 57k prefix, and the same prefix
+// aged out at 59.4 min. Those are the boundaries the fleet actually has a measurement for.
+const CROSSOVER = [
+  ["<= 20 min (rooter: hot tier warm)", (g) => g <= 20],
+  ["20-28.7 min (rooter: unmeasured edge)", (g) => g > 20 && g <= 28.7],
+  ["28.7-52.8 min (rooter: hot cold, SSD possible)", (g) => g > 28.7 && g <= 52.8],
+  ["52.8-59.4 min (rooter: SSD hit to hot-tier death)", (g) => g > 52.8 && g <= 59.4],
+  ["> 59.4 min (rooter: aged out)", (g) => g > 59.4],
+];
 const BUCKETS = [
   ["< 15 min", (g) => g < 15],
   ["15-30 min", (g) => g >= 15 && g < 30],
@@ -300,6 +310,23 @@ for (const [name, fn] of GAP_BUCKETS) {
         `  <50% ${String(a.misses).padStart(3)}  status ${JSON.stringify(a.statuses)}`,
     );
   }
+}
+
+out.push("");
+out.push("Same population bucketed by rooter's documented crossover instead of the band the request gave:");
+for (const [name, fn] of CROSSOVER) {
+  const inBucket = population.filter((p) => fn(p.sincePrev));
+  const a = agg(inBucket);
+  const byRung = ["sushi", "strata"]
+    .map((b) => {
+      const r = agg(inBucket.filter((p) => p.backend === b));
+      return `${b} n${String(r.n).padStart(4)} mean ${fmt(r.meanRate)}`;
+    })
+    .join("  ");
+  out.push(
+    `  ${name.padEnd(44)} n ${String(a.n).padStart(4)}  mean hit ${fmt(a.meanRate)}` +
+      `  <50% ${String(a.misses).padStart(3)}  ${byRung}`,
+  );
 }
 
 out.push("");
