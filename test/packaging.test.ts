@@ -213,6 +213,16 @@ const EXPECTED: Record<string, Surface> = {
     // The one string the analysis pass greps for in the session JSONL.
     entryRenderers: ["model-marker"],
   },
+  "rooter-route.ts": {
+    // Response headers are the only source of the backend binding; this extension must not register any
+    // request, turn, or prompt hook that could alter provider behaviour.
+    events: ["after_provider_response"],
+    tools: [],
+    commands: [],
+    flags: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
   "turn-stats.ts": {
     // The row is written from a lifecycle context, so these are what it has to listen to in order to
     // time a provider call and name the model that answered it. agent_end rather than turn_end

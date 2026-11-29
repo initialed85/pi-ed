@@ -56,15 +56,17 @@ class registries.
 
 ## The extensions
 
-Fifteen of them live in `extensions/` and are what `pi install git:github.com/initialed85/pi-ed` loads. One more,
+Sixteen of them live in `extensions/` and are what `pi install git:github.com/initialed85/pi-ed` loads. One more,
 `memory.ts`, is in **`parked/`**: compiled, tested and swept against the live store, but outside the directory Pi
 discovers, so no session is given its tools. Ed turned Postgres memory off on 2026-11-10 to make a graph memory door
 the fleet's only memory; `parked/README.md` keeps the measurements taken while that call was being made, and how to
 bring it back.
 
-`turn-stats.ts`, `tags.ts`, `searxng.ts`, `session-commands.ts`, `session-markers.ts` and `queue-reload.ts` are
-documented in their own file headers rather than below: each one is small, and the header is where the measurement that
-justifies it sits.
+`turn-stats.ts`, `rooter-route.ts`, `tags.ts`, `searxng.ts`, `session-commands.ts`, `session-markers.ts` and
+`queue-reload.ts` are documented in their own file headers rather than below: each one is small, and the header is where
+the measurement that justifies it sits. `rooter-route.ts` writes the provider response's
+`X-Rooter-Backend`, `X-Rooter-Request-Id` and `X-Rooter-Route` headers to `.pi/rooter-route/log.jsonl` so cache
+observations can be joined to a stable session and a spill/rebind event without changing the request.
 
 ### `autopilot.ts` — the model writes the next prompt from your shoes
 
