@@ -130,6 +130,32 @@ describe("catalyst of the newest request", () => {
     );
   });
 
+  it("resolves a same-millisecond tie to the strongest claim, not to whichever entry the branch lists last", () => {
+    // Measured live, and the reason this test exists: an auto-resume prompt and the team-room pulse that arrived with
+    // it are written in one pass and share a timestamp (07:18:04.878Z on this session), so the label used to be
+    // decided by entry order. rooter's ring showed `peer` on 73 of this session's requests and no catalyst on 41,
+    // inside one continuous prefix chain, which read like a dropped header and was not one.
+    const at = new Date(NOW - 4_000).toISOString();
+    const resume = { type: "custom_message", customType: "auto-resume-prompt", content: "continue where you left off", timestamp: at };
+    const pulse = { type: "custom_message", customType: "pi-team-room-pulse", content: "team pulse", timestamp: at };
+    const typed = { type: "message", message: { role: "user", content: "ship it" }, timestamp: at };
+    const chat = { type: "message", message: { role: "user", content: "[pi-chat:abc] Ed: ship it" }, timestamp: at };
+    // Machine against machine: the arrival that has been named wins over the one that has not.
+    expect(latestRequestCatalyst([resume, pulse] as never).catalyst).toBe("peer");
+    expect(latestRequestCatalyst([pulse, resume] as never).catalyst).toBe("peer");
+    // A person against a machine: the person wins, in either order, because a human turn is never reported as a
+    // machine turn just because a nudge was stamped in the same millisecond.
+    expect(latestRequestCatalyst([resume, typed] as never).catalyst).toBe("terminal");
+    expect(latestRequestCatalyst([typed, resume] as never).catalyst).toBe("terminal");
+    expect(latestRequestCatalyst([pulse, chat] as never).catalyst).toBe("chat");
+    expect(latestRequestCatalyst([typed, chat] as never).catalyst).toBe("chat");
+    // The basis says a tie was broken, so a reader can tell this read from a single uncontested opener.
+    expect(latestRequestCatalyst([resume, pulse] as never).basis).toContain("tied with unknown");
+    // Recency still outranks claim strength: an older person does not beat a newer machine arrival.
+    const older = { type: "message", message: { role: "user", content: "ship it" }, timestamp: new Date(NOW - 9_000).toISOString() };
+    expect(latestRequestCatalyst([older, pulse] as never).catalyst).toBe("peer");
+  });
+
   it("answers unknown instead of throwing when the tail is unreadable, and never carries the text", () => {
     expect(latestRequestCatalyst([] as never)).toEqual({ catalyst: "unknown", basis: "no user or custom_message entry on the branch" });
     expect(latestRequestCatalyst([null, {}, { type: "message" }] as never).catalyst).toBe("unknown");

@@ -360,12 +360,27 @@ function stampMs(entry: RhythmEntry): number | undefined {
 }
 
 /**
+ * How strongly a catalyst claims the prefix, used only to break an exact timestamp tie. See `latestRequestCatalyst`.
+ * Ordering is by specificity of evidence, not by what we would like to be true: a `[pi-chat:` marker or a bare
+ * user-role turn are both affirmative signs of a person, and neither may be downgraded because a machine arrival
+ * happened to be stamped in the same millisecond.
+ */
+const CATALYST_CLAIM: Record<Catalyst, number> = { unknown: 0, peer: 1, terminal: 2, chat: 3 };
+
+/**
  * The catalyst of the newest entry that opened a request on this session.
  *
  * Both shapes have to be consulted, and that is the whole point of the function: a person's turn persists as a
  * user-role message, while a peer wake, a scheduled job, a dream and an auto-resume persist as `custom_message`
  * (measured 45 of those against 1 user-role message in this session's last 24 h of activity). Whichever of the two
  * is newest is the turn the prefix now ends at, and is therefore the thing a refresh would be keeping alive.
+ *
+ * Arrivals routinely share a millisecond, because the harness appends an injected message and the team-room pulse
+ * that came with it in one write (measured on this session: `auto-resume-prompt` at 07:18:04.878Z and
+ * `pi-team-room-pulse` at 07:18:04.878Z). So the newest timestamp is not always a single entry, and taking "last one
+ * wins by branch order" makes the label a coin toss: it decided `peer` on 73 of my requests and `unknown` on 41
+ * over one rooter window, in one continuous prefix chain, for the same reason. Ties therefore resolve to the
+ * strongest claim, which is stable under reordering and never weaker than the truth.
  *
  * Never throws and never reads the filesystem: Pi hands the branch to extensions in memory, and a decision must not
  * be lost because an entry was shaped unexpectedly. An empty or unreadable branch answers `unknown`.
@@ -374,7 +389,15 @@ export function latestRequestCatalyst(entries: RhythmEntry[]): CatalystRead {
   let best: { atMs: number; read: CatalystRead } | undefined;
   const consider = (atMs: number | undefined, read: CatalystRead) => {
     if (atMs === undefined) return;
-    if (!best || atMs >= best.atMs) best = { atMs, read: { ...read, atMs } };
+    if (!best || atMs > best.atMs) {
+      best = { atMs, read: { ...read, atMs } };
+      return;
+    }
+    if (atMs !== best.atMs) return;
+    // Exact tie: keep the stronger claim, and say in the basis that we did, so a reader can tell a tie-break from a
+    // single opener.
+    if (CATALYST_CLAIM[read.catalyst] <= CATALYST_CLAIM[best.read.catalyst]) return;
+    best = { atMs, read: { ...read, atMs, basis: `${read.basis} (tied with ${best.read.catalyst})` } };
   };
   for (const entry of entries ?? []) {
     if (entry?.type === "custom_message") {
