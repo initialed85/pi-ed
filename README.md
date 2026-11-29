@@ -468,8 +468,26 @@ second, and it decides in GPU units.
 
 It has sent nothing, and there are now two independent reasons: the fleet is in observe, and a decision needs an open
 run that then goes quiet for `delayMs` (1,620 s at `short: 1800`) - across 210 rooter rows since the roll the longest
-inter-arrival on any Pi session was 21.6 minutes. In observe the ask still arrives on each pod's first long quiet
-window and still writes its row; only the spend is withheld, which is exactly what re-arming is a decision about.
+inter-arrival on any Pi session was 21.6 minutes. In observe the ask still arrives and still writes its row whenever a
+run is alive at `delayMs`; only the spend is withheld, which is exactly what re-arming is a decision about.
+
+**Measured 2026-11-29: under Pi's default it does not arrive while a session is quiet, at all.**
+`settings.cacheWarming` defaults to `"streaming"` (`core/settings-defaults.js:60`; modes `off|streaming|idle`), and
+`CacheWarmer.onAgentSettled()` stops the run the moment the turn settles in that mode (`core/cache-warmer.js:145`),
+while the ask is emitted only from `refresh()` - so a one-request-per-turn session never reaches its 27-minute timer
+and `.pi/cache-warm/log.jsonl` is never created. Measured: all 13 pods checked have `cacheWarming` unset and none has
+a decision log. Reproduced both halves in an isolated `PI_CODING_AGENT_DIR` against a stub upstream on a model with
+`promptCache.short: 60` (so `getCacheWarmingDelayMs` schedules 50 s): `cacheWarming: "streaming"` produced
+`agent_settled` and no row; `cacheWarming: "idle"` produced a row 50 s after the request carrying
+`phase:"idle"`, `continuationProbability:0.15` and `actionFromPi:"stop"`. Two consequences. The quiet-window path this
+section describes only exists with `cacheWarming: "idle"`, and that key is read from **global** settings -
+`SettingsManager.getCacheWarmingMode()` (settings-manager.js:725) looks at `globalSettings` only, so a project
+`.pi/settings.json` cannot set it - and on the pods the durable place is `docker-entrypoint.sh`, because
+`/root/.pi/agent/settings.json` is not mounted (the `pi install` hook writes it into the container layer). And a
+second blocker stands even with the mode flipped: `rooter/auto` declares no `cost`, so Pi computes
+`warmCost:0 missCost:0`, `expectedSavings 0 < $0.05`, and answers `stop` by itself - which leaves this extension's
+override as the only thing that could warm, and prices the decision in the wrong currency (rooter's miss penalty is
+1.2 s against 129 s, not cents).
 
 The policy is in `pi-coding-agent/dist/core/cache-warmer.js` on 1.5.0 and, from 1.6.0, split between that file
 (which owns scheduling) and `pi-ai/dist/cache-warming.js` (which owns the numbers); the constants are the same in
@@ -547,7 +565,7 @@ against a $0.05 floor. On boxes we own, warming is a latency transfer and never 
 | Ceilings | Pi's own, which decide what a catalogue may ever say: a refresh is scheduled at `min(short × 0.9, short − 10s)` measured from the request that opened the run, and Pi stops a run whose next refresh falls past 30 minutes after that (60 while it streams). 2,000s is therefore the largest `short` whose refresh (1,800s) merely *touches* the horizon, and any elapsed time pushes it past, so a declared value is a **re-arm interval** — `1800` schedules 27 minutes out with headroom — and never a claim about how long a prefix lives. What the prefix actually does is measured: rooter's probe held a 33,761-token prefix on sushi to **56.7 min** (read off SSD) and missed at **77.0 min**, counting age from the **last write**, so both 1800 and 1500 sit well inside real survival and the choice between them is which tier the refresh reads back from (hot demotes to SSD within ~24 min under load, which is rooter's argument for 1500) |
 | Ownership | Also answers `cache_warming_decision` from the summarisation side (`idle-compaction.ts`), and Pi merges that event by taking the last handler that answered in load order. This extension watches `session_before_compact` / `session_compact` / `session_compact_failed` and holds the veto itself, so a warm never depends on which of the two Pi loaded first |
 | Header | Stamps `X-Turn-Catalyst` (`chat` / `terminal` / `peer` / `warm`) on requests bound for rooter, and only for a request that is going there. Rooter started recording the value on 2026-11-29 and cannot derive it - a POST looks the same whether a person, a peer, a schedule or a cache refresh put it there (`docs/usage-attribution.md`, rooter `d0cd9ce`), so the caller that knows has to say. It is stamped here rather than in `rooter-route.ts` for one reason: a cache refresh is the case the label exists for, and only the extension that approved the refresh can still tell it from a turn. Stamped once per approval, and a real turn clears it, so an approval Pi never dispatched cannot follow the next human request |
-| Evidence | `.pi/cache-warm/log.jsonl`, one JSON line per decision: Pi's own `warmCost` / `missCost` / `continuationProbability`, what this extension answered, `gateVerdict` when observing, `catalyst` and `catalystBasis` (never the turn's text), `catalystVetoed` when that rule alone stopped a spend, the median recompute it priced from, whether that price was observed or table-derived, the rhythm, and `evidenceSource` when rooter could not be read |
+| Evidence | `.pi/cache-warm/log.jsonl`, one JSON line per decision: Pi's own `warmCost` / `missCost` / `continuationProbability`, what this extension answered, `gateVerdict` when observing, `catalyst` and `catalystBasis` (never the turn's text), `catalystVetoed` when that rule alone stopped a spend, the median recompute it priced from, whether that price was observed or table-derived, the rhythm, and `evidenceSource` when rooter could not be read. Rooter's own per-call ring is wiped by every roll of its deployment, so `hack/telemetry-harvest.mjs` pulls it into `.pi/telemetry/events.jsonl` continuously, reporting `gap` (its `boot_id` changed - re-read with no cursor) and `cursor_reset` (a stored cursor larger than a shorter ring - re-read from 0) instead of silently reading an empty page, and recording `dropped_total` as the bound on rows no consumer can recover |
 | Log failure | A log is a diagnostic and must never be a cost. Every decision races its own write against `logTimeoutMs` — `appendFile` has no signal to cancel, so the ceiling is a `Promise.race`, not a timeout handed to the call — and a write that blows the ceiling shuts the log for `logRetryMs` rather than buying another wedged write on the next decision (one blocked worker is an incident; a decision per turn each wedging one ends with the thread pool exhausted and every decision paying the full ceiling). Both kinds of failure, fast and wedged, are reported by `/cache-warm` as `log problem: N write(s) failed (…) and M decision(s) were not written…`, because an unwritable log is the state in which a tool that says nothing looks healthy. The decision is unchanged either way and still answers Pi |
 
 **What this extension's tests are not allowed to do** (they broke this once, and it cost three red pipelines):

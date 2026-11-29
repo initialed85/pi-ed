@@ -24,3 +24,7 @@ coverage/
 
 # Probe artifacts (rooter event ring samples etc.)
 .tmp/
+
+# Rooter event harvest (`.pi/telemetry/`): pulled rows and the harvester cursor state. Local data,
+# not source - the cursor belongs to one pod and means nothing to a reader of the repo.
+.pi/telemetry/
