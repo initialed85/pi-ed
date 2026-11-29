@@ -63,6 +63,7 @@ async function main() {
   const seen = new Set(state.seenIds);
   let firstRead = true;
   let pageDropped = null;
+  let restarted = false;
 
   for (let page = 0; page < 20; page += 1) {
     const url = `${ORIGIN}/rooter/events?limit=${PAGE_LIMIT}${cursor > 0 ? `&cursor=${cursor}` : ""}`;
@@ -78,11 +79,13 @@ async function main() {
       if (bootId && currentBoot && bootId !== currentBoot) {
         notes.push(`gap: boot ${bootId} -> ${currentBoot}, re-reading without a cursor`);
         cursor = 0;
+        restarted = true;
         seen.clear();
         state.gaps = (state.gaps ?? 0) + 1;
       } else if (cursor > (body.available ?? 0)) {
         notes.push(`cursor_reset: stored cursor ${cursor} > available ${body.available}, re-reading from 0`);
         cursor = 0;
+        restarted = true;
         state.cursorResets = (state.cursorResets ?? 0) + 1;
       }
       bootId = currentBoot;
@@ -99,6 +102,15 @@ async function main() {
     }
 
     const next = Number.isInteger(body.cursor) ? body.cursor : cursor;
+    // A cursor reset is discovered *after* the page that proved it dead, and that page is legitimately empty -
+    // rooter answers 200 with nothing and echoes the stale cursor back. Breaking on it is how the harvester
+    // silently stops appending: on 29 Nov it read the dead page, reset to 0, then broke on `rows.length <
+    // PAGE_LIMIT` with 0 rows and never re-read the fresh ring (885 rows kept, 684 missed). So a page that
+    // triggered a reset is re-fetched from the new cursor instead of ending the run.
+    if (restarted) {
+      restarted = false;
+      continue;
+    }
     // A page that returns nothing after a full ring means the cursor is spent; stop rather than spin.
     if (rows.length === 0 || next <= cursor) {
       cursor = Math.max(cursor, next);

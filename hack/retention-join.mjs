@@ -1,0 +1,331 @@
+#!/usr/bin/env node
+/**
+ * Join idle-compaction events with the next call on the same session, and bucket the gap against the retention
+ * band rooter actually measures (low end 47.7 min, band 47.7-59.4 min, pressure-shaped not clock-shaped).
+ *
+ * Read-only: it reads `.pi/telemetry/events.jsonl` (rooter's ring, harvested by telemetry-harvest.mjs), every
+ * pod's `.pi/idle-compaction/log.jsonl` (rows stamp `at`, not `ts`) and every pod's `.pi/rooter-route/log.jsonl`
+ * (the only place a full sessionId appears, so it is how a pod is matched to a rooter `key` prefix).
+ *
+ * Statuses are never filtered. ~40% of the fleet's rows are 499 client aborts and they still write a cache
+ * entry, so dropping them changes the answer; they are reported as their own aggregate.
+ *
+ * Cache accounting stays split by provenance:
+ *   sushi   - carries prompt_tokens_computed / prefill_ms / cache_hit_rate. Measured.
+ *   strata  - carries only cached_tokens. Hit rate is computed as cached/prompt and labelled derived, because
+ *             nothing in that rung reports what it actually recomputed.
+ */
+import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
+const ROOT = join(import.meta.dirname, "..");
+const WORKSPACE = process.env.WORKSPACE_ROOT ?? "/workspace";
+const LARGE_PREFIX_TOKENS = 20_000; // "large prefix" for this read
+const MUTATION_TOKENS = 5_000; // a prompt_tokens jump this big counts as prefix mutation
+const BAND = { low: 47.7, high: 59.4 }; // rooter's measured retention band, minutes
+const BUCKETS = [
+  ["< 15 min", (g) => g < 15],
+  ["15-30 min", (g) => g >= 15 && g < 30],
+  ["30-47.7 min (under the band)", (g) => g >= 30 && g < BAND.low],
+  [`47.7-59.4 min (the band)`, (g) => g >= BAND.low && g <= BAND.high],
+  ["> 59.4 min (past the band)", (g) => g > BAND.high],
+];
+
+function rows(path) {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => {
+    try {
+      return JSON.parse(l);
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+}
+
+const events = rows(join(ROOT, ".pi/telemetry/events.jsonl"))
+  .filter((r) => typeof r.ts === "string" && Number.isFinite(Date.parse(r.ts)))
+  .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+
+const pods = readdirSync(WORKSPACE, { withFileTypes: true })
+  .filter((d) => d.isDirectory() && existsSync(join(WORKSPACE, d.name, ".pi/rooter-route/log.jsonl")))
+  .map((d) => d.name);
+
+// pod -> full sessionIds, from that pod's own route log (rooter only ever reports a `key` prefix)
+const sessionToPod = new Map();
+for (const pod of pods) {
+  for (const r of rows(join(WORKSPACE, pod, ".pi/rooter-route/log.jsonl"))) {
+    const id = r.sessionId ?? r.session;
+    if (typeof id === "string") sessionToPod.set(id.slice(0, 10), pod);
+  }
+}
+
+const compactions = [];
+for (const pod of pods) {
+  for (const r of rows(join(WORKSPACE, pod, ".pi/idle-compaction/log.jsonl"))) {
+    if (r.kind !== "compact" && r.kind !== "compacted") continue;
+    const at = Date.parse(r.at ?? r.ts ?? "");
+    if (!Number.isFinite(at)) continue;
+    compactions.push({ pod, at: r.at, ms: at, trigger: r.trigger, freed: r.freed, tokensBefore: r.tokensBefore });
+  }
+}
+
+const bySession = new Map();
+for (const e of events) {
+  const s = (e.key ?? "").replace(/^h:/, "");
+  if (!s) continue;
+  (bySession.get(s) ?? bySession.set(s, []).get(s)).push(e);
+}
+
+function hit(e) {
+  // provenance split: sushi reports what it recomputed, strata does not
+  if (e.backend === "sushi" && Number.isFinite(e.cache_hit_rate)) {
+    return { rate: e.cache_hit_rate, kind: "measured", computed: e.prompt_tokens_computed, prefill: e.prefill_ms };
+  }
+  const prompt = e.prompt_tokens ?? 0;
+  const cached = e.cached_tokens ?? 0;
+  if (prompt <= 0) return { rate: null, kind: "no prompt_tokens" };
+  return { rate: cached / prompt, kind: "derived" };
+}
+
+const joins = [];
+for (const c of compactions) {
+  // A pod can hold several sessions in the window. The compaction belongs to the one that was live when it
+  // happened, so only sessions with a request in the 60 minutes before the compaction are candidates, and the
+  // join is the next call on that session.
+  let best = null;
+  for (const [session, list] of bySession) {
+    if (sessionToPod.get(session) !== c.pod) continue;
+    const i = list.findIndex((e) => Date.parse(e.ts) > c.ms);
+    if (i < 0) continue;
+    const prev = list[i - 1];
+    if (!prev || c.ms - Date.parse(prev.ts) > 60 * 60_000) continue;
+    if (!best || Date.parse(list[i].ts) < Date.parse(best.e.ts)) best = { session, list, i, e: list[i] };
+  }
+  if (best) {
+    const { session, list, i, e } = best;
+    const gap = (Date.parse(e.ts) - c.ms) / 60_000;
+    const prev = list[i - 1];
+    const h = hit(e);
+    joins.push({
+      pod: c.pod,
+      session,
+      trigger: c.trigger,
+      gap,
+      gapBucket: BUCKETS.find(([, f]) => f(gap))?.[0] ?? "?",
+      status: e.status,
+      backend: e.backend,
+      prompt: e.prompt_tokens ?? 0,
+      cached: e.cached_tokens ?? 0,
+      rate: h.rate,
+      rateKind: h.kind,
+      computed: h.computed,
+      prefill: h.prefill,
+      large: (e.prompt_tokens ?? 0) >= LARGE_PREFIX_TOKENS,
+      jump: prev ? (e.prompt_tokens ?? 0) - (prev.prompt_tokens ?? 0) : null,
+      sincePrev: prev ? (Date.parse(e.ts) - Date.parse(prev.ts)) / 60_000 : null,
+      compactFreed: c.freed,
+    });
+  }
+}
+
+const large = joins.filter((j) => j.large);
+const agg = (list) => {
+  const rated = list.filter((j) => Number.isFinite(j.rate));
+  const miss = rated.filter((j) => j.rate < 0.5);
+  return {
+    n: list.length,
+    rated: rated.length,
+    meanRate: rated.length ? rated.reduce((a, j) => a + j.rate, 0) / rated.length : null,
+    misses: miss.length,
+    statuses: list.reduce((a, j) => ({ ...a, [j.status]: (a[j.status] ?? 0) + 1 }), {}),
+  };
+};
+
+const fmt = (n) => (n === null || n === undefined ? "-" : typeof n === "number" ? n.toFixed(2) : n);
+const out = [];
+out.push(`events ${events.length}  ts ${events[0]?.ts} -> ${events.at(-1)?.ts}`);
+out.push(`compaction events ${compactions.length}  joins ${joins.length}  large-prefix joins (>= ${LARGE_PREFIX_TOKENS.toLocaleString()} prompt tokens) ${large.length}`);
+out.push("");
+out.push(`ALL STATUSES, large prefix. Band rooter measures: ${BAND.low}-${BAND.high} min.`);
+for (const [name, fn] of BUCKETS) {
+  const bucket = large.filter((j) => fn(j.gap));
+  const a = agg(bucket);
+  out.push(
+    `  ${name.padEnd(30)} n ${String(a.n).padStart(3)}  mean hit ${fmt(a.meanRate)}  <50% hits ${String(a.misses).padStart(2)}` +
+      `  status ${JSON.stringify(a.statuses)}`,
+  );
+}
+out.push("");
+out.push("By provenance (large prefix):");
+for (const backend of ["sushi", "strata"]) {
+  const list = large.filter((j) => j.backend === backend);
+  const a = agg(list);
+  const kind = backend === "sushi" ? "measured cache_hit_rate" : "derived cached/prompt";
+  out.push(`  ${backend.padEnd(7)} ${kind.padEnd(24)} n ${String(a.n).padStart(3)}  mean ${fmt(a.meanRate)}  <50% ${a.misses}`);
+  if (backend === "sushi") {
+    const comp = list.filter((j) => Number.isFinite(j.computed));
+    out.push(
+      `          recomputed tokens, mean ${fmt(comp.reduce((a, j) => a + j.computed, 0) / (comp.length || 1))}` +
+        ` of mean prefix ${fmt(comp.reduce((a, j) => a + j.prompt, 0) / (comp.length || 1))}` +
+        `  prefill_ms mean ${fmt(comp.reduce((a, j) => a + (j.prefill ?? 0), 0) / (comp.length || 1))}`,
+    );
+  }
+}
+out.push("");
+out.push("Prefix mutation vs elapsed time (large prefix, all statuses):");
+const cells = {
+  "mutated prefix, gap under the band": large.filter((j) => (j.jump ?? 0) >= MUTATION_TOKENS && j.gap < BAND.low),
+  "mutated prefix, gap past the band": large.filter((j) => (j.jump ?? 0) >= MUTATION_TOKENS && j.gap > BAND.high),
+  "same prefix, gap under the band": large.filter((j) => Math.abs(j.jump ?? 0) < MUTATION_TOKENS && j.gap < BAND.low),
+  "same prefix, gap past the band": large.filter((j) => Math.abs(j.jump ?? 0) < MUTATION_TOKENS && j.gap > BAND.high),
+};
+for (const [k, list] of Object.entries(cells)) {
+  const a = agg(list);
+  out.push(`  ${k.padEnd(36)} n ${String(a.n).padStart(3)}  mean hit ${fmt(a.meanRate)}  <50% hits ${a.misses}`);
+}
+out.push("");
+out.push("Sessions with the worst large-prefix joins, by name:");
+const worst = [...large].filter((j) => Number.isFinite(j.rate)).sort((a, b) => a.rate - b.rate).slice(0, 10);
+for (const j of worst) {
+  out.push(
+    `  ${j.pod.padEnd(10)} ${j.session.padEnd(11)} ${String(j.gap.toFixed(1)).padStart(6)} min  prompt ${String(j.prompt).padStart(6)}` +
+      `  cached ${String(j.cached).padStart(6)}  hit ${fmt(j.rate)} (${j.rateKind})  ${j.backend}  status ${j.status}` +
+      `  jump ${j.jump ?? "-"}  trigger ${j.trigger ?? "-"}`,
+  );
+}
+out.push("");
+out.push("Gaps between a compaction and the next call, all joins, all statuses:");
+const gaps = large.map((j) => j.gap).sort((a, b) => a - b);
+if (gaps.length) {
+  const q = (p) => gaps[Math.min(gaps.length - 1, Math.floor(p * gaps.length))];
+  out.push(`  p10 ${q(0.1).toFixed(1)}  p50 ${q(0.5).toFixed(1)}  p90 ${q(0.9).toFixed(1)}  max ${gaps.at(-1).toFixed(1)} min`);
+}
+
+// ---------------------------------------------------------------------------
+// Does prefix mutation predict a miss better than elapsed time? The join above only looks at post-compaction
+// calls, which cannot separate the two causes: a compaction both mutates the prefix and usually follows idle.
+// So the second half uses the whole population: every large-prefix call, with (a) elapsed since that session's
+// previous call and (b) whether a compaction landed between them, measured on sushi and derived on strata.
+// ---------------------------------------------------------------------------
+const compByPod = new Map();
+for (const c of compactions) (compByPod.get(c.pod) ?? compByPod.set(c.pod, []).get(c.pod)).push(c.ms);
+for (const v of compByPod.values()) v.sort((a, b) => a - b);
+
+const population = [];
+for (const [session, list] of bySession) {
+  const pod = sessionToPod.get(session);
+  if (!pod) continue;
+  const comp = compByPod.get(pod) ?? [];
+  for (let i = 1; i < list.length; i += 1) {
+    const e = list[i];
+    const prev = list[i - 1];
+    const prompt = e.prompt_tokens ?? 0;
+    if (prompt < LARGE_PREFIX_TOKENS) continue;
+    const sincePrev = (Date.parse(e.ts) - Date.parse(prev.ts)) / 60_000;
+    const t = Date.parse(e.ts);
+    const compactionBetween = comp.some((ms) => ms > Date.parse(prev.ts) && ms <= t);
+    const h = hit(e);
+    population.push({
+      pod,
+      session,
+      sincePrev,
+      delta: prompt - (prev.prompt_tokens ?? 0),
+      compactionBetween,
+      status: e.status,
+      backend: e.backend,
+      prompt,
+      cached: e.cached_tokens ?? 0,
+      rate: h.rate,
+      rateKind: h.kind,
+    });
+  }
+}
+
+const GAP_BUCKETS = [
+  ["0-5 min", (g) => g < 5],
+  ["5-15 min", (g) => g >= 5 && g < 15],
+  ["15-30 min", (g) => g >= 15 && g < 30],
+  ["30-47.7 min", (g) => g >= 30 && g < BAND.low],
+  [`${BAND.low}-${BAND.high} min`, (g) => g >= BAND.low && g <= BAND.high],
+  [`> ${BAND.high} min`, (g) => g > BAND.high],
+];
+
+out.push("");
+out.push(`Population: every call >= ${LARGE_PREFIX_TOKENS.toLocaleString()} prompt tokens with a prior call on the same session.`
+  + ` n ${population.length}, all statuses.`);
+out.push("Each elapsed bucket split by whether a compaction mutated the prefix in between:");
+for (const [name, fn] of GAP_BUCKETS) {
+  const inBucket = population.filter((p) => fn(p.sincePrev));
+  const withComp = agg(inBucket.filter((p) => p.compactionBetween));
+  const without = agg(inBucket.filter((p) => !p.compactionBetween));
+  out.push(
+    `  ${name.padEnd(16)} total ${String(inBucket.length).padStart(4)}` +
+      `  | compaction between: n ${String(withComp.n).padStart(3)} mean hit ${fmt(withComp.meanRate)}` +
+      `  | no compaction: n ${String(without.n).padStart(3)} mean hit ${fmt(without.meanRate)}`,
+  );
+}
+
+out.push("");
+out.push("Held across compaction-mutated calls only - does elapsed time add anything on top of the mutation?");
+for (const [name, fn] of GAP_BUCKETS) {
+  const list = population.filter((p) => p.compactionBetween && fn(p.sincePrev));
+  const a = agg(list);
+  out.push(`  ${name.padEnd(16)} n ${String(a.n).padStart(3)}  mean hit ${fmt(a.meanRate)}  <50% hits ${String(a.misses).padStart(2)}`);
+}
+out.push("");
+out.push("Same question with prefix change measured as a token delta instead of a compaction event (all large-prefix calls):");
+for (const [label, fn] of [
+  ["delta within +/-2,000", (d) => Math.abs(d) <= 2000],
+  ["shrank by 2,000-20,000", (d) => d < -2000 && d >= -20000],
+  ["shrank by >20,000", (d) => d < -20000],
+  ["grew by >2,000", (d) => d > 2000],
+]) {
+  const list = population.filter((p) => fn(p.delta));
+  const a = agg(list);
+  const longGap = list.filter((p) => p.sincePrev > BAND.high);
+  const la = agg(longGap);
+  out.push(
+    `  ${label.padEnd(22)} n ${String(a.n).padStart(4)}  mean hit ${fmt(a.meanRate)}  <50% ${String(a.misses).padStart(3)}` +
+      `   of which gap > ${BAND.high} min: n ${String(la.n).padStart(3)} mean hit ${fmt(la.meanRate)}`,
+  );
+}
+out.push("");
+out.push(`Population bucketed by elapsed since the session's previous call, split by rung:`);
+for (const [name, fn] of GAP_BUCKETS) {
+  const inBucket = population.filter((p) => fn(p.sincePrev));
+  for (const [b, kind] of [["sushi", "measured"], ["strata", "derived"]]) {
+    const a = agg(inBucket.filter((p) => p.backend === b));
+    out.push(
+      `  ${name.padEnd(16)} ${b.padEnd(7)} ${kind.padEnd(8)} n ${String(a.n).padStart(4)}  mean hit ${fmt(a.meanRate)}` +
+        `  <50% ${String(a.misses).padStart(3)}  status ${JSON.stringify(a.statuses)}`,
+    );
+  }
+}
+
+out.push("");
+out.push("Named sessions that held a large prefix past the band with no compaction between:");
+const survivors = population
+  .filter((p) => !p.compactionBetween && p.sincePrev > BAND.high && Number.isFinite(p.rate))
+  .sort((a, b) => b.sincePrev - a.sincePrev)
+  .slice(0, 12);
+for (const p of survivors) {
+  out.push(
+    `  ${p.pod.padEnd(10)} ${p.session.padEnd(11)} gap ${String(p.sincePrev.toFixed(1)).padStart(7)} min` +
+      `  prompt ${String(p.prompt).padStart(6)}  cached ${String(p.cached).padStart(6)}  hit ${fmt(p.rate)} (${p.rateKind})` +
+      `  ${p.backend}  status ${p.status}  delta ${p.delta}`,
+  );
+}
+out.push("");
+out.push("Named sessions that mutated and missed inside the band:");
+const mutated = population
+  .filter((p) => p.compactionBetween && p.sincePrev < BAND.low && Number.isFinite(p.rate) && p.rate < 0.5)
+  .slice(0, 12);
+for (const p of mutated) {
+  out.push(
+    `  ${p.pod.padEnd(10)} ${p.session.padEnd(11)} gap ${String(p.sincePrev.toFixed(1)).padStart(7)} min` +
+      `  prompt ${String(p.prompt).padStart(6)}  cached ${String(p.cached).padStart(6)}  hit ${fmt(p.rate)} (${p.rateKind})` +
+      `  ${p.backend}  status ${p.status}  delta ${p.delta}`,
+  );
+}
+
+console.log(out.join("\n"));
