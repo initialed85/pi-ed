@@ -496,10 +496,14 @@ below and the fixture numbers are not evidence for either half.
 | `claude-sonnet-4-5` … `claude-sonnet-4-6` | 0.3 | 3.75 | 229,885 | 15,873 |
 | `claude-haiku-4-5` | 0.1 | 1.25 | 689,655 | 47,619 |
 
-  The fleet's live prompts measured on 2026-11-30 run 92k-225k, so at the opus-class level a large session
-  clears the idle bar and a mid-sized one does not; at the sonnet-class level almost none do. The same models
-  clear trivially while streaming (4k-24k), which is the half of Pi's economics that is obviously tuned to be
-  reachable.
+  Our own prompt sizes depend on which measure is taken, and that is **not resolved here**: the 2,690 rooter
+  calls harvested for this pod's agents from 2026-11-29 09:00Z to 2026-11-30 05:22Z have median 67,121 tokens,
+  p90 103,373 and maximum 117,753 - **none reaches the 137,931 the opus-class idle bar needs**. A separate
+  cross-pod read on 2026-11-30 reports live session contexts of 92k-225k (median 133k-163k), which would clear
+  it for the larger sessions. Per-call `prompt_tokens` and session context size are different measures, and the
+  gap between them decides whether idle warming is reachable on this fleet at all, so it is recorded as open.
+  The same models clear the bar trivially while streaming (4k-24k), which is the half of Pi's economics that is
+  obviously tuned to be reachable.
 - **The fleet currently has neither number.** `rooter/auto` declares `promptCache` with no `cost` block, so
   `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run stops before
   any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
