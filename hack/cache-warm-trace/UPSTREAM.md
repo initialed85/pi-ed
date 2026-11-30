@@ -555,7 +555,8 @@ T >= (50,000 + outputRate) / (0.15 * cacheWrite - 1.15 * cacheRead)
 ```
 
 The denominator alone is the ratio floor we quote above: warming is never economic when
-`cacheWrite <= 7.67 * cacheRead`, whatever the prompt size. At the shipped catalogue entries:
+`cacheWrite <= 7.67 * cacheRead` (the floor is exactly `1.15 / 0.15`), whatever the prompt size. At the shipped
+catalogue entries:
 
 | entry | input / output / cacheRead / cacheWrite | idle bar |
 | --- | --- | --- |
@@ -564,15 +565,39 @@ The denominator alone is the ratio floor we quote above: warming is never econom
 | `claude-sonnet-4-5` | 3 / 15 / 0.3 / 3.75 | 229,954 |
 | `claude-haiku-4-5` | 1 / 5 / 0.1 / 1.25 | 689,724 |
 
+**Absolute price level moves the bar the opposite way to intuition: cheaper declared prices raise it.** The
+numerator is fixed by the $0.05 floor, so scaling every rate by `k` scales the bar by `1/k`. Scaling the
+`claude-opus-4-5` entry by a factor, ratio held at 12.5:
+
+| declared level | idle bar |
+| --- | --- |
+| 2.0x list (10 / 50 / 1 / 12.5) | 69,035 |
+| 1.0x list (5 / 25 / 0.5 / 6.25) | 138,000 |
+| 0.5x list | 275,932 |
+| 0.2x list (a typical reseller) | 689,725 |
+| 0.1x list | 1,379,380 |
+
+What actually lowers the bar is the **ratio**, at fixed absolute prices - holding `cacheWrite` at 5 and dropping
+`cacheRead`: ratio 25 -> 96,192, ratio 50 -> 78,772, ratio 100 -> 72,231. So `claude-opus-5-5` sitting at 96,192 is
+not "cheaper than opus", it is `cacheRead 0.2 / cacheWrite 5` (ratio 25) with near-list absolutes.
+
+That settles the cost question for a discounted route. Arming a window of `W` tokens needs
+`0.15 * cacheWrite - 1.15 * cacheRead >= (50,000 + outputRate) / W`; for `W = 131,072` that is **0.3816 $/M**, which
+requires a declared `cacheWrite` of 2.95 $/M at `cacheRead 0.05`, 3.31 at 0.1 and 4.08 at 0.2. A route billed below
+list does not have those numbers - the bar for a 0.2x-list entry is 689,725 tokens, over five times the window.
+**There is no truthful price table that arms idle warming on `rooter/auto`: only a declaration with a
+near-list-or-above `cacheWrite` would, and that is a fiction about what the route charges.**
+
 `rooter/auto` declares `contextWindow: 131,072` (every entry in `models.json` on every pod; home-ops
 `configmap-credentials.yaml:86`). Measured counts in this section are pi-bot's sweep of every pod's session JSONLs
 on 2026-11-30; the bars are derived from the shipped catalogue entries quoted in the table. **The opus-class bar is 6.9k tokens larger than the entire window the route
 declares**, so on `auto` idle warming is unreachable by construction, not by configuration: no session size, no
 `cost` block at opus prices and no identity fix can arm it. Sampling agrees - live route only (model id `auto`, 16
 pods, 31,793 assistant turns carrying `usage`, max 120,706): **0 turns at or above 137,931**. Put the bar at
-`claude-opus-5-5`'s 96,192, which is inside the window, and 6,593 of those turns (20.74%) clear it. That is the
-actual choice: an opus-price table buys a permanently inert setting, which is worse than the silence we have now
-because it reads as a decision that was made.
+`claude-opus-5-5`'s 96,192, which is inside the window, and 6,593 of those turns (20.74%) clear it - but that entry
+is priced near list, and the scaling above shows a discounted table moves the bar back outside. So the honest
+statement is that an opus-price table buys a permanently inert setting, which is worse than the silence we have now
+because it reads as a decision that was made, while a truthful table for a discounted route is inert by arithmetic.
 
 
 
@@ -640,8 +665,9 @@ the 1,800 s window - and in our fleet it never gets there, because the run is di
    traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar and 0.24% clear the
    sonnet-class one - but every one of those 332 belongs to `openai/gpt-5.6-luna`, which this fleet stopped using
    on 2026-11-29, while `auto` (31,793 turns, max 120,706) never reaches it. And it cannot reach it: the bar is
-   above the `contextWindow` we declare for that route. Is 0.15 meant to sit that high, or is it calibrated
-   for a continuation rate that does not match how idle sessions really resume?
+   above the `contextWindow` we declare for that route. And because the bar scales inversely with the declared
+   price level, a truthful table for a discounted route moves it further out of reach, not closer. Is 0.15 meant to
+   sit that high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
 7. When the economic bar for a model is larger than that model's own declared `contextWindow` - which is true of
    `rooter/auto` at your opus-class prices - would it be worth saying so explicitly, at the point of
    configuration, rather than returning `stop` once per session forever? An unreachable bar currently looks

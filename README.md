@@ -498,8 +498,11 @@ neither is the quiet window this section used to blame:
    entry with no `cost` gets zeros from `provider-composer.js:108`. The idle bar is
    `(50,000 + outputRate) / (0.15 * cacheWrite - 1.15 * cacheRead)` tokens - 138,000 at opus-class catalogue prices,
    96,192 at `claude-opus-5-5`'s 4 / 20 / 0.2 / 5 - and `rooter/auto` declares `contextWindow: 131072`, so an opus-price
-   table puts the bar above the window the route declares and warms nothing forever. Measured on the live route (16
-   pods, 31,793 assistant turns carrying `usage`, max 120,706): 0 turns reach 137,931, 20.74% reach 96,192.
+   table puts the bar above the window the route declares and warms nothing forever. The bar moves inversely with the
+   price level (the $0.05 floor is fixed): 0.2x-list prices give 689,725 tokens, so no truthful table for a discounted
+   route arms idle warming here - only a near-list `cacheWrite` declaration would, and that would be a fiction. Measured
+   on the live route (16 pods, 31,793 assistant turns carrying `usage`, max 120,706): 0 turns reach 137,931, 20.74%
+   reach 96,192.
 
 The identity check is `messages.every((m, i) => current[i] === message)` (`sdk.js:213-222`, compared against
 `agent.state.messages` at timer time), so a replaced transcript object invalidates the run. The probe shows what
