@@ -4,6 +4,12 @@ import { fileURLToPath } from "node:url";
 
 import { createFakePi, createContext } from "./harness.ts";
 import { idleCompactionInstructions } from "../lib/compaction.ts";
+import {
+  applyRetractions,
+  claimedValues,
+  collectRetractions,
+  findUncitedNumbers,
+} from "../lib/retractions.ts";
 
 const MODULE = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -26,7 +32,10 @@ const SUMMARY_OUTPUT_TOKENS = 8192;
 // using the same number the guard is.
 const SUMMARY_MAX_CHARS = SUMMARY_TARGET_TOKENS * 4;
 
-function makeCompaction(summary: string, usage: Record<string, number> = { output: 900 }) {
+function makeCompaction(
+  summary: string,
+  usage: Record<string, number> = { output: 900 },
+) {
   return {
     summary,
     firstKeptEntryId: "entry-7",
@@ -39,19 +48,31 @@ function makeCompaction(summary: string, usage: Record<string, number> = { outpu
 function makePreparation() {
   return {
     firstKeptEntryId: "entry-7",
-    messagesToSummarize: [{ role: "user", content: [{ type: "text", text: "do the thing" }] }],
+    messagesToSummarize: [
+      { role: "user", content: [{ type: "text", text: "do the thing" }] },
+    ],
     turnPrefixMessages: [],
     isSplitTurn: false,
     tokensBefore: 120000,
     previousSummary: "earlier summary of the same task",
-    fileOps: { read: new Set<string>(["/work/kept.ts"]), written: new Set<string>(), edited: new Set<string>() },
+    fileOps: {
+      read: new Set<string>(["/work/kept.ts"]),
+      written: new Set<string>(),
+      edited: new Set<string>(),
+    },
     // The session's real settings: a threshold of 16384 reserve tokens, which is what makes the
     // default 13107-token cap too small for a reasoning model.
     settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 12000 },
   };
 }
 
-function makeEvent(options: { aborted?: boolean; customInstructions?: string; branchEntries?: unknown[] } = {}) {
+function makeEvent(
+  options: {
+    aborted?: boolean;
+    customInstructions?: string;
+    branchEntries?: unknown[];
+  } = {},
+) {
   const controller = new AbortController();
   if (options.aborted) controller.abort();
   return {
@@ -97,7 +118,9 @@ beforeEach(() => {
 describe("compaction summary guard", () => {
   it("summarises with a bounded response and no thinking", async () => {
     const { event, result } = await run(makeEvent());
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: GOOD }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: GOOD }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(1);
 
     const args = mockCompact.mock.calls[0]!;
@@ -105,7 +128,9 @@ describe("compaction summary guard", () => {
     expect(args[2]).toBe("test-api-key");
     // reserveTokens is only read here to size the response cap; the copy keeps the session's
     // real trigger threshold intact.
-    expect(args[0].settings.reserveTokens).toBe(Math.ceil(SUMMARY_OUTPUT_TOKENS / 0.8));
+    expect(args[0].settings.reserveTokens).toBe(
+      Math.ceil(SUMMARY_OUTPUT_TOKENS / 0.8),
+    );
     expect(event.preparation.settings.reserveTokens).toBe(16384);
     // The preparation handed to Pi is a copy, so the session's settings are untouched.
     expect(args[0]).not.toBe(event.preparation);
@@ -117,8 +142,12 @@ describe("compaction summary guard", () => {
     await run(makeEvent({ customInstructions: "focus on the deploy" }));
     const instructions = mockCompact.mock.calls[0]![4] as string;
     expect(instructions.startsWith("focus on the deploy\n\n")).toBe(true);
-    expect(instructions).toContain(`Length budget (hard requirement): keep the whole summary under ${SUMMARY_TARGET_TOKENS} tokens`);
-    expect(instructions).toContain("never let it grow just because the conversation or a previous summary is long");
+    expect(instructions).toContain(
+      `Length budget (hard requirement): keep the whole summary under ${SUMMARY_TARGET_TOKENS} tokens`,
+    );
+    expect(instructions).toContain(
+      "never let it grow just because the conversation or a previous summary is long",
+    );
   });
 
   it("passes the model's auth, headers and env through", async () => {
@@ -126,7 +155,11 @@ describe("compaction summary guard", () => {
       apiKeyResult: {
         ok: true,
         apiKey: "sk-from-registry",
-        headers: { "x-provider": "laya", "x-numeric": 7 as unknown as string, "x-null": null as unknown as string },
+        headers: {
+          "x-provider": "laya",
+          "x-numeric": 7 as unknown as string,
+          "x-null": null as unknown as string,
+        },
         env: { LAYA_KEY: "sk-from-registry" },
       },
     });
@@ -172,9 +205,13 @@ describe("compaction summary guard", () => {
 
     const { result, ui } = await run(makeEvent());
 
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: "shorter" }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: "shorter" }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(2);
-    expect(mockCompact.mock.calls[1]![4]).toContain("Rewrite it from scratch, targeting under 2000 tokens");
+    expect(mockCompact.mock.calls[1]![4]).toContain(
+      "Rewrite it from scratch, targeting under 2000 tokens",
+    );
     expect(ui.notifications.map((n) => n.message)).toEqual([
       "Compaction summary compressed to budget after 1 retries in threshold compaction",
     ]);
@@ -183,10 +220,16 @@ describe("compaction summary guard", () => {
   // The case that kept firing in practice: ~5000 against a 4000 budget. The old code retried twice and
   // then fell back to the default path, which is the thing this extension exists to avoid.
   it("accepts a slightly over-budget summary instead of spending two more calls", async () => {
-    mockCompact.mockResolvedValue(makeCompaction(GOOD, { output: Math.round(SUMMARY_TARGET_TOKENS * 1.25) }));
+    mockCompact.mockResolvedValue(
+      makeCompaction(GOOD, {
+        output: Math.round(SUMMARY_TARGET_TOKENS * 1.25),
+      }),
+    );
     const { result, ui } = await run(makeEvent());
 
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: GOOD }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: GOOD }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(1);
     expect(ui.notifications.map((n) => n.message)).toEqual([
       "Compaction summary guard: summary used 5000 output tokens (limit 4000); accepted rather than spending two more summarisation calls",
@@ -195,10 +238,14 @@ describe("compaction summary guard", () => {
   });
 
   it("applies the same tolerance to the length estimate when there is no usage", async () => {
-    const slightlyOver = "y".repeat(Math.round(SUMMARY_TARGET_TOKENS * 1.25) * 4);
+    const slightlyOver = "y".repeat(
+      Math.round(SUMMARY_TARGET_TOKENS * 1.25) * 4,
+    );
     mockCompact.mockResolvedValue(makeCompaction(slightlyOver, {}));
     const { result } = await run(makeEvent());
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: slightlyOver }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: slightlyOver }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(1);
   });
 
@@ -209,7 +256,9 @@ describe("compaction summary guard", () => {
       .mockResolvedValueOnce(makeCompaction("tiny", { output: 400 }));
 
     const { result } = await run(makeEvent());
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: "tiny" }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: "tiny" }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(3);
     expect(mockCompact.mock.calls[2]![4]).toContain("at most 1000 tokens");
   });
@@ -220,7 +269,9 @@ describe("compaction summary guard", () => {
       .mockResolvedValueOnce(makeCompaction(oversized, {}))
       .mockResolvedValueOnce(makeCompaction(GOOD, {}));
     const { result } = await run(makeEvent());
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: GOOD }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: GOOD }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(2);
   });
 
@@ -230,7 +281,9 @@ describe("compaction summary guard", () => {
     mockCompact.mockResolvedValue(makeCompaction(GOOD, { output: 9999 }));
     const { result, ui } = await run(makeEvent());
 
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: GOOD }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: GOOD }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(3);
     expect(ui.notifications.at(-1)?.message).toBe(
       `Compaction summary guard: summary used 9999 output tokens (limit 4000); using the ${Math.ceil(GOOD.length / 4)}-token summary rather than default compaction`,
@@ -242,27 +295,44 @@ describe("compaction summary guard", () => {
     mockCompact
       .mockResolvedValueOnce(makeCompaction("x".repeat(9000), { output: 9000 }))
       .mockResolvedValueOnce(makeCompaction("y".repeat(6000), { output: 6000 }))
-      .mockResolvedValueOnce(makeCompaction("z".repeat(30000), { output: 30000 }));
+      .mockResolvedValueOnce(
+        makeCompaction("z".repeat(30000), { output: 30000 }),
+      );
     const { result } = await run(makeEvent());
 
     expect(result).toEqual({
-      compaction: expect.objectContaining({ summary: expect.stringContaining("y".repeat(500)) }),
+      compaction: expect.objectContaining({
+        summary: expect.stringContaining("y".repeat(500)),
+      }),
     });
     expect((result as any).compaction.summary).not.toContain("z".repeat(500));
   });
 
   it("trims a summary that is silly rather than passing it through whole", async () => {
-    const huge = Array.from({ length: 500 }, (_, i) => `line ${i}: ${"x".repeat(80)}`).join("\n");
+    const huge = Array.from(
+      { length: 500 },
+      (_, i) => `line ${i}: ${"x".repeat(80)}`,
+    ).join("\n");
     expect(huge.length).toBeGreaterThan(SUMMARY_MAX_CHARS * 2);
     mockCompact.mockResolvedValue(makeCompaction(huge, { output: 60000 }));
     const { result, ui } = await run(makeEvent());
 
     const summary = (result as any).compaction.summary as string;
     expect(summary.length).toBeLessThanOrEqual(SUMMARY_MAX_CHARS);
-    expect(summary).toContain("truncated by compaction-summary-guard to fit the 4000-token budget");
+    expect(summary).toContain(
+      "truncated by compaction-summary-guard to fit the 4000-token budget",
+    );
     // A line boundary, not a character count: the tail of the last kept line is intact.
-    expect(summary.split("\n").every((line) => /^line \d+: x{80}$/.test(line) || line === "" || line.startsWith("(truncated")))
-      .toBe(true);
+    expect(
+      summary
+        .split("\n")
+        .every(
+          (line) =>
+            /^line \d+: x{80}$/.test(line) ||
+            line === "" ||
+            line.startsWith("(truncated"),
+        ),
+    ).toBe(true);
     expect(ui.notifications.at(-1)?.message).toContain("trimmed to budget");
   });
 
@@ -270,7 +340,9 @@ describe("compaction summary guard", () => {
     mockCompact.mockRejectedValue(new Error("429 rate limited"));
     const { result, ui } = await run(makeEvent());
     expect(result).toBeUndefined();
-    expect(ui.notifications.at(-1)?.message).toContain("falling back to default compaction");
+    expect(ui.notifications.at(-1)?.message).toContain(
+      "falling back to default compaction",
+    );
   });
 
   it("does not retry an empty summary", async () => {
@@ -278,19 +350,29 @@ describe("compaction summary guard", () => {
     const { result, ui } = await run(makeEvent());
     expect(result).toBeUndefined();
     expect(mockCompact).toHaveBeenCalledTimes(1);
-    expect(ui.notifications.at(-1)?.message).toContain("summary was empty; falling back to default compaction");
+    expect(ui.notifications.at(-1)?.message).toContain(
+      "summary was empty; falling back to default compaction",
+    );
   });
 
   it("retries the token-cap failure that started all of this", async () => {
     mockCompact
-      .mockRejectedValueOnce(new Error("Summarization failed: generation hit the token cap and the summary is incomplete"))
+      .mockRejectedValueOnce(
+        new Error(
+          "Summarization failed: generation hit the token cap and the summary is incomplete",
+        ),
+      )
       .mockResolvedValueOnce(makeCompaction(GOOD));
 
     const { result, ui } = await run(makeEvent());
-    expect(result).toEqual({ compaction: expect.objectContaining({ summary: GOOD }) });
+    expect(result).toEqual({
+      compaction: expect.objectContaining({ summary: GOOD }),
+    });
     expect(mockCompact).toHaveBeenCalledTimes(2);
     // The second attempt is the COMPRESS_HARDER one, and the success is reported.
-    expect(mockCompact.mock.calls[1]![4]).toContain("Rewrite it from scratch, targeting under 2000 tokens");
+    expect(mockCompact.mock.calls[1]![4]).toContain(
+      "Rewrite it from scratch, targeting under 2000 tokens",
+    );
     expect(ui.notifications.map((n) => n.message)).toEqual([
       "Compaction summary compressed to budget after 1 retries in threshold compaction",
     ]);
@@ -301,7 +383,9 @@ describe("compaction summary guard", () => {
     const { result, ui } = await run(makeEvent());
     expect(result).toBeUndefined();
     expect(mockCompact).toHaveBeenCalledTimes(1);
-    expect(ui.notifications.at(-1)?.message).toContain("429 rate limited; falling back to default compaction");
+    expect(ui.notifications.at(-1)?.message).toContain(
+      "429 rate limited; falling back to default compaction",
+    );
   });
 
   it("stops retrying when the run is aborted mid-flight", async () => {
@@ -336,18 +420,27 @@ describe("compaction summary guard", () => {
       {
         type: "compaction",
         summary: "older",
-        details: { readFiles: ["/work/older.ts"], modifiedFiles: ["/work/older-edit.ts"] },
+        details: {
+          readFiles: ["/work/older.ts"],
+          modifiedFiles: ["/work/older-edit.ts"],
+        },
       },
       {
         type: "compaction",
         summary: "newest",
-        details: { readFiles: ["/work/newest.ts", 42], modifiedFiles: "not an array" },
+        details: {
+          readFiles: ["/work/newest.ts", 42],
+          modifiedFiles: "not an array",
+        },
       },
     ];
     const { result } = await run(makeEvent({ branchEntries }));
 
     const prepared = mockCompact.mock.calls[0]![0];
-    expect([...prepared.fileOps.read]).toEqual(["/work/kept.ts", "/work/newest.ts"]);
+    expect([...prepared.fileOps.read]).toEqual([
+      "/work/kept.ts",
+      "/work/newest.ts",
+    ]);
     expect([...prepared.fileOps.edited]).toEqual([]);
     // Only the newest previous compaction is merged; Pi already carries anything older than that.
     expect(prepared.fileOps.read).not.toContain("/work/older.ts");
@@ -355,19 +448,32 @@ describe("compaction summary guard", () => {
   });
 
   it("tolerates a compaction entry with no details at all", async () => {
-    const { result } = await run(makeEvent({ branchEntries: [{ type: "compaction" }] }));
+    const { result } = await run(
+      makeEvent({ branchEntries: [{ type: "compaction" }] }),
+    );
     expect(result).toBeDefined();
-    expect([...mockCompact.mock.calls[0]![0].fileOps.read]).toEqual(["/work/kept.ts"]);
+    expect([...mockCompact.mock.calls[0]![0].fileOps.read]).toEqual([
+      "/work/kept.ts",
+    ]);
   });
 
   it("merges the file lists even when it cannot summarise", async () => {
     // The merge happens before the auth check, and it mutates the preparation in place, so a
     // fallback compaction still carries the files forward.
-    const event = makeEvent({ branchEntries: [{ type: "compaction", details: { readFiles: ["/x.ts"] } }] });
-    const { result } = await run(event, { apiKeyResult: { ok: false, error: "no key" } });
+    const event = makeEvent({
+      branchEntries: [
+        { type: "compaction", details: { readFiles: ["/x.ts"] } },
+      ],
+    });
+    const { result } = await run(event, {
+      apiKeyResult: { ok: false, error: "no key" },
+    });
     expect(result).toBeUndefined();
     expect(mockCompact).not.toHaveBeenCalled();
-    expect([...event.preparation.fileOps.read]).toEqual(["/work/kept.ts", "/x.ts"]);
+    expect([...event.preparation.fileOps.read]).toEqual([
+      "/work/kept.ts",
+      "/x.ts",
+    ]);
   });
 
   describe("one attempt, when the request asks for one", () => {
@@ -376,7 +482,9 @@ describe("compaction summary guard", () => {
       // single-attempt path has to land on the budget handling rather than on a second call.
       const long = makeCompaction("line: ".repeat(1500), { output: 9000 });
       mockCompact.mockResolvedValue(long);
-      const { result, ui } = await run(makeEvent({ customInstructions: idleCompactionInstructions() }));
+      const { result, ui } = await run(
+        makeEvent({ customInstructions: idleCompactionInstructions() }),
+      );
 
       expect(mockCompact).toHaveBeenCalledTimes(1);
       expect(result?.compaction.summary).toBe(long.summary);
@@ -388,7 +496,9 @@ describe("compaction summary guard", () => {
     it("trims a single attempt that came back silly", async () => {
       const huge = makeCompaction("x".repeat(40000), { output: 11000 });
       mockCompact.mockResolvedValue(huge);
-      const { result } = await run(makeEvent({ customInstructions: idleCompactionInstructions() }));
+      const { result } = await run(
+        makeEvent({ customInstructions: idleCompactionInstructions() }),
+      );
 
       expect(mockCompact).toHaveBeenCalledTimes(1);
       const summary = result?.compaction.summary ?? "";
@@ -401,30 +511,270 @@ describe("compaction summary guard", () => {
       // first run - which is the only reason declining the ladder is safe.
       const soft = makeCompaction("y".repeat(5000), { output: 5000 });
       mockCompact.mockResolvedValue(soft);
-      const { result, ui } = await run(makeEvent({ customInstructions: idleCompactionInstructions() }));
+      const { result, ui } = await run(
+        makeEvent({ customInstructions: idleCompactionInstructions() }),
+      );
 
       expect(mockCompact).toHaveBeenCalledTimes(1);
       expect(result?.compaction.summary).toBe(soft.summary);
-      expect(ui.notifications.at(-1)?.message).toContain("accepted rather than spending two more summarisation calls");
+      expect(ui.notifications.at(-1)?.message).toContain(
+        "accepted rather than spending two more summarisation calls",
+      );
     });
 
     it("honours the plain-English request too", async () => {
-      mockCompact.mockResolvedValue(makeCompaction("z".repeat(9000), { output: 9000 }));
-      await run(makeEvent({ customInstructions: "keep it short: single summarisation attempt" }));
+      mockCompact.mockResolvedValue(
+        makeCompaction("z".repeat(9000), { output: 9000 }),
+      );
+      await run(
+        makeEvent({
+          customInstructions: "keep it short: single summarisation attempt",
+        }),
+      );
       expect(mockCompact).toHaveBeenCalledTimes(1);
     });
 
     it("keeps the ladder for a compaction nobody asked to shortcut", async () => {
-      mockCompact.mockResolvedValue(makeCompaction("w".repeat(9000), { output: 9000 }));
+      mockCompact.mockResolvedValue(
+        makeCompaction("w".repeat(9000), { output: 9000 }),
+      );
       await run(makeEvent({ customInstructions: "focus on the deployment" }));
       expect(mockCompact).toHaveBeenCalledTimes(3);
     });
 
     it("does not shortcut an aborted run into a call it will not use", async () => {
-      const event = makeEvent({ aborted: true, customInstructions: idleCompactionInstructions() });
+      const event = makeEvent({
+        aborted: true,
+        customInstructions: idleCompactionInstructions(),
+      });
       const { result } = await run(event);
       expect(result).toBeUndefined();
       expect(mockCompact).not.toHaveBeenCalled();
     });
+  });
+});
+
+/**
+ * The failure this guard exists to stop: a retracted number coming back as a summary assertion.
+ *
+ * Counted, not imagined, in pi-bot's 2026-11-30 transcript (15,315 entries): 23 of 32 chat posts in 24 h opened
+ * as a correction, and the 12:29:55Z compaction of a window that had corrected a prompt-size figure eight minutes
+ * earlier asserted "Fleet prompts (92k-271k) straddle this line" with no retraction anywhere in it. Fifteen
+ * minutes later a post corrected the figure again, starting from the number the summary had revived. These
+ * fixtures are that shape on purpose.
+ */
+const CORRECTION =
+  "Correction 12:21:49Z: the 92k-225k band came from a different log than live per-call prompt sizes; the live band is 68k-75k measured in .pi/telemetry/events.jsonl";
+
+/** A window that claims a figure at T1 and retracts it at T2, which is then compacted at T3. */
+function claimThenRetract(event: ReturnType<typeof makeEvent>) {
+  event.preparation.messagesToSummarize = [
+    {
+      role: "user",
+      content: [{ type: "text", text: "do our prompts clear the cache bar?" }],
+    },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "Fleet prompts are 92k-225k, so about half clear it.",
+        },
+      ],
+    },
+    { role: "assistant", content: [{ type: "text", text: CORRECTION }] },
+  ];
+  return event;
+}
+
+describe("retractions surviving compaction", () => {
+  it("keeps the retraction and drops the assertion it killed", async () => {
+    // The summary the model really wrote in that session, in the same shape: the dead band asserted flat out.
+    mockCompact.mockResolvedValue(
+      makeCompaction(
+        [
+          "Goal: work out whether fleet prompts clear the cache bar.",
+          "- Fleet prompts (92k-271k) straddle this line.",
+          "- Next: decide whether warming is worth the GPU.",
+        ].join("\n"),
+      ),
+    );
+
+    const { result, ui } = await run(claimThenRetract(makeEvent()));
+    const summary = (result as any).compaction.summary as string;
+
+    expect(summary).toContain("## Retracted — do not use");
+    expect(summary).toContain(
+      "- 92k-225k -> 68k-75k; wrong: band came from a different log than live per-call prompt sizes; retracted 12:21:49Z",
+    );
+    // Matched as numbers, not as strings: the summary wrote 92k-271k, the retraction was 92k-225k, and the 92000
+    // they share is what makes the figure illegal. One summarisation call, no retry needed.
+    expect(summary).not.toContain("92k-271k");
+    expect(summary).toContain("[retracted]-271k");
+    expect(summary.split("## Retracted")[0]).not.toContain("92k");
+    expect(mockCompact).toHaveBeenCalledTimes(1);
+    expect(ui.notifications.map((n) => n.message)).toEqual([
+      expect.stringContaining(
+        "struck 1 value(s) this window retracted (92k, 225k)",
+      ),
+    ]);
+  });
+
+  it("survives the 4000 to 2000 to 1000 ladder, which is the path that used to lose it", async () => {
+    const event = makeEvent();
+    event.preparation.previousSummary = [
+      "Goal: cache economics.",
+      "- Bar formula measured in hack/cache-warm-trace/UPSTREAM.md:563",
+      "",
+      "## Retracted — do not use",
+      "- 92k-225k -> 68k-75k; wrong: came from a different log than live per-call prompt sizes; retracted 12:21:49Z",
+      "- 1.2M -> 50.2M; wrong because the 1% figure came from a dead model; retracted 03:24Z",
+    ].join("\n");
+
+    // Three attempts, all over budget, none of them carrying the section, each still restating a dead value.
+    const rambling = (tag: string) =>
+      [
+        `- 1.2M tokens were cached and ${tag} shows 92k of it`,
+        ...Array.from(
+          { length: 260 },
+          (_, i) => `line ${i}: ${"x".repeat(60)}`,
+        ),
+      ].join("\n");
+    mockCompact
+      .mockResolvedValueOnce(
+        makeCompaction(rambling("first"), { output: 60000 }),
+      )
+      .mockResolvedValueOnce(
+        makeCompaction(rambling("second"), { output: 52000 }),
+      )
+      .mockResolvedValueOnce(
+        makeCompaction(rambling("third"), { output: 44000 }),
+      );
+
+    const { result } = await run(event);
+    const summary = (result as any).compaction.summary as string;
+
+    expect(mockCompact).toHaveBeenCalledTimes(3);
+    // Told which values are dead, on every rung, including the 1000-token one.
+    expect(mockCompact.mock.calls[0]![4]).toContain(
+      "forbidden anywhere outside the ## Retracted — do not use section: 92k, 225k, 1.2M",
+    );
+    // The 1000-token rung is the one that used to drop the section, and it is still told the section is
+    // mandatory: the retraction rule and the dead-value list are on every attempt, not only the first.
+    expect(mockCompact.mock.calls[2]![4]).toContain(
+      "mandatory section, carried forward, never compressed away",
+    );
+    expect(mockCompact.mock.calls[2]![4]).toContain(
+      "forbidden anywhere outside the ## Retracted — do not use section: 92k, 225k, 1.2M",
+    );
+
+    // Both carried entries are present verbatim, the trim kept them inside the budget, and the line that stated
+    // them as fact is gone.
+    expect(summary).toContain("## Retracted — do not use");
+    expect(summary).toContain(
+      "- 92k-225k -> 68k-75k; wrong: came from a different log than live per-call prompt sizes; retracted 12:21:49Z",
+    );
+    expect(summary).toContain(
+      "- 1.2M -> 50.2M; wrong because the 1% figure came from a dead model; retracted 03:24Z",
+    );
+    expect(summary).not.toContain("1.2M tokens were cached");
+    expect(summary.split("## Retracted")[0]).not.toContain("1.2M");
+    expect(summary.split("## Retracted")[0]).not.toContain("92k");
+    expect(summary).toContain("[retracted] tokens were cached");
+    expect(summary.length).toBeLessThanOrEqual(SUMMARY_MAX_CHARS);
+  });
+
+  it("retries once to cite a figure stated out of nowhere", async () => {
+    mockCompact
+      .mockResolvedValueOnce(
+        makeCompaction(
+          "Goal: economics.\n- The reachable bar is 137,931 tokens.",
+        ),
+      )
+      .mockResolvedValueOnce(
+        makeCompaction(
+          "Goal: economics.\n- The reachable bar is 137,931 tokens, measured in hack/cache-warm-trace/UPSTREAM.md:563.",
+        ),
+      );
+
+    const { result, ui } = await run(makeEvent());
+    expect(mockCompact).toHaveBeenCalledTimes(2);
+    expect(mockCompact.mock.calls[1]![4]).toContain(
+      "Validation failure: the summary stated 137,931 with no provenance",
+    );
+    expect((result as any).compaction.summary).toContain(
+      "measured in hack/cache-warm-trace/UPSTREAM.md:563",
+    );
+    expect(ui.notifications.map((n) => n.message)).toEqual([
+      "Compaction summary rewritten to cite its figures after 1 retries in threshold compaction",
+    ]);
+  });
+
+  it("stops chasing after one citation retry and says which figures are unsourced", async () => {
+    mockCompact.mockResolvedValue(
+      makeCompaction("- The reachable bar is 137,931 tokens."),
+    );
+
+    const { result, ui } = await run(makeEvent());
+    expect(mockCompact).toHaveBeenCalledTimes(2);
+    expect(ui.notifications.map((n) => n.message)).toEqual([
+      "Compaction summary rewritten to cite its figures after 1 retries in threshold compaction",
+      "Compaction summary guard: 1 figure(s) stated with no provenance (137,931); accepted rather than spending another summarisation call",
+    ]);
+    expect((result as any).compaction.summary).toContain("137,931");
+  });
+});
+
+describe("retraction matching", () => {
+  const retractions = collectRetractions({ messages: [CORRECTION] });
+
+  it("matches a retracted value as a number, not as the string it was written in", () => {
+    expect(retractions.deadLabels).toEqual(["92k", "225k"]);
+    expect(
+      claimedValues("Fleet prompts (92k-271k) straddle this line"),
+    ).toEqual([92000, 271000]);
+    const applied = applyRetractions(
+      "- Fleet prompts (92k-271k) straddle this line.",
+      retractions,
+      8000,
+    );
+    expect(applied.struck).toBe(1);
+    expect(applied.summary).toContain(
+      "- Fleet prompts ([retracted]-271k) straddle this line.",
+    );
+  });
+
+  it("strikes the number and keeps the sentence, because the sentence is the record", () => {
+    // The shape of the real 12:29:55Z bullet: the dead 92k shares a line with the ratio and the corrected figure.
+    const bullet =
+      "- Verified the ratio `cacheWrite/cacheRead > 7.667`. Re-calculated the idle warm bar: **138k tokens** (vs previous 46k estimate). Fleet prompts (92k-271k) straddle this line.";
+    const applied = applyRetractions(bullet, retractions, 8000);
+    expect(applied.summary).toContain("7.667");
+    expect(applied.summary).toContain("138k");
+    expect(applied.summary).toContain("46k");
+    expect(applied.summary.split("## Retracted")[0]).not.toContain("92k");
+    expect(applied.dropped).toBe(0);
+  });
+
+  it("leaves small integers alone", () => {
+    expect(
+      findUncitedNumbers(
+        "- 3 pods, 100 lines, 2 retries",
+        collectRetractions({}),
+      ),
+    ).toEqual([]);
+  });
+
+  it("takes a path, a commit, a quoted command or a dated window as provenance", () => {
+    const sourced = [
+      "- bar 137,931 in hack/cache-warm-trace/UPSTREAM.md:563",
+      "- 50,176,999 cached tokens as of 2026-11-30",
+      "- 1.2M measured by `awk` over events.jsonl",
+      "- 137,931 from a4ecbb0",
+    ].join("\n");
+    expect(findUncitedNumbers(sourced, collectRetractions({}))).toEqual([]);
+    expect(
+      findUncitedNumbers("- the bar is 137,931 tokens", collectRetractions({})),
+    ).toEqual(["137,931"]);
   });
 });

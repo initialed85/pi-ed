@@ -27,6 +27,15 @@
  *    (trimmed if it is silly) rather than Pi's default compaction, because default compaction is
  *    the thing that was failing. See SOFT_OVERLIMIT_RATIO and TRIM_OVERLIMIT_RATIO.
  *
+ * Retracted claims are carried rather than summarised. The budget instruction says "keep only the newest value of
+ * any superseded fact", and measured on pi-bot's 2026-11-30 session that is how a retracted number came back as a
+ * summary assertion: a retraction is prose and a claim is a number, so a token-bounded rewrite keeps the number and
+ * loses the warning attached to it (investigation and exhibit:
+ * `/workspace/woolworths-online-scraper/INVESTIGATION-2026-11-30-claim-churn.md`; replay against the stored window:
+ * `hack/claim-churn-replay.mjs`). The dead values are therefore found from the text of the window about to be
+ * discarded, named to the model before it writes, struck out of whatever it writes, and kept in a
+ * `## Retracted — do not use` section the guard re-attaches rather than one the summariser must remember.
+ *
  * Separately, file lists are carried forward by hand, because Pi only merges them between its own
  * (non-extension) compactions — see the loop over branchEntries in the handler below.
  *
@@ -39,12 +48,15 @@
 import { compact, type CompactionResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
+import { RETRACTED_HEADING, RETRACTION_RULE, applyRetractions, citeOffenders, collectRetractions, findUncitedNumbers } from "../lib/retractions.ts";
 
 /** Ceiling for one summarization response (Pi clamps this to model.maxTokens too). */
 const SUMMARY_OUTPUT_TOKENS = 8192;
 /** Maximum accepted summary size; checked against provider usage and a conservative chars/4 estimate. */
 const SUMMARY_TARGET_TOKENS = 4000;
 const SUMMARY_MAX_CHARS = SUMMARY_TARGET_TOKENS * 4;
+/** How many extra summarisation calls a sourcing failure may buy. A size failure outranks it. */
+const MAX_VALIDATION_RETRIES = 1;
 const RETRY_POLICY = { enabled: true, maxRetries: 2, baseDelayMs: 2000, maxAgentDelayMs: 15000 };
 
 const LENGTH_BUDGET = `Length budget (hard requirement): keep the whole summary under ${SUMMARY_TARGET_TOKENS} tokens (~${SUMMARY_MAX_CHARS} characters), and never let it grow just because the conversation or a previous summary is long. If a <previous-summary> is present, rewrite and compress it together with the new messages instead of appending to it: keep only the newest value of any superseded fact, drop completed work whose result no longer matters, merge duplicate bullets, and cut prose that is not needed to continue the task. Prefer short bullets holding exact paths, commands, symbols, and error strings. Do not restate the conversation.`;
@@ -105,6 +117,31 @@ function overBudget(result: CompactionResult): { reason: string; tokens: number 
  * Cut at a line boundary and say so. A truncated summary continues the task; a failed compaction
  * does not, and the whole point of this file is that the default path is the one that fails.
  */
+/**
+ * The text of the window this compaction is about to discard.
+ *
+ * `turnPrefixMessages` is included because a turn cut mid-way leaves its earlier turns in the prefix and out of
+ * `messagesToSummarize`, and that is where a correction usually lives: by the time anything is worth compacting,
+ * both the claim and its withdrawal are old news.
+ */
+function windowText(preparation: { turnPrefixMessages: readonly unknown[]; messagesToSummarize: readonly unknown[] }): string[] {
+	const out: string[] = [];
+	for (const message of [...preparation.turnPrefixMessages, ...preparation.messagesToSummarize]) {
+		// Prefixed with the message's own time: a carried entry states when a claim was retracted, and for a message
+		// about to be discarded the only place that time exists is the message itself.
+		const timestamp = (message as { timestamp?: string | number }).timestamp;
+		const prefix = timestamp ? `${new Date(timestamp).toISOString().slice(11, 16)}Z ` : "";
+		const content = (message as { content?: unknown }).content;
+		if (typeof content === "string") out.push(`${prefix}${content}`);
+		else if (Array.isArray(content)) {
+			for (const part of content) {
+				if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") out.push(`${prefix}${(part as { text: string }).text}`);
+			}
+		}
+	}
+	return out;
+}
+
 function trimToBudget(result: CompactionResult): CompactionResult {
 	const note = `\n\n(truncated by compaction-summary-guard to fit the ${SUMMARY_TARGET_TOKENS}-token budget)`;
 	let kept = "";
@@ -158,8 +195,54 @@ export default function (pi: ExtensionAPI) {
 			settings: { ...preparation.settings, reserveTokens: Math.ceil(SUMMARY_OUTPUT_TOKENS / 0.8) },
 		};
 
+		// Built before the first call, so the model is told which figures are dead before it writes, and the result
+		// is checked again afterwards. A previous summary contributes only its own carried section: its prose is
+		// already a derivative, and re-deriving dead values from it is how a correction gets read as a retraction —
+		// on the real window that is how 138k, the correction, nearly died off the word "threshold".
+		const retractions = collectRetractions({
+			summaries: [
+				preparation.previousSummary,
+				...branchEntries
+					.filter((entry) => entry.type === "compaction")
+					.slice(-1)
+					.map((entry) => (entry as { summary?: unknown }).summary as string | undefined),
+			],
+			messages: windowText(preparation),
+		});
+		const retractionNote = retractions.deadLabels.length
+			? `Values retracted in this window, forbidden anywhere outside the ${RETRACTED_HEADING} section: ${retractions.deadLabels.slice(0, 12).join(", ")}.`
+			: undefined;
+		/** Set when an attempt stated a figure with no provenance: naming it makes the next attempt fixable rather than merely shorter. */
+		let validationFix: string | undefined;
+		let validationRetries = MAX_VALIDATION_RETRIES;
+		/** Why the attempt before this one was rejected. The success notice says the real reason, and a citation retry that bought a summary that still cites nothing is not a compression. */
+		let retryReason: "size" | "citation" | undefined;
+
+		/**
+		 * Every accepted summary goes through the same pass: dead values struck out of the body, the carried section
+		 * re-attached from the window's own text. Idempotent, so a compressed retry that dropped the section gets it
+		 * back. The section and the strike-out notice are mandatory overhead — they take their room out of the body
+		 * inside `SUMMARY_MAX_CHARS`, never the other way round.
+		 */
+		const guarded = (result: CompactionResult): { compaction: CompactionResult } => {
+			const applied = applyRetractions(result.summary, retractions, SUMMARY_MAX_CHARS);
+			if (applied.struck > 0 || applied.dropped > 0) {
+				ctx.ui.notify(`Compaction summary guard: struck ${applied.struck} value(s) this window retracted (${retractions.deadLabels.slice(0, 6).join(", ")})${applied.dropped > 0 ? ` and removed ${applied.dropped} line(s) that were nothing else` : ""}`, "info");
+			}
+			return { compaction: { ...result, summary: applied.summary } };
+		};
+
+		/**
+		 * Accepting a summary that states a figure with no provenance has to be said out loud: a figure a later turn
+		 * will repeat as fact is the exact failure this file exists for, and silence is how it survives.
+		 */
+		const acceptUncited = (uncited: string[]) => {
+			if (uncited.length === 0) return;
+			ctx.ui.notify(`Compaction summary guard: ${uncited.length} figure(s) stated with no provenance (${uncited.slice(0, 6).join(", ")}); accepted rather than spending another summarisation call`, validationRetries < MAX_VALIDATION_RETRIES ? "warning" : "info");
+		};
+
 		const summarize = (extra: string | undefined): Promise<CompactionResult> => {
-			const instructions = [customInstructions, LENGTH_BUDGET, extra].filter(Boolean).join("\n\n");
+			const instructions = [customInstructions, LENGTH_BUDGET, RETRACTION_RULE, extra, retractionNote, validationFix].filter(Boolean).join("\n\n");
 			// "off" here only affects the summarization call; the session keeps its thinking level.
 			return compact(prepared, model, auth.apiKey, headers, instructions, signal, "off", undefined, auth.env, RETRY_POLICY);
 		};
@@ -182,18 +265,37 @@ export default function (pi: ExtensionAPI) {
 					break;
 				}
 
+				// Sourcing is checked before size, and a size failure outranks it: a retry bought because a figure had
+				// no provenance must not spend a rung the next rung would have fixed for free.
+				const uncited = findUncitedNumbers(result.summary, retractions);
+				if (uncited.length > 0 && validationRetries > 0 && attempt < compressionInstructions.length - 1) {
+					validationRetries--;
+					validationFix = citeOffenders(uncited);
+					lastFailure = `${uncited.length} figure(s) stated with no provenance`;
+					retryReason = "citation";
+					continue;
+				}
+
 				const over = overBudget(result);
 				if (!over) {
 					if (attempt > 0) {
-						ctx.ui.notify(`Compaction summary compressed to budget after ${attempt} retries in ${reason} compaction`, "info");
+						ctx.ui.notify(
+							retryReason === "citation"
+								? `Compaction summary rewritten to cite its figures after ${attempt} retries in ${reason} compaction`
+								: `Compaction summary compressed to budget after ${attempt} retries in ${reason} compaction`,
+							"info",
+						);
 					}
-					return { compaction: result };
+					acceptUncited(uncited);
+					return guarded(result);
 				}
 				if (over.tokens <= SUMMARY_TARGET_TOKENS * SOFT_OVERLIMIT_RATIO) {
 					ctx.ui.notify(`Compaction summary guard: ${over.reason}; accepted rather than spending two more summarisation calls`, "info");
-					return { compaction: result };
+					acceptUncited(uncited);
+					return guarded(result);
 				}
 				lastFailure = over.reason;
+				retryReason = "size";
 				if (over.tokens < bestTokens) {
 					best = result;
 					bestTokens = over.tokens;
@@ -214,7 +316,8 @@ export default function (pi: ExtensionAPI) {
 				// much context the summary occupies, and a provider that spent 9999 output tokens on 44
 				// characters of summary has nothing to trim.
 				const oversized = best.summary.length > SUMMARY_MAX_CHARS * TRIM_OVERLIMIT_RATIO;
-				const compaction = oversized ? trimToBudget(best) : best;
+				acceptUncited(findUncitedNumbers(best.summary, retractions));
+				const compaction = guarded(oversized ? trimToBudget(best) : best).compaction;
 				ctx.ui.notify(
 					`Compaction summary guard: ${lastFailure}; using the ${Math.ceil(best.summary.length / 4)}-token summary${oversized ? " trimmed to budget" : ""} rather than default compaction`,
 					"warning",

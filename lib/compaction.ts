@@ -25,12 +25,18 @@ export const SINGLE_ATTEMPT_MARKER = "pi-ed:compaction-single-attempt";
 const MARKER_LINE = new RegExp(`^\\s*${SINGLE_ATTEMPT_MARKER}\\s*$`, "im");
 
 /** True when this compaction request asked the guard not to spend a second summarisation call. */
-export function isSingleAttemptRequest(customInstructions: string | undefined): boolean {
-  return typeof customInstructions === "string" && MARKER_LINE.test(customInstructions);
+export function isSingleAttemptRequest(
+  customInstructions: string | undefined,
+): boolean {
+  return (
+    typeof customInstructions === "string" &&
+    MARKER_LINE.test(customInstructions)
+  );
 }
 
 /** One attempt, said in plain English instead of in a marker. */
-export const ONE_ATTEMPT_PHRASE = /\b(one|single|no)\s+(summarisation|compression)\s+attempt\b|do not retry the summarisation/i;
+export const ONE_ATTEMPT_PHRASE =
+  /\b(one|single|no)\s+(summarisation|compression)\s+attempt\b|do not retry the summarisation/i;
 
 /**
  * What an idle compaction is for, said to the model that writes the summary.

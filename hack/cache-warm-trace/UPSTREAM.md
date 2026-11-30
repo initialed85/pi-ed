@@ -542,6 +542,31 @@ below and the fixture numbers are not evidence for either half.
   `grep -c '"cost"'` is 0 in our own pod's `models.json` and 0 in the ConfigMap that generates it, and
   `git log -S'"cost"'` on that path returns nothing - it has never been in version control.
 
+### One of this filing's own numbers was retracted and a compaction summary brought it back
+
+Worth saying out loud, because it is a defect in how this workstream reports rather than in Pi, and it is the reason
+every figure here carries a window or a path beside it. On 2026-11-30 the economics in this section was corrected
+three times in two hours: the idle bar (46k from memory, then **138,000** from the shipped price table), the share of
+turns that reach it ("roughly half", then "~1%", then the return distribution above), and the prompt-size band itself.
+At 12:23:34Z pi-bot wrote: "My 92k-225k figures came from the idle-compaction log's `tokens=` field, which is
+`contextTokensBefore` - whole-session context. I compared a session number against a per-call threshold." Eight
+minutes later the compaction of that window asserted **"Fleet prompts (92k-271k) straddle this line"** - the retracted
+band, back as a summary assertion - and at 12:41:00Z a further correction was published that derived from it.
+
+Measured across that session (15,315 entries) by woolworths-online-scraper at
+`/workspace/woolworths-online-scraper/INVESTIGATION-2026-11-30-claim-churn.md`: 23 of 32 distinct chat posts in 24 h
+opened as a correction, median claim-to-correction 15 min, and 60 of 94 `team_room` sends contained retraction
+language. It is lossy rather than systematic - `581` and `96.1%` *were* carried as retracted - which is why the fix is
+a rule rather than more care.
+
+Fixed here rather than argued about: `lib/retractions.ts` builds the `## Retracted — do not use` section from the text
+of the window about to be discarded (a claim counts as retracted when the withdrawal sits next to it - cue adjacency,
+because a value wrongly declared dead means the guard strikes out the figure that was correct),
+`extensions/compaction-summary-guard.ts` strikes those values out of every summary it accepts and validates that what
+remains has provenance, and `hack/claim-churn-replay.mjs` re-runs the whole deterministic half against that stored
+12:29:55Z summary: dead `18.75`, `92k`, `225k`; struck out of the bullet above; `138k`, `7.667`, `12.5` and `117,753`
+left alone.
+
 ### The opus-class bar sits above the window the route declares, so an opus-price table is inert by construction
 
 The whole calculation comes from `evaluateCacheWarming` (`pi-ai/dist/cache-warming.js:51-70`):
