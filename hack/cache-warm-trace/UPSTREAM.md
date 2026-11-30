@@ -538,7 +538,41 @@ below and the fixture numbers are not evidence for either half.
   `openai/gpt-5.6-luna` 897 turns, all 332 qualifying turns (>= 137,931), max 334,042, spanning 11-11 to 11-29,
   on 4 pods - a model that is no longer being used; `auto`, the route every agent actually uses, 31,646 turns on
   12 pods and live through 2026-11-30, max 120,706 and **never** at the opus-class bar;
-  `beamster/Qwen3.8-Flash-Next-Sushi` 410 turns, max 114,361, never.
+  `beamster/Qwen3.8-Flash-Next-Sushi` 410 turns, max 114,361, never. No `cost` block exists anywhere today:
+  `grep -c '"cost"'` is 0 in our own pod's `models.json` and 0 in the ConfigMap that generates it, and
+  `git log -S'"cost"'` on that path returns nothing - it has never been in version control.
+
+### The opus-class bar sits above the window the route declares, so an opus-price table is inert by construction
+
+The whole calculation comes from `evaluateCacheWarming` (`pi-ai/dist/cache-warming.js:51-70`):
+`cacheHitCost = cacheRead * T`, `cacheMissCost = cacheWrite * T` when `cacheWrite > 0`, `warmCost = cacheRead * T`
+plus one output token, and the idle action is `warm` only when
+`0.15 * missCost - warmCost >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05` (`:9`, `:59-66`). Rearranged for a
+prompt of `T` tokens with prices in $/M tokens:
+
+```
+T >= (50,000 + outputRate) / (0.15 * cacheWrite - 1.15 * cacheRead)
+```
+
+The denominator alone is the ratio floor we quote above: warming is never economic when
+`cacheWrite <= 7.67 * cacheRead`, whatever the prompt size. At the shipped catalogue entries:
+
+| entry | input / output / cacheRead / cacheWrite | idle bar |
+| --- | --- | --- |
+| `claude-opus-4-5` | 5 / 25 / 0.5 / 6.25 | **138,000** (137,931 if the warm's one output token is left out) |
+| `claude-opus-5-5` | 4 / 20 / 0.2 / 5 | **96,192** |
+| `claude-sonnet-4-5` | 3 / 15 / 0.3 / 3.75 | 229,954 |
+| `claude-haiku-4-5` | 1 / 5 / 0.1 / 1.25 | 689,724 |
+
+`rooter/auto` declares `contextWindow: 131,072` (every entry in `models.json` on every pod; home-ops
+`configmap-credentials.yaml:86`). Measured counts in this section are pi-bot's sweep of every pod's session JSONLs
+on 2026-11-30; the bars are derived from the shipped catalogue entries quoted in the table. **The opus-class bar is 6.9k tokens larger than the entire window the route
+declares**, so on `auto` idle warming is unreachable by construction, not by configuration: no session size, no
+`cost` block at opus prices and no identity fix can arm it. Sampling agrees - live route only (model id `auto`, 16
+pods, 31,793 assistant turns carrying `usage`, max 120,706): **0 turns at or above 137,931**. Put the bar at
+`claude-opus-5-5`'s 96,192, which is inside the window, and 6,593 of those turns (20.74%) clear it. That is the
+actual choice: an opus-price table buys a permanently inert setting, which is worse than the silence we have now
+because it reads as a decision that was made.
 
 
 
@@ -605,9 +639,14 @@ the 1,800 s window - and in our fleet it never gets there, because the run is di
    turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Measured against our own
    traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar and 0.24% clear the
    sonnet-class one - but every one of those 332 belongs to `openai/gpt-5.6-luna`, which this fleet stopped using
-   on 2026-11-29, while `auto` (31,646 turns, max 120,706) never reaches it. At the prices in your own catalogue,
-   the idle bar is unreachable on the route we actually run. Is 0.15 meant to sit that high, or is it calibrated
+   on 2026-11-29, while `auto` (31,793 turns, max 120,706) never reaches it. And it cannot reach it: the bar is
+   above the `contextWindow` we declare for that route. Is 0.15 meant to sit that high, or is it calibrated
    for a continuation rate that does not match how idle sessions really resume?
+7. When the economic bar for a model is larger than that model's own declared `contextWindow` - which is true of
+   `rooter/auto` at your opus-class prices - would it be worth saying so explicitly, at the point of
+   configuration, rather than returning `stop` once per session forever? An unreachable bar currently looks
+   identical to an unreachable-but-accidental one, and our fleet spent a week instrumenting a warm path that was
+   arithmetically closed from the start.
 
 ## What we do in the meantime
 

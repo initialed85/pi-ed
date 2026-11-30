@@ -493,7 +493,13 @@ neither is the quiet window this section used to blame:
    (`warmCost 0, missCost 0`) and Pi's own action is `stop` with reason `cache economics unavailable` - and this gate
    honours a Pi stop, since it exists to veto a warm and never to grant one Pi declined. Adding prices flips the
    first half: the same scratch catalogue with a `cost` block reports `economicsAvailable=true` (`warmCost $0.0002766`,
-   `missCost $0.00309465`) and moves on to the savings threshold.
+   `missCost $0.00309465`) and moves on to the savings threshold. What it moves on to is set by the numbers declared,
+   because Pi prices the literal id `auto`: `calculateCost` reads `model.cost` (`pi-ai/dist/models.js:693-714`) and an
+   entry with no `cost` gets zeros from `provider-composer.js:108`. The idle bar is
+   `(50,000 + outputRate) / (0.15 * cacheWrite - 1.15 * cacheRead)` tokens - 138,000 at opus-class catalogue prices,
+   96,192 at `claude-opus-5-5`'s 4 / 20 / 0.2 / 5 - and `rooter/auto` declares `contextWindow: 131072`, so an opus-price
+   table puts the bar above the window the route declares and warms nothing forever. Measured on the live route (16
+   pods, 31,793 assistant turns carrying `usage`, max 120,706): 0 turns reach 137,931, 20.74% reach 96,192.
 
 The identity check is `messages.every((m, i) => current[i] === message)` (`sdk.js:213-222`, compared against
 `agent.state.messages` at timer time), so a replaced transcript object invalidates the run. The probe shows what
