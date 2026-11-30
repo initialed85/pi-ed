@@ -292,9 +292,11 @@ At `short: 2,700` the delay is 2,430 s: a timer is created while the turn is sti
 uses the 3,600 s ceiling, `cache-warmer.js:139-141`) and is then cleared at settle with
 `"30-minute idle safety limit reached"` - the only case in which it fires is a single request that outlives
 its own delay. `short: 2,000` lands exactly on the ceiling and is marginal. On this catalogue `short: 1,200`
-(delay 1,080 s) is the highest value that leaves real margin, which is rooter's chosen value and is why it is
-the right one. Warming is therefore unreachable by configuration: either the ceiling derives from TTL in the
-core, or the driver is not a session timer.
+(delay 1,080 s) is the highest value that leaves real margin. **The value this fleet actually runs is 1,800**
+(`promptCache: { short: 1800 }` on `rooter/auto`, home-ops `0cbefe7`, kept by `9eac941`), which arms a 1,620 s
+timer and is what the numbers in this report were measured under; 1,200 is the reachability-arithmetic value,
+not a live setting. Warming is therefore unreachable by configuration: either the ceiling derives from TTL in
+the core, or the driver is not a session timer.
 
 ## `streaming` is not a workaround
 
@@ -500,15 +502,17 @@ below and the fixture numbers are not evidence for either half.
   `evaluateCacheWarming` is called with `lastPromptTokens(sessionManager.getBranch())` (`cache-warmer.js:222`),
   and that helper returns `usage.input + usage.cacheRead + usage.cacheWrite` of the last assistant message on
   the branch (`cache-warmer.js:3-12`) - the previous turn's full prompt-side token count, not a next-request
-  estimate. Both readings available to us estimate that quantity, and they differ by session size: the 2,690
-  rooter calls harvested for this pod's agents (2026-11-29 09:00Z to 2026-11-30 05:22Z) have median 67,121,
-  p90 103,373 and maximum 117,753, so **no turn on this pod reaches the 138k the opus-class idle bar needs**; a
-  fleet-wide read on 2026-11-30 measured sessions of 92k, 97k, 140k, 176k, 225k and 271k, which straddle it -
-  about half of turns clear it and half do not. That straddle is a fleet-wide reading, not uniform: a second
-  pod's own session files (11 assistant turns with usage) top out at 45,636 prompt-side tokens with
-  `cacheWrite = 0` on every turn, so both the zero-warm finding and the narrowness of the qualifying set are
-  visible from two independent pods. The same models clear the bar trivially while streaming (4k-24k), which is
-  the half of Pi's economics that is obviously tuned to be reachable.
+  estimate. Our own reading of that quantity, from the 2,690 rooter calls harvested for this pod's agents
+  (2026-11-29 09:00Z to 2026-11-30 05:22Z): median 67,121, p90 103,373, maximum 117,753 - **no turn on this pod
+  reaches the 138k the opus-class idle bar needs**. A fleet-wide reading of the same quantity, 17 pods and
+  33,348 assistant turns (2026-11-30): p50 68-75k, p90 104-110k, p99 114k, maximum 334,042 (one pod), and
+  **332 of 33,348 turns (1.00%) reach 137,931**, concentrated in 4 of 17 pods; 79 turns (0.24%) reach the
+  sonnet-class 229,885, all in that one pod. On the basis the warmer actually uses - the last turn of a session
+  - **1 of 104 sessions clears the opus-class bar.** An earlier version of this report quoted sessions of 92k,
+  97k, 140k, 176k, 225k and 271k as straddling the bar; those were `contextTokensBefore` from our
+  idle-compaction logs, i.e. whole-session context at a compaction trigger, a different quantity from the
+  per-call number Pi compares against the bar. The same models clear the bar trivially while streaming
+  (4k-24k), which is the half of Pi's economics that is obviously tuned to be reachable.
 - **The fleet currently has neither number.** `rooter/auto` declares `promptCache` with no `cost` block, so
   `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run stops before
   any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
@@ -560,10 +564,10 @@ an extension's `node_modules` gets those numbers and they do not match this docu
    `cacheWrite > 7.67 * cacheRead` and then a prompt of 31k-690k tokens across your entries
    (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885; `claude-haiku-4-5`: 689,655), while the same model
    in the streaming phase clears at 4k-24k. The number it is applied to is `lastPromptTokens`, the previous
-   turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Our cross-pod reading
-   straddles the opus-class bar (92k to 271k), while two individual pods top out at 117,753 and 45,636 and clear
-   none of it - reachable for some sessions and unreachable for others at the same prices. Is 0.15 meant to sit
-   that high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
+   turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Measured against our own
+   traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar, and 0.24% clear the
+   sonnet-class one - reachable, but only in one or two pods. Is 0.15 meant to sit that
+   high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
 
 ## What we do in the meantime
 
