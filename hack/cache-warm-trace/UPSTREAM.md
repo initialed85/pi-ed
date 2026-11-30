@@ -533,32 +533,48 @@ an extension's `node_modules` gets those numbers and they do not match this docu
 
 ## Questions
 
-5. Is `CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15` the right continuation estimate at the ratios your
+1. **Is warming meant to serve only sessions that have already gone quiet?** This is the question that decides
+   whether the others matter. Every session request passes through `streamFn`, which calls `cacheWarmer.start()`
+   (`sdk.js:269`), and `start()` begins by discarding the previous run and its timer (`cache-warmer.js:57`);
+   `schedule()` then sets `nextWarmAt = now + delayMs`, with `delayMs = floor(min(0.9*ttl, ttl - 10 s))`
+   (`pi-ai/dist/cache-warming.js:17-21`), while the run's window stays anchored to `startedAt +
+   CACHE_WARMING_MAX_IDLE_AGE_MS = 1,800 s` (`cache-warming.js:8`; `cache-warmer.js:132-141`). So a warm can
+   only ever land on a session that made **no session request for 0.9x its cache TTL** - 27 minutes at the
+   `promptCache: { short: 1800 }` we tried - and a session whose turn cadence is shorter than that never
+   receives one, because every real turn re-anchors the timer. Its prefix still ages out and pays a full-price
+   re-prefill. Is warming defined as an idle-session feature? If busy sessions are meant to stay warm too, can
+   the safety window be measured from the last **settled** request, or can the warmer re-arm across requests
+   instead of replacing the run?
+2. Is an armed warm meant to survive a settle? If it is, which comparison is intended - entry id, entry
+   content, or the snapshot taken when the run was armed? `cacheContextIsCurrent` currently requires
+   object identity across a turn in which Pi itself materialises stored entries.
+3. Would you accept a narrower guard: compare only the prefix that the next request will replay, by
+   content, and allow the array to grow?
+4. Is there a supported way for an extension to append transcript entries without invalidating an armed
+   warm - an append path that preserves object identity, or a snapshot API the extension can be pointed at?
+5. Should `refresh()` dispatch `cache_warming_decision` *before* `validateRun`, so an extension can at
+   least observe a run that Pi is about to discard? Today the invalidation is invisible to extensions: the
+   only evidence is a `.pi/cache-warm/log.jsonl` that stays empty.
+6. Is `CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15` the right continuation estimate at the ratios your
    own catalogue prices? Because `warmCost` is the cache-read price of the same prefix, the idle bar needs
    `cacheWrite > 7.67 * cacheRead` and then a prompt of 31k-690k tokens across your entries
    (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885; `claude-haiku-4-5`: 689,655), while the same model
-   in the streaming phase clears at 4k-24k. On our fleet the effective consequence is a ~138k-token bar on the
-   model we actually run, and `lastPromptTokens` measures the previous turn against it, so roughly half our
-   turns clear it and half never will. Is 0.15 meant to sit that high, or is it calibrated for a continuation
-   rate that does not match how idle sessions really resume?
-
-1. Is an armed warm meant to survive a settle? If it is, which comparison is intended - entry id, entry
-   content, or the snapshot taken when the run was armed? `cacheContextIsCurrent` currently requires
-   object identity across a turn in which Pi itself materialises stored entries.
-2. Would you accept a narrower guard: compare only the prefix that the next request will replay, by
-   content, and allow the array to grow?
-3. Is there a supported way for an extension to append transcript entries without invalidating an armed
-   warm - an append path that preserves object identity, or a snapshot API the extension can be pointed at?
-4. Should `refresh()` dispatch `cache_warming_decision` *before* `validateRun`, so an extension can at
-   least observe a run that Pi is about to discard? Today the invalidation is invisible to extensions: the
-   only evidence is a `.pi/cache-warm/log.jsonl` that stays empty.
+   in the streaming phase clears at 4k-24k. The number it is applied to is `lastPromptTokens`, the previous
+   turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Our cross-pod reading
+   straddles the opus-class bar (92k to 271k), while two individual pods top out at 117,753 and 45,636 and clear
+   none of it - reachable for some sessions and unreachable for others at the same prices. Is 0.15 meant to sit
+   that high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
 
 ## What we do in the meantime
 
-The fleet stays on `cacheWarming: "idle"` with our gate in observe mode, and it has never sent a warm. We
-are not asking for a behaviour change in Pi beyond the questions above, and we are willing to change what
-our extensions append to the transcript if that is the cheaper fix - but we would rather know which side
-the contract lives on before we restructure six extensions to find out.
+The fleet stays on `cacheWarming: "idle"` with our gate in observe mode, and it has never sent a warm. It got
+there by backing out: `promptCache: { short: 1800 }` plus `CACHE_WARM_MODE=arm` was tried for 90 minutes
+(home-ops `0cbefe7`) and reverted to observe (home-ops `9eac941`) precisely because of question 1 - a warmer
+whose timer re-anchors on every real turn only ever serves sessions that have already been quiet for 0.9x the
+TTL, which is not the traffic we wanted to keep warm. We are not asking for a behaviour change in Pi beyond the
+questions above, and we are willing to change what our extensions append to the transcript if that is the
+cheaper fix - but we would rather know which side the contract lives on before we restructure six extensions to
+find out.
 
 One thing we found in our own package while writing this, so it is not mistaken for a fourth Pi defect: our
 gate names the catalyst of the newest transcript entry that opened a request, and `pi-team-room` appends a

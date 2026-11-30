@@ -431,9 +431,11 @@ describe("cache-warm-policy extension", () => {
     // broke that promise twice over. (a) A test that took no position on fetch reached the real rooter, which
     // resolved in a dev pod and hung in a CI step pod for ~30s (the OS resolver's own timeout, which a fetch
     // abort does not interrupt), failing pipelines 167-170 as a timeout rather than an assertion. (b) The mode
-    // came from the ambient environment, and the fleet now sets CACHE_WARM_MODE=arm in the shared `config`
-    // ConfigMap (home-ops 0cbefe7), so a suite run inside a pod inherited "arm" and a test named "in observe
-    // mode" asserted against a mode it never chose. Every test starts from observe and no network.
+    // came from the ambient environment, and the shared `config` ConfigMap briefly set CACHE_WARM_MODE=arm
+    // (home-ops 0cbefe7, 28 Nov 11:58 AWST) before it was reverted to observe (home-ops 9eac941, 28 Nov 13:41
+    // AWST), so a suite run inside a pod during that 90-minute window inherited "arm" and a test named "in
+    // observe mode" asserted against a mode it never chose. The fleet runs observe today. Every test starts
+    // from observe and no network.
     for (const key of Object.keys(process.env)) {
       if (key.startsWith("CACHE_WARM_")) delete process.env[key];
     }
