@@ -9,8 +9,9 @@ so `ls /workspace/*/UPSTREAM.md` and `/workspace/*/docs/*.md` both return nothin
 
 - `/workspace/pi-ed/hack/cache-warm-trace/UPSTREAM.md` (this document)
 - `/workspace/pi-ed/hack/cache-warm-trace/trace.mjs` (the instrumented harness that produced the traces below)
-- `/workspace/pi-ed/hack/cache-warm-trace/writer-proof-2026-11-30.jsonl` (the 51 decision rows of the positive
-  control at the end of this document; copied out of the pod-local temp dirs before a restart cleared them)
+- `/workspace/pi-ed/hack/cache-warm-trace/writer-proof-2026-11-30.jsonl` (51 decision rows our own test suite
+  wrote on 2026-11-30, copied out of its temp dirs before a restart cleared them: they prove the handler and the
+  writer, not that Pi dispatches the ask)
 
 ## What we expect
 
@@ -361,19 +362,34 @@ those prefixes buys the difference between 95% and something better than 95% on 
 missing, and the prefixes warming would actually rescue - ones that went idle long enough to be gone - are not
 this population. What is left is the idle-gap half of the case, which is the rest of this document.
 
-## Positive control: when `isCurrent()` holds, the ask is dispatched and our writer persists
+## Positive control: our handler answers and our writer persists - measured in tests, not in the field
 
-Everything above says the ask never reaches an extension. It is worth proving the converse in the same
-document, because the alternative reading of an empty `.pi/cache-warm/log.jsonl` is that our handler is not
-registered or our writer is broken, and neither is true.
+Everything above says the ask never reaches an extension. The alternative reading of an empty
+`.pi/cache-warm/log.jsonl` would be that our handler is not registered or our writer is broken. Neither is
+true, and the rows below are what prove it - with their provenance stated exactly, because the first version of
+this section attributed them to the wrong harness and that is corrected here.
 
-`trace.mjs` runs Pi's warmer against a fixture session whose model declares both a cache lifetime and per-tier
-cost, on a branch that does *not* churn, so `isCurrent()` holds. `decide()` is reached, our gate answers, and
-`logDecision` appends. **51 decision rows across 60 fixture runs, `2026-11-30T06:49:48.387Z` to
-`2026-11-30T06:59:43.552Z`** (the fixture directories' mtimes read 14:49-14:59 on a pod clock set to AWST;
-the `at` fields quoted here are the UTC ones). Split: `mode` arm 39 / observe 12; `action` warm 18 / stop 33;
-`actionFromPi` warm 27 / stop 24. Of the 18 arms, 6 agreed with Pi's own economics and **12 were overrides of a
-Pi `stop`** - the hole a `promptCache` declaration without a `cost` block opens, which is why we gate at all.
+The rows come from **our own test suite**: `test/cache-warm.test.ts` sets `cwd = await mkdtemp(tmpdir,
+"cache-warm-")` (`:429`) and then **emits the event itself**, `await pi.emit("cache_warming_decision", { ... })`
+(`:500`), with hand-coded economics. The instrumented Pi harness `trace.mjs` uses a different scratch prefix
+(`cache-warm-trace-`) and produced **no** decision rows at all - on every branch it exercised the run was
+discarded before dispatch, which is the finding the rest of this document is about.
+
+What these 51 rows prove, and what they do not:
+
+1. the handler is registered (`pi.on("cache_warming_decision")`) and runs when such an event arrives;
+2. `logDecision` writes a row whether the gate arms or vetoes - `mkdir` recursive then `appendFile` - so an
+   empty log on a pod is not a broken writer;
+3. and, because the events are *emitted by a test* rather than dispatched by Pi, they say **nothing** about
+   whether Pi reaches `decide()`. Nothing in this document shows that. The evidence that it does not is
+   structural - `cache-warmer.js:149-150` returns before the dispatch at `:157` - plus 0 rows across 17 pods.
+
+**51 decision rows across 60 temp directories, `2026-11-30T06:49:48.387Z` to `2026-11-30T06:59:43.552Z`** (the
+directories' mtimes read 14:49-14:59 on a pod clock set to AWST; the `at` fields quoted here are the UTC ones).
+Split: `mode` arm 39 / observe 12; `action` warm 18 / stop 33; `actionFromPi` warm 27 / stop 24. Of the 18 arms,
+6 agreed with the action the test supplied and **12 overrode a supplied `stop`**. Read those 12 against the
+correction in "The arithmetic behind the override half" - the rows' `actionFromPi` is fixture-typed, so they are
+not a measurement of disagreement with Pi's economics.
 
 An approved arm, verbatim:
 
@@ -390,9 +406,10 @@ And the failure path, which answers `stop` rather than falling through to Pi's e
 
 ### What our gate does with the ask, stated before it is live
 
-The same rows show how often our gate would disagree with Pi, and that belongs in this document rather than
-being discovered on the first day warming actually works. Counting only `arm` mode - the only mode where the
-answer we return changes what Pi does - **27 of 39 decisions differ from `evaluate()`'s**:
+The same rows show how often our gate would disagree with the decision recorded in the row, and that belongs
+in this document rather than being discovered on the first day warming actually works. Counting only `arm`
+mode - the only mode where the answer we return changes what Pi does - **27 of 39 decisions differ from the
+row's `actionFromPi`**:
 
 | Pi's `evaluate()` | ours | count |
 |---|---|---|
@@ -419,16 +436,26 @@ from a rate-table estimate rather than a measured recompute. On these fixtures t
 overrides and leaves `arm` vetoing 15 of 39 asks for reasons Pi cannot observe. Say which you would prefer and
 we will ship it before anything is armed in the field.
 
-Two caveats that must travel with these numbers. They are **51 rows from synthetic fixture sessions** under
-`/tmp/cache-warm-*`, invented inputs chosen to exercise branches, not fleet traffic; the fleet has **0** decision
-rows for the reason this document is about. And `observe` mode never acts - in those 12 rows the logged `action`
-is what we *would* have said while Pi's own decision stood, so counting them as overrides (which an earlier
-read of ours did, as "33 of 51") overstates the rate.
+**One correction to read before taking those numbers as a comparison with Pi.** `actionFromPi` is copied from
+the event (`extensions/cache-warm-policy.ts:395`, `:450`) and the fixtures hand-code the economics
+(`test/cache-warm.test.ts`: `warmCost 0.0041`, `missCost 0.0219` or `0.09`, `continuationProbability 0.15` or
+`1`, `promptTokens 42000`). Applying Pi's shipped rule to the *same rows' own numbers* contradicts the typed
+action on **27 of 51 rows, all in one direction**: 21 claim `pi = warm` where `0.15 * 0.09 - 0.0041 = $0.0094`
+(or `-0.0008`) returns `stop`, and 6 streaming rows claim `warm` where `1 * 0.0219 - 0.0041 = $0.0178` returns
+`stop`. So the cross-tab measures our gate against fixture assertions. The `warm` → `stop` half survives that -
+it is a list of our own reasons, each quoting its evidence - but the `stop` → `warm` half is 12 disagreements
+with a typed string until it is re-run against `evaluateCacheWarming`.
+
+Two caveats that must travel with these numbers. They are **51 rows our own test suite wrote**, invented inputs
+chosen to exercise branches, not fleet traffic; the fleet has **0** decision rows for the reason this document is
+about. And `observe` mode never acts - in those 12 rows the logged `action` is what we *would* have said while
+Pi's own decision stood, so counting them as overrides (which an earlier read of ours did, as "33 of 51")
+overstates the rate.
 
 Two things this rules out, stated so nobody spends a day inside them: our handler is registered
-(`pi.on("cache_warming_decision")`) and reached whenever Pi gets that far, and a decision is written whether
-it arms or vetoes - `logDecision` does `mkdir(recursive)` then `appendFile`, so a vetoed decision produces a
-row too. The empty fleet log is therefore a statement about Pi's `validateRun`, not about our code.
+(`pi.on("cache_warming_decision")`) and runs when the event arrives, and a decision is written whether it arms
+or vetoes - `logDecision` does `mkdir(recursive)` then `appendFile`, so a vetoed decision produces a row too.
+The empty fleet log is therefore a statement about Pi's `validateRun`, not about our writer.
 
 The corroboration on the other side is structural rather than a count, and survives a pod restart: a warm
 spend is persisted by exactly one call site in the loaded build - `cache-warmer.js:188`,
@@ -437,10 +464,9 @@ spend is persisted by exactly one call site in the loaded build - `cache-warmer.
 entry.kind === "cache_warm"`). Across all 17 pods, roughly 106k session entries: **0 of `type: "usage"`, 0 of
 `kind: "cache_warm"`, and no `.pi/cache-warm/` directory on any pod.** The fleet has never spent a warm.
 
-### Why the override half exists: the idle bar cannot be cleared at prices like ours
+### The arithmetic behind the override half, corrected
 
-Those 12 overrides are not us thinking we price better than Pi. They are what happens when Pi's idle rule is
-applied honestly. The shipped formula (`pi-ai/dist/cache-warming.js:52-68`) is:
+The formula Pi applies (`pi-ai/dist/cache-warming.js:52-68`) is:
 
 ```
 missCost  = price(uncached prefix) - price(cache-read prefix)
@@ -450,16 +476,35 @@ action    = expectedSavings >= 0.05 ? "warm" : "stop"  // CACHE_WARMING_MINIMUM_
 ```
 
 Writing prices per token as `r` (cache read) and `mi` (cache write, or uncached input when the provider has no
-write tier), the condition becomes `T * (0.15*mi - 1.15*r) >= 0.05`. So the bar is reachable **only if
-`mi > 7.67 * r`**; below that ratio the expected saving is negative at *every* prompt size and `evaluate()`
-returns `stop` always. In the fixture above (`warmCost` 0.0041, `missCost` 0.0219 at 22,000 tokens) the ratio is
-6.3, expected savings `-0.0008`, and the arm decision came from measured latency instead: 93 seconds of cold
-re-prefill avoided at the provider's measured token rate.
+write tier), the condition becomes `T * (0.15*mi - 1.15*r) >= 0.05`. Two things have to hold: the price ratio
+must clear `mi > 7.67 * r`, otherwise the saving is negative at *every* prompt size; and once it does, the
+prefix must be large enough to clear the floor.
 
-On the fleet's own catalogue this is moot in the same direction: `rooter/auto` declares `promptCache` with no
-`cost` block, so `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run
-stops earlier still with `"cache economics unavailable"` (`cache-warmer.js:102`). If a `cost` block is ever added,
-the check above is the one to run before expecting `arm` to do anything on its own.
+Our first reading of this used the fixture ratios and got the conclusion backwards, so the corrected version is
+below and the fixture numbers are not evidence for either half.
+
+- **The fixture ratios proved nothing.** They are `1 + missCost/warmCost` from hand-coded costs: 6.34 on 33
+  rows, 22.95 on 15. Those are test choices, not prices anybody pays.
+- **The ratio test passes against the catalogue Pi ships.** `pi-ai/dist/providers/data/anthropic.json` in the
+  loaded build gives `cacheWrite / cacheRead = 12.5` for every entry - above 7.67 - so idle warming is not
+  structurally unreachable. What it requires is prompt size, and that tracks the price *level*:
+
+| catalogue entry | cacheRead | cacheWrite | `T` to clear the idle floor | `T` to clear it while streaming (`p = 1`) |
+|---|---|---|---|---|
+| `claude-fable-5-1` | 0.25 | 12.5 | 31,496 | 4,167 |
+| `claude-opus-4-5` … `claude-opus-5` | 0.5 | 6.25 | 137,931 | 9,524 |
+| `claude-sonnet-4-5` … `claude-sonnet-4-6` | 0.3 | 3.75 | 229,885 | 15,873 |
+| `claude-haiku-4-5` | 0.1 | 1.25 | 689,655 | 47,619 |
+
+  The fleet's live prompts measured on 2026-11-30 run 92k-225k, so at the opus-class level a large session
+  clears the idle bar and a mid-sized one does not; at the sonnet-class level almost none do. The same models
+  clear trivially while streaming (4k-24k), which is the half of Pi's economics that is obviously tuned to be
+  reachable.
+- **The fleet currently has neither number.** `rooter/auto` declares `promptCache` with no `cost` block, so
+  `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run stops before
+  any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
+  first decision, and the check on whatever numbers are chosen is `cacheWrite > 7.67 * cacheRead` and then the
+  `T` column against real prompt sizes.
 
 
 
@@ -479,11 +524,12 @@ an extension's `node_modules` gets those numbers and they do not match this docu
 
 ## Questions
 
-5. Is the idle continuation probability meant to make idle warming reachable at all for prefixes priced like
-   ours? With `warmCost` being the cache-read price of the same prefix, `0.15 * missCost - warmCost` is negative
-   unless the uncached price exceeds the cache-read price by more than 7.67x, so at a 6-7x ratio idle warming
-   stops at every prompt size. We would like to know whether that is intended before we decide how much of the
-   decision an extension should be allowed to take.
+5. Is `CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15` calibrated for the prefixes real deployments
+   actually reach? Because `warmCost` is the cache-read price of the same prefix, the idle bar needs
+   `cacheWrite > 7.67 * cacheRead` and then a prompt of 31k-690k tokens across the entries in your own
+   catalogue (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885), while the same model in the streaming
+   phase clears at 4k-24k. Is idle warming meant to be a large-prefix feature only, or is 0.15 too low for a
+   mid-sized prefix to ever justify a refresh?
 
 1. Is an armed warm meant to survive a settle? If it is, which comparison is intended - entry id, entry
    content, or the snapshot taken when the run was armed? `cacheContextIsCurrent` currently requires
