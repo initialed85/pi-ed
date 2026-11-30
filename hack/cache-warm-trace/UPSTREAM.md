@@ -588,6 +588,31 @@ list does not have those numbers - the bar for a 0.2x-list entry is 689,725 toke
 **There is no truthful price table that arms idle warming on `rooter/auto`: only a declaration with a
 near-list-or-above `cacheWrite` would, and that is a fiction about what the route charges.**
 
+### On this route there is no price at all, and almost no return that a warm could have helped
+
+Everything above assumes a price list exists somewhere. On `rooter/auto` it does not. The route balances two
+self-hosted llama.cpp boxes (sushi `192.168.137.111:8088`, strata `192.168.11.128:8088`) and, per rooter's live
+admin API and source: no invoice, no rate card, nothing in rooter declares a price (`grep -i 'price|cost|perMTok'`
+across its Go, YAML and JSON returns prose comments and no numbers). The pool is three quantizations of one base
+model (`Qwen3.8-Flash-Next-Sushi-2.6bpw`, `...-STQ-2.75bpw`, `qwen3.8-flash-next-iq3_xxs`), differing in quality and
+speed, not in cost. There is no long-retention tier either: residency is the runner's in-process prefix cache and
+rooter's own ladder measures untouched prefixes **cold by 28.7-32.9 minutes**, so the 1h-write-at-2x-input rule in
+`models.js:711` has no analogue here. Even the token count Pi multiplies is derived: rooter synthesises
+`usage.prompt_tokens_details.cache_write_tokens` from its normalised `prompt_tokens_computed` (rooter
+`meta.go:443-465`) because no llama.cpp runner on this fleet emits it - real work, but derived, and the only
+cacheWrite signal this route will ever have.
+
+A `cost` block written for `rooter/auto` is therefore not a measurement. It is a chosen warm threshold wearing a
+price tag. The cost that does exist is time: sushi `coldPrefillTokS 217` against `restoreTokS 704,519` (77
+samples), strata `restoreTokS 1,301,233` with no cold sample at all, so a 96,192-token warm is about **443 seconds
+of cold prefill** on sushi. Whether that is worth spending is decided by *when a prefix comes back*, not by prompt
+size, and that is the half we can measure: of 1,396 large-prefix returns, **1,383 came back within 22 minutes
+(mean 0.97 minutes)**, 2 in 22-52.8 (both compaction-mutated), 0 in 52.8-59.4, 11 past that. A warm scheduled at
+0.9x TTL only helps a return that arrives after the entry would have gone cold, so the population it can serve on
+this fleet is the 11, not the 1,383 - about 1.4 box-hours of avoided cold prefill per window, against 21.7-30
+box-hours a day if every size-eligible turn were warmed. We would like that weighed when answering whether 0.15 is
+the right continuation probability: a size bar selects the turns that never needed a warm.
+
 `rooter/auto` declares `contextWindow: 131,072` (every entry in `models.json` on every pod; home-ops
 `configmap-credentials.yaml:86`). Measured counts in this section are pi-bot's sweep of every pod's session JSONLs
 on 2026-11-30; the bars are derived from the shipped catalogue entries quoted in the table. **The opus-class bar is 6.9k tokens larger than the entire window the route
@@ -666,8 +691,12 @@ the 1,800 s window - and in our fleet it never gets there, because the run is di
    sonnet-class one - but every one of those 332 belongs to `openai/gpt-5.6-luna`, which this fleet stopped using
    on 2026-11-29, while `auto` (31,793 turns, max 120,706) never reaches it. And it cannot reach it: the bar is
    above the `contextWindow` we declare for that route. And because the bar scales inversely with the declared
-   price level, a truthful table for a discounted route moves it further out of reach, not closer. Is 0.15 meant to
-   sit that high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
+   price level, a truthful table for a discounted route moves it further out of reach, not closer - and on our
+   route there is no price list to be truthful about at all (two self-hosted llama.cpp boxes, no invoice, no rate
+   card), which makes the `$0.05` floor the whole economic policy for that model rather than a comparison with
+   billing. Is the floor meant to work on a route where nothing is billed, or is a model with no price meant to be
+   excluded from idle warming by design? Is 0.15 meant to sit that high, or is it calibrated for a continuation
+   rate that does not match how idle sessions really resume?
 7. When the economic bar for a model is larger than that model's own declared `contextWindow` - which is true of
    `rooter/auto` at your opus-class prices - would it be worth saying so explicitly, at the point of
    configuration, rather than returning `stop` once per session forever? An unreachable bar currently looks
