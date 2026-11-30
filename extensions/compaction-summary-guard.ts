@@ -48,7 +48,7 @@
 import { compact, type CompactionResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
-import { RETRACTED_HEADING, RETRACTION_RULE, applyRetractions, citeOffenders, collectRetractions, findUncitedNumbers } from "../lib/retractions.ts";
+import { RETRACTED_HEADING, RETRACTION_RULE, applyRetractions, citeOffenders, collectRetractions, findUncitedNumbers, type WindowMessage } from "../lib/retractions.ts";
 
 /** Ceiling for one summarization response (Pi clamps this to model.maxTokens too). */
 const SUMMARY_OUTPUT_TOKENS = 8192;
@@ -124,18 +124,20 @@ function overBudget(result: CompactionResult): { reason: string; tokens: number 
  * `messagesToSummarize`, and that is where a correction usually lives: by the time anything is worth compacting,
  * both the claim and its withdrawal are old news.
  */
-function windowText(preparation: { turnPrefixMessages: readonly unknown[]; messagesToSummarize: readonly unknown[] }): string[] {
-	const out: string[] = [];
+function windowText(preparation: { turnPrefixMessages: readonly unknown[]; messagesToSummarize: readonly unknown[] }): WindowMessage[] {
+	const out: WindowMessage[] = [];
 	for (const message of [...preparation.turnPrefixMessages, ...preparation.messagesToSummarize]) {
-		// Prefixed with the message's own time: a carried entry states when a claim was retracted, and for a message
-		// about to be discarded the only place that time exists is the message itself.
+		// The message's own time, as a field rather than a prefix baked into the text: a carried entry has to date
+		// both ends of a claim, and for a message about to be discarded the only place either time exists is the
+		// message itself. Prefixing instead would date a claim by whichever timestamp sat nearest, and would quote
+		// the prefix back as part of the claim.
 		const timestamp = (message as { timestamp?: string | number }).timestamp;
-		const prefix = timestamp ? `${new Date(timestamp).toISOString().slice(11, 16)}Z ` : "";
+		const time = timestamp ? `${new Date(timestamp).toISOString().slice(11, 19)}Z` : undefined;
 		const content = (message as { content?: unknown }).content;
-		if (typeof content === "string") out.push(`${prefix}${content}`);
+		if (typeof content === "string") out.push({ time, text: content });
 		else if (Array.isArray(content)) {
 			for (const part of content) {
-				if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") out.push(`${prefix}${(part as { text: string }).text}`);
+				if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") out.push({ time, text: (part as { text: string }).text });
 			}
 		}
 	}

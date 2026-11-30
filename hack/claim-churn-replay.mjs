@@ -52,10 +52,12 @@ if (!storedSummary) {
 }
 const messages = (
   raw.messages ?? entries.filter((entry) => entry.type === "message")
-).map(
-  (m) =>
-    `${String(m.ts ?? "").slice(11, 16)}Z ${Array.isArray(m.texts) ? m.texts.join("\n") : m.text}`,
-);
+).map((m) => ({
+  // The time as a field, not a prefix: a carried entry dates both ends of a claim, and a prefix would be quoted
+  // back as part of the claim it is meant to locate.
+  time: m.ts ? `${String(m.ts).slice(11, 19)}Z` : undefined,
+  text: Array.isArray(m.texts) ? m.texts.join("\n") : m.text,
+}));
 
 const retractions = collectRetractions({ summaries: [], messages });
 const applied = applyRetractions(storedSummary, retractions, SUMMARY_MAX_CHARS);
@@ -77,6 +79,16 @@ const checks = [
     pass: [92000, 97000, 140000, 176000, 225000, 271000].every((value) =>
       retractions.dead.includes(value),
     ),
+  },
+  {
+    // Both ends, because a withdrawal time alone answers neither question the next turn asks: which post to
+    // correct, and how long the figure stood. This is the pair the retraction-rate baseline is computed from.
+    name: "the record carries when the claim was made and when it died",
+    pass: retractions.lines
+      .filter((line) => line.includes("whose retraction covers the list"))
+      .every((line) =>
+        /claimed \d{1,2}:\d{2}:\d{2}Z ".+" retracted \d{1,2}:\d{2}:\d{2}Z$/.test(line),
+      ),
   },
   {
     name: "the carried section exists",

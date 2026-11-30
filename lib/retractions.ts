@@ -44,7 +44,7 @@ export const RETRACTED_HEADING = "## Retracted — do not use";
 export const RETRACTION_LINE_CAP = 12;
 
 /** Instruction text sent with every summarisation attempt, including the hardest rung of the ladder. */
-export const RETRACTION_RULE = `${RETRACTED_HEADING} (mandatory section, carried forward, never compressed away): one line per superseded claim, in the form "- <old value> -> <new value>; wrong because <one clause>; retracted <HH:MM>Z". If a later message corrects an earlier figure, the corrected pair goes in this section and the summary must not state the old value anywhere else. Carry the previous summary's section unchanged; if nothing in the window was corrected and there is no previous section, omit it rather than invent one.`;
+export const RETRACTION_RULE = `${RETRACTED_HEADING} (mandatory section, carried forward, never compressed away): one line per superseded claim, in the form "- <old value> -> <new value>; wrong because <one clause>; claimed <HH:MM:SSZ> \"<the sentence that claimed it>\"; retracted <HH:MM:SSZ>". Both ends are required: the withdrawal time alone cannot answer which post to correct or how long the claim stood, and a section that cannot answer those two questions is a note rather than a record. If a later message corrects an earlier figure, the corrected pair goes in this section and the summary must not state the old value anywhere else. Carry the previous summary's section unchanged; if nothing in the window was corrected and there is no previous section, omit it rather than invent one.`;
 
 /** A number, or a range written as one: "92k", "137,931", "92k-271k", "68k to 75k". */
 const ATOM_SRC = String.raw`\d[\d,]*(?:\.\d+)?(?:k|K|M|%)?`;
@@ -71,6 +71,18 @@ function atomValue(atom: string): number {
 }
 
 type Claim = { atom: string; value: number; start: number; end: number };
+
+/**
+ * A message in the window, ideally with the time it was written.
+ *
+ * An object rather than a timestamp baked into the text, because a long message can quote several other times and
+ * scanning for "the nearest HH:MM" then dates a claim by whichever timestamp happened to sit closest.
+ */
+export type WindowMessage = string | { time?: string; text: string };
+
+function asMessage(source: WindowMessage): { time?: string; text: string } {
+  return typeof source === "string" ? { text: source } : source;
+}
 
 /** Every claim-shaped number in a piece of text, with dates and clock fragments left out. */
 export function findClaims(text: string): Claim[] {
@@ -211,6 +223,43 @@ export function claimLists(line: string): Claim[][] {
   return lists;
 }
 
+/** Where a value was asserted before it was withdrawn: the first message in the window that states it, quoted. */
+type ClaimRecord = { time?: string; quote: string };
+
+/** The sentence a position falls in, quoted short enough to grep for in a session log. */
+function claimQuote(line: string, at: number): string {
+  const sentence = sentenceAt(line, at).replace(/\s+/g, " ").trim();
+  return sentence.length > 170 ? `${sentence.slice(0, 167)}...` : sentence;
+}
+
+/**
+ * The claim side of every value in the window, oldest occurrence first.
+ *
+ * Occurrences that are themselves withdrawals are skipped: a retraction restating `92k-225k` is not evidence of
+ * when 92k was claimed, and on the real window it would date the claim by the correction that killed it.
+ */
+function claimIndex(messages: { time?: string; text: string }[], skipSpans: Map<number, Set<number>>): Map<number, ClaimRecord> {
+  const out = new Map<number, ClaimRecord>();
+  for (const [index, message] of messages.entries()) {
+    const skip = skipSpans.get(index);
+    const claims = findClaims(message.text);
+    const seenInMessage = new Set<number>();
+    for (const claim of claims) {
+      if (skip?.has(claim.start)) continue;
+      if (seenInMessage.has(claim.value) || out.has(claim.value)) continue;
+      seenInMessage.add(claim.value);
+      const lineStart = message.text.lastIndexOf("\n", claim.start) + 1;
+      const lineEnd = message.text.indexOf("\n", claim.start);
+      const line = message.text.slice(lineStart, lineEnd < 0 ? undefined : lineEnd);
+      out.set(claim.value, {
+        time: message.time ?? nearbyTime(message.text, claim.start),
+        quote: claimQuote(line, claim.start - lineStart),
+      });
+    }
+  }
+  return out;
+}
+
 /** The sentence a position falls in, for judging whether the figures around it stand on their own. */
 function sentenceAt(line: string, at: number): string {
   let offset = 0;
@@ -271,6 +320,23 @@ export function extractRetractionSection(text: string): string[] {
   return entries;
 }
 
+/**
+ * When a message was written, preferring a time the writer stated beside the claim.
+ *
+ * A message timestamp is authoritative but coarse - one message can correct three things written at different
+ * times, and a body that says "retracted 12:23:34Z" beside the value is saying something more specific than "this
+ * message was sent at 12:24Z".
+ */
+function messageTime(message: { time?: string; text: string }, at: number): string | undefined {
+  return textTime(message.text, at, 60) ?? message.time ?? nearbyTime(message.text, at);
+}
+
+/** A `HH:MM`, `HH:MM:SS` or `HH:MM:SSZ` clock within `radius` characters of a position. */
+function textTime(text: string, at: number, radius: number): string | undefined {
+  const window = text.slice(Math.max(0, at - radius), at + radius);
+  return window.match(/\b\d{1,2}:\d{2}(?::\d{2})?Z\b/)?.[0];
+}
+
 /** The time of a retraction, if the text near it states one. */
 function nearbyTime(text: string, at: number): string | undefined {
   const window = text.slice(Math.max(0, at - 300), at + 300);
@@ -279,20 +345,22 @@ function nearbyTime(text: string, at: number): string | undefined {
 
 /** One retracted claim, in the carried format, with the cue as the reason. */
 function formatRetraction(
-  text: string,
+  message: { time?: string; text: string },
   found: {
     token: string;
     atoms: string[];
     cue: string;
     replacement?: string;
     at: number;
+    values: number[];
   },
+  claims: Map<number, ClaimRecord>,
 ): string {
   const replacement =
     found.replacement && found.replacement !== found.token
       ? found.replacement
       : "no replacement in this window";
-  const clause = text
+  const clause = message.text
     .slice(found.at + found.token.length, found.at + found.token.length + 200)
     .match(/^\s*([^.;\n]{5,140})/)?.[1]
     ?.trim();
@@ -304,8 +372,16 @@ function formatRetraction(
     : clause
       ? `wrong: ${clause}`
       : `wrong: ${found.cue || "not stated in the transcript"}`;
-  const at = nearbyTime(text, found.at);
-  return `- ${found.token} -> ${replacement}; ${reason}; retracted ${at ?? "time unknown"}`;
+  const at = messageTime(message, found.at);
+  // The claim end, not just the withdrawal end: "retracted 12:23:34Z" cannot tell a later turn which post to
+  // correct or how long the figure stood, and those are the two questions the section exists to answer. There is no
+  // message id to put here - CompactionPreparation hands over message bodies and timestamps, not session entry ids -
+  // so the locator is the sentence itself, which is greppable in the session log.
+  const claim = claims.get(found.values[0] as number);
+  const claimed = claim
+    ? `; claimed ${claim.time ?? "time unknown"} "${claim.quote}"`
+    : "";
+  return `- ${found.token} -> ${replacement}; ${reason}${claimed}; retracted ${at ?? "time unknown"}`;
 }
 
 /**
@@ -323,7 +399,7 @@ function formatRetraction(
  */
 export function collectRetractions(sources: {
   summaries?: Array<string | undefined>;
-  messages?: Array<string | undefined>;
+  messages?: Array<WindowMessage | undefined>;
 }): Retractions {
   const lines: string[] = [];
   const seenEntries = new Set<string>();
@@ -356,31 +432,44 @@ export function collectRetractions(sources: {
     }
   }
 
-  for (const source of sources.messages ?? []) {
-    if (!source) continue;
-    for (const found of findRetractedClaims(source)) {
-      if (found.values.every((value) => seenValues.has(value))) continue;
-      const fresh = found.values.filter((value) => !seenValues.has(value));
+  const messages = (sources.messages ?? [])
+    .filter((source): source is WindowMessage => source !== undefined)
+    .map(asMessage);
+  // Withdrawal spans first, so the claim index can exclude them: the same number appears in the retraction that
+  // killed it, and that occurrence is not when the number was claimed.
+  const matches = messages.map((message) => findRetractedClaims(message.text));
+  const skipSpans = new Map<number, Set<number>>();
+  matches.forEach((found, index) => {
+    const spans = new Set<number>();
+    for (const one of found) spans.add(one.at);
+    skipSpans.set(index, spans);
+  });
+  const claims = claimIndex(messages, skipSpans);
+
+  matches.forEach((found, index) => {
+    const source = messages[index]!;
+    for (const one of found) {
+      if (one.values.every((value) => seenValues.has(value))) continue;
+      const fresh = one.values.filter((value) => !seenValues.has(value));
       for (const value of fresh) seenValues.add(value);
-      const when = nearbyTime(source, found.at);
-      if (when) for (const value of found.values) retractedAt.set(value, when);
+      const when = messageTime(source, one.at);
+      if (when) for (const value of one.values) retractedAt.set(value, when);
       add(
-        formatRetraction(source, found),
+        formatRetraction(source, one, claims),
         fresh,
-        found.atoms.filter((_, index) =>
-          fresh.includes(found.values[index] as number),
+        one.atoms.filter((_, position) =>
+          fresh.includes(one.values[position] as number),
         ),
       );
     }
-  }
+  });
 
   // One round of sibling reach, seeded only from the values cue matching actually matched. Without it the
   // 11:50:01Z sentence keeps 97k, 140k and 176k after the retraction killed the claim they were measuring; with a
   // second round, a number struck here would indict the unrelated figures listed beside it in some other sentence.
   const cueMatched = new Set(dead);
-  for (const source of sources.messages ?? []) {
-    if (!source) continue;
-    for (const line of source.split("\n")) {
+  for (const source of messages) {
+    for (const line of source.text.split("\n")) {
       for (const list of claimLists(line)) {
         if (list.length < LIST_MIN_MEMBERS) continue;
         const deadMembers = list.filter((claim) => cueMatched.has(claim.value));
@@ -395,9 +484,16 @@ export function collectRetractions(sources: {
         const at =
           deadMembers
             .map((claim) => retractedAt.get(claim.value))
-            .find((time) => time !== undefined) ?? nearbyTime(source, list[0]!.start);
+            .find((time) => time !== undefined) ?? messageTime(source, list[0]!.start);
+        // Siblings are dated by their own first appearance where it exists, and by the value that reached them
+        // otherwise: what has to be answerable is how long the whole list stood.
+        const claimed =
+          claims.get(fresh[0]!.value) ??
+          deadMembers
+            .map((claim) => claims.get(claim.value))
+            .find((record) => record !== undefined);
         add(
-          `- ${fresh.map((claim) => claim.atom).join(", ")} -> no replacement in this window; wrong: stated in the same list as ${deadMembers.map((claim) => claim.atom).join(", ")}, whose retraction covers the list; retracted ${at ?? "time unknown"}`,
+          `- ${fresh.map((claim) => claim.atom).join(", ")} -> no replacement in this window; wrong: stated in the same list as ${deadMembers.map((claim) => claim.atom).join(", ")}, whose retraction covers the list${claimed ? `; claimed ${claimed.time ?? "time unknown"} "${claimed.quote}"` : ""}; retracted ${at ?? "time unknown"}`,
           fresh.map((claim) => claim.value),
           fresh.map((claim) => claim.atom),
         );

@@ -49,7 +49,13 @@ function makePreparation() {
   return {
     firstKeptEntryId: "entry-7",
     messagesToSummarize: [
-      { role: "user", content: [{ type: "text", text: "do the thing" }] },
+      {
+        role: "user",
+        // Real pi messages carry a millisecond timestamp, and a retraction record needs it: a claim is dated by
+        // the message that made it.
+        timestamp: Date.parse("2026-11-30T11:00:00Z"),
+        content: [{ type: "text", text: "do the thing" }],
+      },
     ],
     turnPrefixMessages: [],
     isSplitTurn: false,
@@ -571,10 +577,12 @@ function claimThenRetract(event: ReturnType<typeof makeEvent>) {
   event.preparation.messagesToSummarize = [
     {
       role: "user",
+      timestamp: Date.parse("2026-11-30T11:49:40Z"),
       content: [{ type: "text", text: "do our prompts clear the cache bar?" }],
     },
     {
       role: "assistant",
+      timestamp: Date.parse("2026-11-30T11:50:01Z"),
       content: [
         {
           type: "text",
@@ -582,7 +590,11 @@ function claimThenRetract(event: ReturnType<typeof makeEvent>) {
         },
       ],
     },
-    { role: "assistant", content: [{ type: "text", text: CORRECTION }] },
+    {
+      role: "assistant",
+      timestamp: Date.parse("2026-11-30T12:21:49Z"),
+      content: [{ type: "text", text: CORRECTION }],
+    },
   ];
   return event;
 }
@@ -604,8 +616,12 @@ describe("retractions surviving compaction", () => {
     const summary = (result as any).compaction.summary as string;
 
     expect(summary).toContain("## Retracted — do not use");
+    // Both ends, because the withdrawal alone cannot answer the two questions the next turn asks: which post to
+    // correct, and how long the figure stood. There is no message id available to a compaction handler
+    // (`CompactionPreparation` hands over bodies and timestamps, not session entry ids), so the locator is the
+    // claim's own sentence, which is greppable in the session log.
     expect(summary).toContain(
-      "- 92k-225k -> 68k-75k; wrong: band came from a different log than live per-call prompt sizes; retracted 12:21:49Z",
+      '- 92k-225k -> 68k-75k; wrong: band came from a different log than live per-call prompt sizes; claimed 11:50:01Z "Fleet prompts are 92k-225k, so about half clear it."; retracted 12:21:49Z',
     );
     // Matched as numbers, not as strings: the summary wrote 92k-271k, the retraction was 92k-225k, and the 92000
     // they share is what makes the figure illegal. One summarisation call, no retry needed.
@@ -787,10 +803,16 @@ describe("retraction matching", () => {
  * withdrawn, and 12:41:30Z showed three of them were impossible anyway (`auto`, 31,646 turns, max 120,706).
  */
 describe("a retraction reaching the rest of the list it was stated in", () => {
-  const published =
-    "11:50:01Z Against today's measured sizes — 92k, 97k, 140k, 176k, 225k, 271k — we straddle the line: about half of turns clear pi's idle bar on price alone.";
-  const retracted =
-    "12:23:34Z My 92k–225k figures came from the idle-compaction log's `tokens=` field, which is `contextTokensBefore` — whole-session context. I compared a session number against a per-call threshold.";
+  // `{ time, text }` rather than a timestamp written into the text: the guard gets the message's own time as a
+  // field, and a time baked into the body ends up quoted back as part of the claim it is meant to locate.
+  const published = {
+    time: "11:50:01Z",
+    text: "Against today's measured sizes — 92k, 97k, 140k, 176k, 225k, 271k — we straddle the line: about half of turns clear pi's idle bar on price alone.",
+  };
+  const retracted = {
+    time: "12:23:34Z",
+    text: "My 92k–225k figures came from the idle-compaction log's `tokens=` field, which is `contextTokensBefore` — whole-session context. I compared a session number against a per-call threshold.",
+  };
   const window = collectRetractions({ messages: [published, retracted] });
 
   it("kills the four figures the retraction never named", () => {
@@ -834,7 +856,10 @@ describe("a retraction reaching the rest of the list it was stated in", () => {
     // them either: the retracted sentence called itself measured.
     const sourced = collectRetractions({
       messages: [
-        "11:50:01Z Per-call sizes 92k, 97k, 140k, 176k, 225k, 271k measured in hack/cache-warm-trace/UPSTREAM.md:563.",
+        {
+          time: "11:50:01Z",
+          text: "Per-call sizes 92k, 97k, 140k, 176k, 225k, 271k measured in hack/cache-warm-trace/UPSTREAM.md:563.",
+        },
         retracted,
       ],
     });
@@ -844,19 +869,50 @@ describe("a retraction reaching the rest of the list it was stated in", () => {
   it("runs one round, so a struck number cannot indict the figures listed beside it elsewhere", () => {
     const cascaded = collectRetractions({
       messages: [
-        "11:50:01Z Sizes 92k, 97k, 140k straddle the bar.",
+        { time: "11:50:01Z", text: "Sizes 92k, 97k, 140k straddle the bar." },
         retracted,
-        "11:55:00Z A different measurement entirely: 140k, 900k, 1.2M in a4ecbb0.",
+        {
+          time: "11:55:00Z",
+          text: "A different measurement entirely: 140k, 900k, 1.2M in a4ecbb0.",
+        },
       ],
     });
     expect(cascaded.deadLabels).toEqual(["92k", "225k", "97k", "140k"]);
   });
 
+  it("dates both ends of a claim so the gap between them is a grep, not a transcript read", () => {
+    // 33h 33m minus 11h 50m: the claim stood 33 minutes 33 seconds in the real window, which is the number the
+    // retraction-rate baseline is computed from.
+    expect(
+      window.lines.find((line) =>
+        line.startsWith("- 92k–225k ->"),
+      ),
+    ).toMatch(/claimed 11:50:01Z "Against today's measured sizes.*retracted 12:23:34Z$/);
+  });
+
+  it("does not let a retraction become its own claim", () => {
+    // `18.75` appears in this window only inside the sentence that withdraws it, so the honest record is that its
+    // claim time is outside the window, not that it was claimed at the moment it died.
+    const only = collectRetractions({
+      messages: [
+        {
+          time: "12:23:34Z",
+          text: "Retract the 18.75 figure: it was the old $/M rate.",
+        },
+      ],
+    });
+    expect(only.lines[0]).not.toContain("claimed");
+    expect(only.deadLabels).toEqual(["18.75"]);
+  });
+
   it("leaves a two-member comparison alone: withdrawing one side says nothing about the other", () => {
     const pair = collectRetractions({
       messages: [
-        "11:50:01Z The bar is 138k against our 120,706 max.",
-        "12:23:34Z Retract the 138k bar: it used retired prices.",
+        { time: "11:50:01Z", text: "The bar is 138k against our 120,706 max." },
+        {
+          time: "12:23:34Z",
+          text: "Retract the 138k bar: it used retired prices.",
+        },
       ],
     });
     expect(pair.deadLabels).toEqual(["138k"]);

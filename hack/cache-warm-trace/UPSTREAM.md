@@ -568,6 +568,8 @@ remains has provenance, and `hack/claim-churn-replay.mjs` re-runs the whole dete
 `225k` from cue adjacency, plus `97k`, `140k`, `176k`, `271k` from the list rule below - 4 values struck out of the
 bullet above, and `138k`, `7.667`, `12.5` and `117,753` left alone.
 
+The carried record carries both ends - `claimed <HH:MM:SSZ> "<the sentence that claimed it>"; retracted <HH:MM:SSZ>` - because a withdrawal time alone cannot answer the two questions a later turn actually asks: which post to correct, and how long the figure stood. There is no message id available to a compaction handler (`CompactionPreparation` passes message bodies and timestamps, not session entry ids), so the locator is the claim's own sentence, which is greppable in the session log; the band above was claimed 11:50:01Z and retracted 12:23:34Z, a 33 min 33 s claim, computable from the section itself rather than by re-reading a transcript.
+
 Cue adjacency alone is not enough, and the six figures above show where it stops. They were published in one sentence
 at 11:50:01Z ("Against today's measured sizes - 92k, 97k, 140k, 176k, 225k, 271k - we straddle the line: about half
 of turns clear pi's idle bar on price alone") and the 12:23:34Z retraction named two of them. The defect was the
