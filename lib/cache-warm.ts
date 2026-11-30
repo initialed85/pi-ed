@@ -293,17 +293,27 @@ export interface CallEvidence {
  */
 export interface SessionRhythm {
   windowMs: number;
+  /** User-role entries in the window, whatever opened them. */
   arrivals: number;
+  /**
+   * Of those, the ones a person opened, and the ones that only looked like arrivals. The cadence precondition is
+   * judged on the human count. Optional because a test or a replay may hand the decision an already-summarised
+   * rhythm; `sessionRhythm` always sets both.
+   */
+  humanArrivals?: number;
+  machineArrivals?: number;
   humanArrivalsPerHour: number;
   medianGapMs?: number;
   lastArrivalMs?: number;
-  /** Idle time since the last arrival, at `nowMs`. */
+  /** Idle time since the last human-shaped arrival, at `nowMs`. */
   sinceLastMs?: number;
 }
 
 /** A session entry, narrowed to the only parts this module reads. */
 export interface RhythmEntry {
   type: string;
+  /** Pi stamps an id on every entry. Only the shape matters here, but a fixture should be able to carry one. */
+  id?: string;
   customType?: string;
   timestamp?: string | number;
   message?: { role?: string; content?: unknown };
@@ -353,6 +363,21 @@ export function classifyCatalystText(text: string | undefined): { catalyst: Cata
   if (firstLine.includes("[pi-chat:")) return { catalyst: "chat", basis: "marker [pi-chat:" };
   if (/^\[Team (inbox|message)/.test(stripped)) return { catalyst: "peer", basis: "marker [Team inbox" };
   if (firstLine.includes("[owns:")) return { catalyst: "peer", basis: "peer message header [owns:" };
+  // A peer relay that arrives as an ordinary user message. rooter's bridge and the fleet's own relays open with
+  // `INCOMING MESSAGE FROM AGENT <name>` and a `From: <name> [<session>] (owns: <lane>)` header, and carry none of
+  // the markers above. Measured on 2026-11-29: both fell through to `terminal`, which is the human answer, while Ed
+  // had touched no agent for eight hours. A relay is a peer speaking, not a person arriving.
+  // The header block, not just the first line: rooter's bridge puts a queue notice ("⚠️ queued behind 13 earlier
+  // message(s)") above the relay it is delivering, so the relay's own header can sit three lines down.
+  const head = stripped.split("\n", 8).join("\n");
+  if (head.toUpperCase().includes("INCOMING MESSAGE FROM AGENT")) {
+    return { catalyst: "peer", basis: "relay header INCOMING MESSAGE FROM AGENT" };
+  }
+  if (/^From: \S+ \[[0-9a-f-]{6,}/im.test(head) || head.includes("(owns:")) {
+    return { catalyst: "peer", basis: "relay header (owns:" };
+  }
+  // Pi's own nudge when a follow-up is waiting. It arrives as a user message and is not a person.
+  if (/^\(queued message\b/i.test(stripped)) return { catalyst: "unknown", basis: "Pi's queued-message nudge" };
   if (/^\((auto-resume|scheduled|dream)\b/i.test(stripped)) return { catalyst: "unknown", basis: "harness nudge" };
   if (/^\[background job (complete|failed|cancelled)\]/i.test(stripped)) return { catalyst: "unknown", basis: "background job note" };
   return { catalyst: "terminal", basis: "no peer or chat marker on a user-role turn" };
@@ -561,12 +586,16 @@ function median(values: number[]): number | undefined {
  */
 export function sessionRhythm(entries: RhythmEntry[], nowMs: number, windowMs: number): SessionRhythm {
   const stamps: number[] = [];
+  let machineArrivals = 0;
   for (const entry of entries) {
-    if (entry.type !== "message" || entry.message?.role !== "user") continue;
-    const at = typeof entry.timestamp === "number" ? entry.timestamp : Date.parse(String(entry.timestamp ?? ""));
-    if (!Number.isFinite(at)) continue;
-    if (nowMs - at > windowMs) continue;
-    stamps.push(at);
+    if (entry?.type !== "message" || entry.message?.role !== "user") continue;
+    const at = stampMs(entry);
+    if (at === undefined || nowMs - at > windowMs) continue;
+    // An arrival is a person arriving. A peer relay, a `(queued message…)` nudge or a background-job note ends a
+    // turn and opens another one, so counting those as arrivals lets a session that has not seen a person for hours
+    // satisfy the cadence precondition with its own agent traffic.
+    if (humanArrivalOf(entry)) stamps.push(at);
+    else machineArrivals += 1;
   }
   stamps.sort((a, b) => a - b);
   const gaps: number[] = [];
@@ -575,12 +604,75 @@ export function sessionRhythm(entries: RhythmEntry[], nowMs: number, windowMs: n
   const hours = Math.max(1 / 60, windowMs / 3_600_000);
   return {
     windowMs,
-    arrivals: stamps.length,
+    arrivals: stamps.length + machineArrivals,
+    humanArrivals: stamps.length,
+    machineArrivals,
     humanArrivalsPerHour: stamps.length / hours,
     medianGapMs: median(gaps),
     lastArrivalMs: last,
     sinceLastMs: last === undefined ? undefined : Math.max(0, nowMs - last),
   };
+}
+
+/**
+ * The person-shaped part of an entry, or nothing.
+ *
+ * The role is the claim and the markers subtract from it: Pi injects its own notes as `custom_message`, and the
+ * relays that arrive as user messages carry a header (`[Team inbox`, `INCOMING MESSAGE FROM AGENT`, `From: … (owns:`).
+ * A user-role entry with no text to mark - a slash command, an image - keeps the claim its role makes.
+ */
+function humanArrivalOf(entry: RhythmEntry | undefined | null): { catalyst: Catalyst; basis: string } | undefined {
+  if (!entry) return undefined;
+  if (entry.type === "custom_message") {
+    const customType = typeof entry.customType === "string" ? entry.customType : "";
+    return customType === "pi-chat" ? { catalyst: "chat", basis: "customType pi-chat" } : undefined;
+  }
+  if (entry.type !== "message" || entry.message?.role !== "user") return undefined;
+  const text = entryText(entry);
+  if (!text || !text.trim()) return { catalyst: "terminal", basis: "user-role entry with no text to mark" };
+  const read = classifyCatalystText(text);
+  return isHumanCatalyst(read.catalyst) ? { catalyst: read.catalyst, basis: read.basis } : undefined;
+}
+
+export interface HumanActivity {
+  /**
+   * When the newest person-shaped entry is, when the branch carries a clock for it. Entries written before Pi
+   * stamped them, and fixtures, do not: then this is undefined, which means "no clock to judge by", and a gate must
+   * not refuse work it cannot measure.
+   */
+  atMs?: number;
+  catalyst: Catalyst;
+  basis: string;
+  /** What opened the newest entry of any kind on the branch, so a refusal can name what was there instead. */
+  newest: CatalystRead;
+}
+
+/**
+ * When a person last opened a turn on this branch, and what has been opening turns since.
+ *
+ * `latestRequestCatalyst` answers what opened the newest request; this answers when a human last did, which is the
+ * question an idle gate asks. A session driven only by peers, schedules, dreams and harness notes has no human
+ * activity at all, however many turns it has run - which is the eight-hour case measured 2026-11-29.
+ */
+export function latestHumanActivity(entries: RhythmEntry[]): HumanActivity | undefined {
+  let newest: { atMs?: number; catalyst: Catalyst; basis: string } | undefined;
+  let newestAnyAt = -1;
+  let newestAny: CatalystRead | undefined;
+  for (const entry of entries ?? []) {
+    const human = humanArrivalOf(entry);
+    const atMs = stampMs(entry);
+    if (atMs !== undefined && atMs > newestAnyAt) {
+      newestAnyAt = atMs;
+      newestAny = latestRequestCatalyst([entry]);
+    }
+    if (!human) continue;
+    // A stamped claim beats an undated one: an undated entry says only that a person was here, not when.
+    if (!newest || (newest.atMs === undefined && atMs !== undefined) || (atMs !== undefined && newest.atMs !== undefined && atMs > newest.atMs)) {
+      newest = { atMs, ...human };
+    }
+  }
+  if (!newest) return undefined;
+  return { ...newest, newest: newestAny ?? { catalyst: newest.catalyst, basis: newest.basis, atMs: newest.atMs } };
 }
 
 /**

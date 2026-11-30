@@ -75,6 +75,9 @@ async function pod(
     cwd,
     sessionId: `session-${name}`,
     idle: true,
+    // A person on the branch, so these tests are about the box pre-flight and not about the human-activity gate.
+    // That gate has its own tests in idle-compaction.test.ts.
+    branch: [{ type: "message", id: "human-turn", timestamp: Date.now(), message: { role: "user", content: [{ type: "text", text: "carry on with this" }] } }],
     contextUsage: { percent: 60, tokens: 82700, contextWindow: 131072 },
     model: {
       provider: options.provider ?? "rooter",

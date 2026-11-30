@@ -393,8 +393,7 @@ export interface ContextOptions {
   sessionId?: string | undefined;
   sessionName?: string | undefined;
   /** Session entries the extension sees on its branch, oldest first. */
-  branch?: any[];
-  apiKeyResult?: { ok: true; apiKey?: string; headers?: Record<string, unknown>; env?: Record<string, string> } | { ok: false; error?: string };
+  branch?: any[];  apiKeyResult?: { ok: true; apiKey?: string; headers?: Record<string, unknown>; env?: Record<string, string> } | { ok: false; error?: string };
   completeResult?: any;
   completeError?: Error;
   /** When set, `ctx.reload()` records the attempt and throws this - the shape of a reload Pi refused. */
@@ -446,6 +445,7 @@ export function createContext(options: ContextOptions = {}): ContextRecord {
   const track = (name: string) => (args: unknown[]) => calls.push({ name, args });
 
   const sessionName = options.sessionName;
+
   // "not passed" and "passed as undefined" mean different things to these two getters, so the
   // defaults are resolved here rather than with `??` inside them.
   const sessionFile = "sessionFile" in options ? options.sessionFile : "/home/user/.pi/agent/sessions/abc.jsonl";

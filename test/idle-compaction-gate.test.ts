@@ -59,6 +59,11 @@ afterEach(() => {
   dirs = [];
 });
 
+/** A turn a person opened, at `atMs`. */
+function humanTurn(atMs: number) {
+  return { type: "message", id: `human-${atMs}`, timestamp: atMs, message: { role: "user", content: [{ type: "text", text: "carry on with this" }] } };
+}
+
 interface Session {
   name: string;
   cwd: string;
@@ -85,6 +90,9 @@ async function pod(name: string, options: { sessionId?: string; idle?: boolean }
     cwd,
     sessionId: options.sessionId ?? `session-${name}`,
     idle: options.idle ?? true,
+    // A person on the branch: the human-activity gate asks who opened the turns, and every test here is about who
+    // holds the fleet lease once a session is eligible. The machine-only case is tested in idle-compaction.test.ts.
+    branch: [humanTurn(Date.now())],
     contextUsage: { percent: 60, tokens: 78000, contextWindow: 131072 },
   });
   const mod = await import(MODULE);

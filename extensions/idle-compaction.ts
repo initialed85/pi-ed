@@ -236,6 +236,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { idleCompactionInstructions } from "../lib/compaction.ts";
+import { latestHumanActivity, latestRequestCatalyst } from "../lib/cache-warm.ts";
 import { planPath, readPlan, renderPlanBlock } from "../lib/plan.ts";
 
 const MARK = "idle-compaction";
@@ -275,6 +276,8 @@ interface Config {
   pruneMinChars: number;
   pruneMaxPerBoundary: number;
   pinPlan: boolean;
+  /** How recently a person must have opened a turn for an idle summarisation to be worth buying. 0 turns the gate off. */
+  humanActivityMs: number;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -300,6 +303,7 @@ const DEFAULT_CONFIG: Config = {
   pruneMinChars: 2000,
   pruneMaxPerBoundary: 20,
   pinPlan: true,
+  humanActivityMs: 3_600_000,
 };
 
 /** The keys that are numbers, spelled out so the limits map cannot drift onto a boolean key. */
@@ -322,7 +326,8 @@ type NumericKey =
   | "boxMaxDefers"
   | "pruneKeepRecentResults"
   | "pruneMinChars"
-  | "pruneMaxPerBoundary";
+  | "pruneMaxPerBoundary"
+  | "humanActivityMs";
 
 const NUMERIC_LIMITS: Record<NumericKey, [number, number]> = {
   quietMs: [1000, 3600000],
@@ -344,6 +349,7 @@ const NUMERIC_LIMITS: Record<NumericKey, [number, number]> = {
   pruneKeepRecentResults: [0, 200],
   pruneMinChars: [200, 200000],
   pruneMaxPerBoundary: [1, 100],
+  humanActivityMs: [0, 86400000],
 };
 
 const ENV_NUMBERS: Array<[string, NumericKey]> = [
@@ -366,6 +372,7 @@ const ENV_NUMBERS: Array<[string, NumericKey]> = [
   ["IDLE_COMPACTION_PRUNE_KEEP_RECENT", "pruneKeepRecentResults"],
   ["IDLE_COMPACTION_PRUNE_MIN_CHARS", "pruneMinChars"],
   ["IDLE_COMPACTION_PRUNE_MAX", "pruneMaxPerBoundary"],
+  ["IDLE_COMPACTION_HUMAN_ACTIVITY_MS", "humanActivityMs"],
 ];
 
 interface RuntimeConfig extends Config {
@@ -673,6 +680,7 @@ function cfgStamp(cfg: RuntimeConfig): Record<string, number> {
     quietMs: cfg.quietMs,
     urgentQuietMs: cfg.urgentQuietMs,
     urgentPercent: cfg.urgentPercent,
+    humanActivityMs: cfg.humanActivityMs,
   };
 }
 
@@ -1190,7 +1198,7 @@ function usageOf(ctx: ExtensionContext): ContextUsage | undefined {
  * Asked twice: once when the quiet timer is armed, so a session that would never compact does not sit with a
  * timer running, and again when it fires, because two minutes is long enough for all of this to change.
  */
-function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, options: { force?: boolean } = {}): string | undefined {
+function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, options: { force?: boolean; humanPresent?: boolean } = {}): string | undefined {
   if (!cfg.enabled || state.forcedOff) return "disabled";
   // Print and JSON runs have no idle time worth compacting, and a compaction there only delays the exit.
   if (ctx.mode !== "tui" && ctx.mode !== "rpc") return `mode ${ctx.mode}`;
@@ -1230,6 +1238,25 @@ function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, op
   // refills a window faster than a 10 minute cooldown protects it - and the answer Ed got was a provider 400:
   // "This endpoint's maximum context length is 131072 tokens. However, you requested about 135838 tokens."
   const overWindow = usage.tokens >= usage.contextWindow;
+  // Nobody is coming back to a session that only other agents have been talking to. Measured 2026-11-29: Ed had
+  // touched no agent for eight hours and the fleet still ran 71 idle-compaction attempts (37 on pi-ed, 25 on pi-bot),
+  // because peer relays, scheduled runs, dreams and auto-resumes all end turns and `agent_settled` arms on any turn.
+  // A summarisation bought for a session no person will resume is pure cost, and it is the summarisation itself that
+  // rewrites the prefix and throws the cache away. A session already past its window is exempt: the next request
+  // needs the room whether or not anyone is there.
+  if (!overWindow && cfg.humanActivityMs > 0 && !options.humanPresent) {
+    const human = latestHumanActivity(branch);
+    // No person-shaped entry at all: the turns since the last one were peers, schedules, dreams and harness notes.
+    if (!human) {
+      const openedBy = latestRequestCatalyst(branch).catalyst;
+      return `no human-shaped turn on the branch (newest entry was opened by ${openedBy})`;
+    }
+    // An entry with no timestamp says a person was here but not when. Not judging is the honest answer, and refusing
+    // on an unreadable clock is the direction that silently stops compaction everywhere.
+    if (human.atMs !== undefined && Date.now() - human.atMs > cfg.humanActivityMs) {
+      return `no human turn in the last ${Math.round(cfg.humanActivityMs / 60000)} min (newest entry was opened by ${human.newest.catalyst})`;
+    }
+  }
   // An attempt that burned its ceiling without finishing is the most expensive thing this extension can do to the
   // fleet: it held the gate, queued everyone else behind it, and freed nothing. The success cooldown alone did not
   // cover it - on 2026-11-27 macgrubernetes (90599 tokens) and home-ops (82704) each re-armed in the same window and
@@ -1401,13 +1428,13 @@ export default function (pi: ExtensionAPI) {
    * check is not inside `startAttempt`: a session that defers on headroom must not have claimed the fleet lease
    * first, and a session whose provider is not rooter never waits on a network call at all.
    */
-  function fire(trigger: string, quietMs: number, force: boolean): void {
+  function fire(trigger: string, quietMs: number, force: boolean, humanPresent = false): void {
     const ctx = state.lastCtx;
     if (!ctx) return;
     const cfg = state.cfg;
     // A person who asked now is not queued behind a read, and neither is a session that cannot ask.
     if (force || cfg.boxCheckMs <= 0 || !boxRootUrl(ctx.model)) {
-      void startAttempt(ctx, trigger, quietMs, force, undefined);
+      void startAttempt(ctx, trigger, quietMs, force, undefined, humanPresent);
       return;
     }
     void (async () => {
@@ -1417,14 +1444,14 @@ export default function (pi: ExtensionAPI) {
           state.lastBoxError = read.error;
           record(ctx, "skip", { stage: "preflight", trigger, reason: `box read unavailable (${read.error}); running ungated` });
         }
-        void startAttempt(ctx, trigger, quietMs, force, undefined);
+        void startAttempt(ctx, trigger, quietMs, force, undefined, humanPresent);
         return;
       }
       state.lastBoxes = read.backends;
       const decision = boxDecision(read.backends);
       if (decision.proceed || force) {
         state.headroomDefers = 0;
-        void startAttempt(ctx, trigger, quietMs, force, read.backends);
+        void startAttempt(ctx, trigger, quietMs, force, read.backends, humanPresent);
         return;
       }
       state.headroomDefers += 1;
@@ -1466,8 +1493,9 @@ export default function (pi: ExtensionAPI) {
     quietMs: number,
     force: boolean,
     boxes: BackendState[] | undefined,
+    humanPresent = false,
   ): void {
-    const blocked = blockReason(ctx, state, state.cfg, { force });
+    const blocked = blockReason(ctx, state, state.cfg, { force, humanPresent });
     if (blocked) {
       state.stats.skipped += 1;
       state.stats.lastNote = `skipped: ${blocked}`;
@@ -2085,14 +2113,15 @@ export default function (pi: ExtensionAPI) {
 
       if (sub === "run") {
         const force = rest.includes("--force");
-        const blocked = blockReason(ctx, state, state.cfg, { force });
+        // Typing the command is the human activity the gate asks about, so it is not refused by its own absence.
+        const blocked = blockReason(ctx, state, state.cfg, { force, humanPresent: true });
         if (blocked) {
           ctx.ui.notify(`${MARK}: would not compact right now: ${blocked}. Force it with "run --force"`, "info");
           return;
         }
         clearTimer();
-        const forcedAgainst = force ? blockReason(ctx, state, state.cfg, { force: false }) : undefined;
-        fire(forcedAgainst ? `command:forced-against-${forcedAgainst}` : "command", 0, force);
+        const forcedAgainst = force ? blockReason(ctx, state, state.cfg, { force: false, humanPresent: true }) : undefined;
+        fire(forcedAgainst ? `command:forced-against-${forcedAgainst}` : "command", 0, force, true);
         return;
       }
 
@@ -2121,6 +2150,9 @@ export default function (pi: ExtensionAPI) {
       const lines = [
         `${MARK}: ${cfg.enabled && !state.forcedOff ? "on" : "off"}${state.forcedOff ? " (--idle-compaction-off)" : ""}`,
         `${contextLine} · floor ${cfg.softPercent}% · quiet ${cfg.quietMs / 1000}s · urgent ${cfg.urgentQuietMs / 1000}s at ${cfg.urgentPercent}% · deadline ${cfg.deadlineMs / 1000}s · cooldown ${Math.round(cfg.cooldownMs / 1000)}s · this session's ceiling ${attemptDeadlineMs(cfg, usage?.tokens ?? 0) / 1000}s at ${cfg.rateTokensPerSecond} tok/s` +
+        // The human bar belongs on the same line as the quiet one: "quiet 120s" alone reads as "it waits two minutes
+        // for a person", and since 2026-11-29 it does not arm at all unless a person spoke within this window.
+        ` · a human turn within ${cfg.humanActivityMs > 0 ? `${Math.round(cfg.humanActivityMs / 60000)} min` : "no limit (gate off)"}` +
         (state.lastBoxes && state.lastBoxes.length
           ? ` · boxes ${boxesStamp(state.lastBoxes).join(" ")}${state.headroomDefers ? ` (deferred ${state.headroomDefers}x for headroom)` : ""}`
           : "") +

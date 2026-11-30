@@ -24,6 +24,7 @@ import {
   coldSeconds,
   DEFAULT_WARM_CONFIG,
   isHumanCatalyst,
+  latestHumanActivity,
   latestRequestCatalyst,
   parseCallEvents,
   postCompactionWarmDecision,
@@ -1148,5 +1149,90 @@ describe("cache-warm-policy extension", () => {
       expect(headers["X-Turn-Catalyst"]).toBe("terminal");
       delete process.env.CACHE_WARM_MODE;
     });
+  });
+});
+
+describe("who opened a turn, measured against the eight hours nobody was here", () => {
+  /**
+   * 2026-11-29, 15:00-23:58Z: Ed touched no agent. This session still ran 15 turns - 10 `pi-team-room-wake` relays,
+   * 11 `pi-team-room-pulse` messages, 2 `schedule-run` injections - and wrote 10 compaction entries into its own
+   * history. Every one of those shapes used to classify as `terminal`, which is the answer "a person arrived".
+   * These are the texts taken from this session's log, not stand-ins.
+   */
+  const RELAY_BRIDGE = "⚠️ INCOMING MESSAGE FROM AGENT rooter\n\nFrom: rooter [01a1b9ad-6]\n\nmerge the warm-policy branch when you have a moment";
+  const RELAY_QUEUED = "⚠️ queued behind 13 earlier message(s)\n\n⚠️ INCOMING MESSAGE FROM AGENT rooter\n\nFrom: rooter [01a1b9ad-6] (owns: routing, model attribution)\n\nwhat are you doing at the moment?";
+  const PI_QUEUE_NUDGE = "(queued message: follow-up waiting)";
+
+  it("calls a peer relay a peer, in both shapes the bridge and the fleet use", () => {
+    expect(classifyCatalystText(RELAY_BRIDGE)).toEqual({ catalyst: "peer", basis: "relay header INCOMING MESSAGE FROM AGENT" });
+    expect(classifyCatalystText(RELAY_QUEUED).catalyst).toBe("peer");
+    expect(classifyCatalystText("From: rooter [01a1b9ad-6] (owns: routing)\n\nreply to my checkpoint").catalyst).toBe("peer");
+    expect(isHumanCatalyst(classifyCatalystText(RELAY_BRIDGE).catalyst)).toBe(false);
+  });
+
+  it("calls Pi's own queued-message nudge what it is, not a person", () => {
+    expect(classifyCatalystText(PI_QUEUE_NUDGE).catalyst).toBe("unknown");
+    expect(classifyCatalystText(PI_QUEUE_NUDGE).basis).toBe("Pi's queued-message nudge");
+  });
+
+  it("stops stamping a relay-driven turn as a person where Rooter records the catalyst", () => {
+    // What this defect cost in attribution: every one of those 15 turns went up to Rooter stamped `terminal`,
+    // the stamp for a person at a keyboard, which is why the sleep window read as human activity.
+    const branch = [{ type: "message", timestamp: NOW - 1000, message: { role: "user", content: [{ type: "text", text: RELAY_QUEUED }] } }];
+    expect(latestRequestCatalyst(branch)).toMatchObject({ catalyst: "peer", basis: "relay header INCOMING MESSAGE FROM AGENT" });
+  });
+
+  it("still calls an unmarked user turn a person at a terminal", () => {
+    expect(classifyCatalystText("fix the retention crossover report").catalyst).toBe("terminal");
+  });
+
+  it("finds no human activity on a branch only peers and schedules opened", () => {
+    const now = Date.now();
+    const branch = [
+      { type: "message", id: "r1", timestamp: now - 9 * 60_000, message: { role: "user", content: [{ type: "text", text: RELAY_QUEUED }] } },
+      { type: "message", id: "a1", timestamp: now - 8 * 60_000, message: { role: "assistant", content: "worked on it" } },
+      { type: "custom_message", customType: "pi-team-room-pulse", timestamp: now - 7 * 60_000 },
+      { type: "custom_message", customType: "schedule-run", timestamp: now - 5 * 60_000 },
+      { type: "custom_message", customType: "auto-resume-prompt", timestamp: now - 4 * 60_000 },
+    ];
+    expect(latestHumanActivity(branch)).toBeUndefined();
+    // And the newest entry on the same branch is still readable as what it was: a scheduled injection.
+    expect(latestRequestCatalyst(branch).catalyst).toBe("unknown");
+  });
+
+  it("finds the person behind peer traffic that arrived later", () => {
+    const now = Date.now();
+    const branch = [
+      { type: "message", id: "h1", timestamp: now - 31 * 60_000, message: { role: "user", content: [{ type: "text", text: "carry on with the retention report" }] } },
+      { type: "message", id: "r1", timestamp: now - 4 * 60_000, message: { role: "user", content: [{ type: "text", text: RELAY_BRIDGE }] } },
+    ];
+    const human = latestHumanActivity(branch);
+    expect(human?.atMs).toBe(now - 31 * 60_000);
+    expect(human?.catalyst).toBe("terminal");
+    // The refusal a gate would log names the newest thing on the branch, not the human it is measuring.
+    expect(human?.newest.catalyst).toBe("peer");
+  });
+
+  it("abstains rather than refusing when the entries carry no clock", () => {
+    const human = latestHumanActivity([{ type: "message", id: "h1", message: { role: "user", content: [{ type: "text", text: "carry on" }] } }]);
+    expect(human?.atMs).toBeUndefined();
+    expect(human?.catalyst).toBe("terminal");
+  });
+
+  it("counts a relay as a turn, but never as a human arrival", () => {
+    const now = Date.parse("2026-11-27T10:00:00.000Z");
+    const branch = [
+      { type: "message", id: "h1", timestamp: "2026-11-27T09:10:00.000Z", message: { role: "user", content: [{ type: "text", text: "one real task" }] } },
+      { type: "message", id: "r1", timestamp: "2026-11-27T09:30:00.000Z", message: { role: "user", content: [{ type: "text", text: RELAY_BRIDGE }] } },
+      { type: "message", id: "r2", timestamp: "2026-11-27T09:50:00.000Z", message: { role: "user", content: [{ type: "text", text: PI_QUEUE_NUDGE }] } },
+    ];
+    const rhythm = sessionRhythm(branch, now, 60 * 60_000);
+    expect(rhythm.arrivals).toBe(3);
+    expect(rhythm.humanArrivals).toBe(1);
+    expect(rhythm.machineArrivals).toBe(2);
+    expect(rhythm.humanArrivalsPerHour).toBe(1);
+    // The cadence precondition and the idle gap are both read off the human arrival, so a busy peer session cannot
+    // warm a prefix nobody is coming back to read.
+    expect(rhythm.lastArrivalMs).toBe(Date.parse("2026-11-27T09:10:00.000Z"));
   });
 });

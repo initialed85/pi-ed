@@ -47,7 +47,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   // The keys a test may set to drive a ceiling: they belong to that test, not to the ones that follow it.
-  for (const key of ["IDLE_COMPACTION_RATE_TOKENS_PER_SECOND", "IDLE_COMPACTION_MAX_DEADLINE_MS", "IDLE_COMPACTION_RETRY_COOLDOWN_MS"]) delete process.env[key];
+  for (const key of ["IDLE_COMPACTION_RATE_TOKENS_PER_SECOND", "IDLE_COMPACTION_MAX_DEADLINE_MS", "IDLE_COMPACTION_RETRY_COOLDOWN_MS", "IDLE_COMPACTION_HUMAN_ACTIVITY_MS", "IDLE_COMPACTION_GATE_DIR"]) delete process.env[key];
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   dirs = [];
 });
@@ -62,8 +62,7 @@ interface Harness {
   calls: Array<{ name: string; args: unknown[] }>;
 }
 
-async function setup(
-  options: {
+async function setup(  options: {
     sessionId?: string;
     cwd?: string;
     mode?: "tui" | "rpc" | "print" | "json";
@@ -87,7 +86,9 @@ async function setup(
     mode: options.mode ?? "tui",
     idle: options.idle ?? true,
     pendingMessages: options.pendingMessages ?? false,
-    branch: options.branch ?? [],
+    // A session that is eligible at all has a person on its branch. A test that wants a machine-only branch - the
+    // case the human-activity gate exists for - passes one.
+    branch: options.branch ?? [humanTurn(Date.now(), "carry on with this")],
     contextUsage: options.contextUsage ?? { percent: 60, tokens: 78000, contextWindow: 131072 },
   });
   const mod = await import(MODULE);
@@ -118,8 +119,13 @@ function completed(after: number, summary = "summary text") {
   return { summary, firstKeptEntryId: "entry-9", tokensBefore: 78000, estimatedTokensAfter: after, usage: { output: 2500 } };
 }
 
-function toolResultEntry(id: string, toolName: string, chars: number, kind: "text" | "image" = "text") {
-  return {
+/** A turn a person opened, at `atMs`. Every fixture's branch carries one unless the test says otherwise, because the
+ * idle gate asks who opened the turns and not merely whether turns happened. */
+function humanTurn(atMs: number, text = "carry on with this") {
+  return { type: "message", id: `human-${atMs}`, timestamp: atMs, message: { role: "user", content: [{ type: "text", text }] } };
+}
+
+function toolResultEntry(id: string, toolName: string, chars: number, kind: "text" | "image" = "text") {  return {
     type: "message",
     id,
     timestamp: "2026-11-26T00:00:00.000Z",
@@ -940,5 +946,106 @@ describe("every number it reports is the number it claims to be", () => {
     expect(attempt?.build).toBe(start?.build);
     expect(attempt?.cfgFrom).toBe(start?.cfgFrom);
     expect(attempt?.cfg.softPercent).toBe(30);
+  });
+});
+
+describe("the human-activity gate", () => {
+  /**
+   * Measured 2026-11-29: Ed touched no agent for eight hours (15:00-23:58Z) and the fleet ran 71 idle-compaction
+   * attempts anyway - 37 on pi-ed, 25 on pi-bot, the rest over camry, home-ops, quake and macker - because peer
+   * relays, scheduled runs, dreams and auto-resumes all end a turn, and `agent_settled` arms on any turn. This
+   * session alone took 15 turns in those hours and only 2 of them came from a person, while 10 compaction entries
+   * were written into its history.
+   *
+   * A summarisation bought for a session no person will resume is pure cost, and it is the summarisation that
+   * rewrites the prefix the next request would otherwise have read from cache. So the gate asks who opened the
+   * turns, not whether turns happened. A session already past its window is exempt: the next request needs the room
+   * whether or not anyone is there, and that is the only case where compacting for an absent person pays.
+   */
+  const MIN = 60_000;
+
+  const relayTurn = (minutesAgo: number) => ({
+    type: "message",
+    id: `relay-${minutesAgo}`,
+    timestamp: Date.now() - minutesAgo * MIN,
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "⚠️ INCOMING MESSAGE FROM AGENT rooter\n\nFrom: rooter [01a1b9ad-6]\n\nmerge the warm branch" }],
+    },
+  });
+  const scheduleTurn = (minutesAgo: number) => ({
+    type: "custom_message",
+    customType: "schedule-run",
+    timestamp: Date.now() - minutesAgo * MIN,
+    content: "Verify the memory dream-tag fix landed, then sweep for untagged dreams.",
+  });
+
+  function skips(h: Harness): any[] {
+    return readFileSync(path.join(h.cwd, ".pi", "idle-compaction", "log.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.kind === "skip" && entry.stage === "arm");
+  }
+
+  it("refuses a session only other agents have been talking to", async () => {
+    const h = await setup({ branch: [toolResultEntry("t1", "bash", 5000), relayTurn(9), scheduleTurn(5)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(0);
+    const reason = skips(h).find((entry) => String(entry.reason).includes("human"))?.reason;
+    expect(reason).toContain("no human-shaped turn on the branch");
+    // The reason names what was there instead, so the log answers "by what?" without a second read of the session.
+    // The newest entry is the scheduled run, and a scheduled run is not a person: `unknown`, not `terminal`.
+    expect(reason).toContain("opened by unknown");
+  });
+
+  it("arms when a person spoke inside the window, even if a peer has spoken since", async () => {
+    const h = await setup({ branch: [humanTurn(Date.now() - 31 * MIN), relayTurn(4)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(1);
+  });
+
+  it("refuses when the last person was two hours ago, and says the limit it used", async () => {
+    const h = await setup({ branch: [humanTurn(Date.now() - 120 * MIN)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(0);
+    expect(skips(h).map((entry) => entry.reason).join("\n")).toContain("no human turn in the last 60 min");
+  });
+
+  it("still compacts a session past its window, because the next request needs the room", async () => {
+    const h = await setup({ branch: [relayTurn(200)], contextUsage: { percent: 103, tokens: 135735, contextWindow: 131072 } });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(1);
+  });
+
+  it("switches off with IDLE_COMPACTION_HUMAN_ACTIVITY_MS=0", async () => {
+    process.env.IDLE_COMPACTION_HUMAN_ACTIVITY_MS = "0";
+    const h = await setup({ branch: [relayTurn(300)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(1);
+  });
+
+  it("does not make a person wait: a commanded compaction bypasses it", async () => {
+    // The gate that refuses here is the one this block is about, so the test has to show the person gets through it.
+    // A private fleet-gate directory: the default one is shared with the live sessions on this machine, and a lease
+    // held by one of them is not what this test is measuring.
+    const gateDir = mkdtempSync(path.join(tmpdir(), "pi-ed-human-gate-"));
+    dirs.push(gateDir);
+    process.env.IDLE_COMPACTION_GATE_DIR = gateDir;
+    const h = await setup({ branch: [relayTurn(300)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(0);
+    await runCommand(h.pi, "idle-compact", "run", h.context);
+    // The attempt is asynchronous: the fleet lease is claimed on timers, so the clock has to move for it to reach
+    // `ctx.compact()`.
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.compacts).toHaveLength(1);
+    delete process.env.IDLE_COMPACTION_GATE_DIR;
   });
 });

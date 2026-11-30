@@ -23,7 +23,7 @@
  *   strata  - carries only cached_tokens. Hit rate is computed as cached/prompt and labelled derived, because
  *             nothing in that rung reports what it actually recomputed.
  */
-import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -440,4 +440,55 @@ for (const [boot, list] of boots) {
   }
 }
 
-console.log(out.join("\n"));
+// `--summary` is the mode a scheduled run uses. It appends one machine-readable row to
+// .pi/retention/summary.jsonl and prints only that day's headline, so the question "is retention moving?"
+// is answered by diffing lines instead of re-reading a wall of tables. It also carries the harvest's own
+// freshness: rooter's ring is in memory and wiped by every deploy (rooter measured 14 m 22 s unrecoverable),
+// so a harvester that died quietly is the failure mode that costs data permanently, and this is the line
+// that would show it.
+const SUMMARY = join(ROOT, ".pi", "retention", "summary.jsonl");
+const lastEvent = events[events.length - 1];
+const medNum = (xs, scale = 1) => Number(((median(xs) ?? 0) * scale).toFixed(1));
+const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+const cold = population.filter((p) => Number.isFinite(p.rate) && p.rate < 0.5);
+const warm = population.filter((p) => Number.isFinite(p.rate) && p.rate >= 0.9);
+const pastBand = population.filter((p) => p.sincePrev > BAND.high);
+const summary = {
+  run_at: new Date().toISOString(),
+  window_start: events[0]?.ts ?? null,
+  window_end: lastEvent?.ts ?? null,
+  harvest_gap_min: Number(((Date.now() - new Date(lastEvent?.ts ?? 0).getTime()) / 60_000).toFixed(1)),
+  rows: events.length,
+  probe_rows_excluded: probeRows.length,
+  population: population.length,
+  cold_n: cold.length,
+  cold_median_recomputed: Math.round(median(cold.map((p) => p.recomputed)) ?? 0),
+  cold_median_first_content_s: medNum(cold.map((p) => p.firstContent).filter(Number.isFinite), 1 / 1000),
+  warm_n: warm.length,
+  warm_median_recomputed: Math.round(median(warm.map((p) => p.recomputed)) ?? 0),
+  warm_median_first_content_s: medNum(warm.map((p) => p.firstContent).filter(Number.isFinite), 1 / 1000),
+  pairs: joins.length,
+  misses_over_10k_change: population.filter((p) => (p.rate ?? 1) < 0.5 && p.delta > 10_000).length,
+  past_59min_n: pastBand.length,
+  past_59min_misses: pastBand.filter((p) => (p.rate ?? 1) < 0.5).length,
+  mean_hit_past_59min: Number(avg(pastBand.map((p) => p.rate).filter((r) => Number.isFinite(r))).toFixed(3)),
+  compactions: compactions.length,
+  post_compaction_returns: population.filter((p) => p.compactionBetween).length,
+  post_compaction_hits: population.filter((p) => p.compactionBetween && (p.rate ?? 0) >= 0.5).length,
+};
+
+if (process.argv.includes("--summary")) {
+  mkdirSync(join(ROOT, ".pi", "retention"), { recursive: true });
+  appendFileSync(SUMMARY, `${JSON.stringify(summary)}\n`, "utf8");
+  const prior = readFileSync(SUMMARY, "utf8").trim().split("\n").slice(-2, -1)[0];
+  const prev = prior ? JSON.parse(prior) : null;
+  const moved = (k) => (prev ? `${prev[k]} -> ${summary[k]}` : summary[k]);
+  console.log(
+    `retention ${summary.run_at}: population ${moved("population")}  cold ${moved("cold_n")} @ ${moved("cold_median_recomputed")} tok / ${moved("cold_median_first_content_s")}s` +
+      `  warm ${moved("warm_n")} @ ${moved("warm_median_recomputed")} tok / ${moved("warm_median_first_content_s")}s` +
+      `  misses >10k change ${moved("misses_over_10k_change")}  past-59min ${moved("past_59min_n")} (${moved("past_59min_misses")} missed, mean hit ${moved("mean_hit_past_59min")})` +
+      `  harvest gap ${moved("harvest_gap_min")} min  [${SUMMARY}]`,
+  );
+} else {
+  console.log(out.join("\n"));
+}
