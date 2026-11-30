@@ -496,14 +496,16 @@ below and the fixture numbers are not evidence for either half.
 | `claude-sonnet-4-5` … `claude-sonnet-4-6` | 0.3 | 3.75 | 229,885 | 15,873 |
 | `claude-haiku-4-5` | 0.1 | 1.25 | 689,655 | 47,619 |
 
-  Our own prompt sizes depend on which measure is taken, and that is **not resolved here**: the 2,690 rooter
-  calls harvested for this pod's agents from 2026-11-29 09:00Z to 2026-11-30 05:22Z have median 67,121 tokens,
-  p90 103,373 and maximum 117,753 - **none reaches the 137,931 the opus-class idle bar needs**. A separate
-  cross-pod read on 2026-11-30 reports live session contexts of 92k-225k (median 133k-163k), which would clear
-  it for the larger sessions. Per-call `prompt_tokens` and session context size are different measures, and the
-  gap between them decides whether idle warming is reachable on this fleet at all, so it is recorded as open.
-  The same models clear the bar trivially while streaming (4k-24k), which is the half of Pi's economics that is
-  obviously tuned to be reachable.
+  The quantity that decides it is named in the source, which settles which measurement matters:
+  `evaluateCacheWarming` is called with `lastPromptTokens(sessionManager.getBranch())` (`cache-warmer.js:222`),
+  and that helper returns `usage.input + usage.cacheRead + usage.cacheWrite` of the last assistant message on
+  the branch (`cache-warmer.js:3-12`) - the previous turn's full prompt-side token count, not a next-request
+  estimate. Both readings available to us estimate that quantity, and they differ by session size: the 2,690
+  rooter calls harvested for this pod's agents (2026-11-29 09:00Z to 2026-11-30 05:22Z) have median 67,121,
+  p90 103,373 and maximum 117,753, so **no turn on this pod reaches the 138k the opus-class idle bar needs**; a
+  fleet-wide read on 2026-11-30 measured sessions of 92k, 97k, 140k, 176k, 225k and 271k, which straddle it -
+  about half of turns clear it and half do not. The same models clear the bar trivially while streaming
+  (4k-24k), which is the half of Pi's economics that is obviously tuned to be reachable.
 - **The fleet currently has neither number.** `rooter/auto` declares `promptCache` with no `cost` block, so
   `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run stops before
   any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
@@ -528,12 +530,14 @@ an extension's `node_modules` gets those numbers and they do not match this docu
 
 ## Questions
 
-5. Is `CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15` calibrated for the prefixes real deployments
-   actually reach? Because `warmCost` is the cache-read price of the same prefix, the idle bar needs
-   `cacheWrite > 7.67 * cacheRead` and then a prompt of 31k-690k tokens across the entries in your own
-   catalogue (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885), while the same model in the streaming
-   phase clears at 4k-24k. Is idle warming meant to be a large-prefix feature only, or is 0.15 too low for a
-   mid-sized prefix to ever justify a refresh?
+5. Is `CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15` the right continuation estimate at the ratios your
+   own catalogue prices? Because `warmCost` is the cache-read price of the same prefix, the idle bar needs
+   `cacheWrite > 7.67 * cacheRead` and then a prompt of 31k-690k tokens across your entries
+   (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885; `claude-haiku-4-5`: 689,655), while the same model
+   in the streaming phase clears at 4k-24k. On our fleet the effective consequence is a ~138k-token bar on the
+   model we actually run, and `lastPromptTokens` measures the previous turn against it, so roughly half our
+   turns clear it and half never will. Is 0.15 meant to sit that high, or is it calibrated for a continuation
+   rate that does not match how idle sessions really resume?
 
 1. Is an armed warm meant to survive a settle? If it is, which comparison is intended - entry id, entry
    content, or the snapshot taken when the run was armed? `cacheContextIsCurrent` currently requires
