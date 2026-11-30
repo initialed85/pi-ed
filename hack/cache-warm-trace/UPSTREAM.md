@@ -502,17 +502,23 @@ below and the fixture numbers are not evidence for either half.
   `evaluateCacheWarming` is called with `lastPromptTokens(sessionManager.getBranch())` (`cache-warmer.js:222`),
   and that helper returns `usage.input + usage.cacheRead + usage.cacheWrite` of the last assistant message on
   the branch (`cache-warmer.js:3-12`) - the previous turn's full prompt-side token count, not a next-request
-  estimate. Our own reading of that quantity, from the 2,690 rooter calls harvested for this pod's agents
-  (2026-11-29 09:00Z to 2026-11-30 05:22Z): median 67,121, p90 103,373, maximum 117,753 - **no turn on this pod
-  reaches the 138k the opus-class idle bar needs**. A fleet-wide reading of the same quantity, 17 pods and
-  33,348 assistant turns (2026-11-30): p50 68-75k, p90 104-110k, p99 114k, maximum 334,042 (one pod), and
-  **332 of 33,348 turns (1.00%) reach 137,931**, concentrated in 4 of 17 pods; 79 turns (0.24%) reach the
-  sonnet-class 229,885, all in that one pod. On the basis the warmer actually uses - the last turn of a session
-  - **1 of 104 sessions clears the opus-class bar.** An earlier version of this report quoted sessions of 92k,
-  97k, 140k, 176k, 225k and 271k as straddling the bar; those were `contextTokensBefore` from our
-  idle-compaction logs, i.e. whole-session context at a compaction trigger, a different quantity from the
-  per-call number Pi compares against the bar. The same models clear the bar trivially while streaming
-  (4k-24k), which is the half of Pi's economics that is obviously tuned to be reachable.
+  estimate. Two readings of that quantity, and the difference between them is which model the turn ran on.
+  **This pod's own session history** (`/root/.pi/agent/sessions`, 9,127 assistant entries carrying `usage`):
+  p50 71,754, p90 106,621, p99 114,468, maximum 161,148, and **46 turns (0.50%) reach 137,931** - every one of
+  them on `openai/gpt-5.6-luna` on 2026-11-19, in a session that no longer runs. **The model this fleet routes
+  through today does not reach it**: rooter's own per-call record for this pod's agents (`prompt_tokens` for
+  `kind: gen`, `status: 200`, 1,732 calls, 2026-11-29 09:48Z to 2026-11-30 05:22Z) gives p50 67,726, p90 103,445,
+  p99 113,684, maximum 114,715 and **0 of 1,732 at or above 137,931**; the last turn of each of the 107 session
+  keys tops out at 113,168, also 0. A fleet-wide reading of the same quantity, 17 pods and 33,348 assistant
+  turns (2026-11-30): p50 68-75k, p90 104-110k, p99 114k, maximum 334,042 (one pod), and **332 of 33,348 turns
+  (1.00%) reach 137,931**, concentrated in 4 of 17 pods; 79 turns (0.24%) reach the sonnet-class 229,885, all in
+  that one pod. On the basis the warmer actually uses - the last turn of a session - **1 of 104 sessions clears
+  the opus-class bar.** An earlier version of this report quoted sessions of 92k, 97k, 140k, 176k, 225k and 271k
+  as straddling the bar; those were `contextTokensBefore` from our idle-compaction logs, i.e. whole-session
+  context at a compaction trigger, a different quantity from the per-call number Pi compares against the bar. It
+  also quoted "no turn on this pod reaches 138k", which is true only of rooter-routed `auto` calls. The same
+  models clear the bar trivially while streaming (4k-24k), which is the half of Pi's economics that is obviously
+  tuned to be reachable.
 - **The fleet currently has neither number.** `rooter/auto` declares `promptCache` with no `cost` block, so
   `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run stops before
   any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
@@ -566,7 +572,9 @@ an extension's `node_modules` gets those numbers and they do not match this docu
    in the streaming phase clears at 4k-24k. The number it is applied to is `lastPromptTokens`, the previous
    turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Measured against our own
    traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar, and 0.24% clear the
-   sonnet-class one - reachable, but only in one or two pods. Is 0.15 meant to sit that
+   sonnet-class one - but in this pod all 46 qualifying turns are on a model that no longer runs, and none of
+   the 1,732 `auto` calls rooter recorded for this pod in the last 20 hours does. So the bar is reachable in
+   principle and unreachable on the route the fleet uses today. Is 0.15 meant to sit that
    high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
 
 ## What we do in the meantime
