@@ -383,9 +383,47 @@ An approved arm, verbatim:
 
 And the failure path, which answers `stop` rather than falling through to Pi's economics (3 such rows):
 
+
 ```json
 {"at": "2026-11-30T06:59:41.458Z", "session": "01a1a9b1-795c-7190-862e-cde05ddd7bc0", "rooterKey": "h:01a1a9b1-7", "mode": "arm", "phase": "idle", "warmCost": 0.0041, "missCost": 0.09, "continuationProbability": 0.15, "actionFromPi": "warm", "action": "stop", "gateVerdict": "stop", "reason": "gate failed: Error: session store unavailable", "evidence": {"mode": "arm", "compacting": false, "catalyst": "unknown", "catalystBasis": "gate failed: Error: session store unavailable", "evidenceCalls": 0, "humanArrivalsPerHour": 0}, "compacting": false, "catalyst": "unknown", "catalystBasis": "gate failed: Error: session store unavailable", "evidenceSource": {"ok": false, "key": "h:01a1a9b1-7", "error": "gate failed: Error: session store unavailable"}, "rhythm": {"arrivals": 0, "humanArrivalsPerHour": 0}, "configProblems": []}
 ```
+
+### What our gate does with the ask, stated before it is live
+
+The same rows show how often our gate would disagree with Pi, and that belongs in this document rather than
+being discovered on the first day warming actually works. Counting only `arm` mode - the only mode where the
+answer we return changes what Pi does - **27 of 39 decisions differ from `evaluate()`'s**:
+
+| Pi's `evaluate()` | ours | count |
+|---|---|---|
+| `stop` | `warm` | 12 |
+| `warm` | `stop` | 15 |
+| agreed | agreed | 12 |
+
+The two halves are different kinds of disagreement and should not be read as one override rate:
+
+- **15 `warm` → `stop`, all of them capability, none economic.** 6 because a turn was mid-flight (a refresh
+  would queue behind it), 3 because a summarisation was in flight, 3 because the session's evidence store was
+  unavailable so we answer `stop` rather than guess, 3 because rooter had no call rows for that session. Pi has
+  no input for any of these: it cannot see a queued turn, an in-flight compaction, or that our evidence source
+  failed.
+- **12 `stop` → `warm`, and these are the only economic overrides.** Pi prices an idle refresh with two
+  constants - `CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY = 0.15` (`pi-ai/dist/cache-warming.js:15`) and
+  `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05` (`:10`) - and stops. Our rows recompute the same decision from
+  measured inputs (rooter call rows, median gap since the last turn, tokens actually computed, the provider's
+  measured token rate) and found the refresh worth sending.
+
+If the narrowness of `arm` matters to you, the lever is that second half, not the first: we can require an
+override of a Pi `stop` to clear Pi's own `$0.05` bar computed from Pi's cost fields, and refuse to arm at all
+from a rate-table estimate rather than a measured recompute. On these fixtures that removes all 12 economic
+overrides and leaves `arm` vetoing 15 of 39 asks for reasons Pi cannot observe. Say which you would prefer and
+we will ship it before anything is armed in the field.
+
+Two caveats that must travel with these numbers. They are **51 rows from synthetic fixture sessions** under
+`/tmp/cache-warm-*`, invented inputs chosen to exercise branches, not fleet traffic; the fleet has **0** decision
+rows for the reason this document is about. And `observe` mode never acts - in those 12 rows the logged `action`
+is what we *would* have said while Pi's own decision stood, so counting them as overrides (which an earlier
+read of ours did, as "33 of 51") overstates the rate.
 
 Two things this rules out, stated so nobody spends a day inside them: our handler is registered
 (`pi.on("cache_warming_decision")`) and reached whenever Pi gets that far, and a decision is written whether
@@ -398,6 +436,32 @@ spend is persisted by exactly one call site in the loaded build - `cache-warmer.
 `streamSimple` at `:183` - and `cache-stats.js:66` reads that entry back (`entry.type === "usage" &&
 entry.kind === "cache_warm"`). Across all 17 pods, roughly 106k session entries: **0 of `type: "usage"`, 0 of
 `kind: "cache_warm"`, and no `.pi/cache-warm/` directory on any pod.** The fleet has never spent a warm.
+
+### Why the override half exists: the idle bar cannot be cleared at prices like ours
+
+Those 12 overrides are not us thinking we price better than Pi. They are what happens when Pi's idle rule is
+applied honestly. The shipped formula (`pi-ai/dist/cache-warming.js:52-68`) is:
+
+```
+missCost  = price(uncached prefix) - price(cache-read prefix)
+warmCost  = price(cache-read prefix, + 1 output token)
+expectedSavings = 0.15 * missCost - warmCost          // 0.15 = CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY
+action    = expectedSavings >= 0.05 ? "warm" : "stop"  // CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS
+```
+
+Writing prices per token as `r` (cache read) and `mi` (cache write, or uncached input when the provider has no
+write tier), the condition becomes `T * (0.15*mi - 1.15*r) >= 0.05`. So the bar is reachable **only if
+`mi > 7.67 * r`**; below that ratio the expected saving is negative at *every* prompt size and `evaluate()`
+returns `stop` always. In the fixture above (`warmCost` 0.0041, `missCost` 0.0219 at 22,000 tokens) the ratio is
+6.3, expected savings `-0.0008`, and the arm decision came from measured latency instead: 93 seconds of cold
+re-prefill avoided at the provider's measured token rate.
+
+On the fleet's own catalogue this is moot in the same direction: `rooter/auto` declares `promptCache` with no
+`cost` block, so `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run
+stops earlier still with `"cache economics unavailable"` (`cache-warmer.js:102`). If a `cost` block is ever added,
+the check above is the one to run before expecting `arm` to do anything on its own.
+
+
 
 ### Which build these line numbers are from
 
@@ -414,6 +478,12 @@ at :203 instead of :147, the `validateRun` guard at :205 instead of :149, `decid
 an extension's `node_modules` gets those numbers and they do not match this document.
 
 ## Questions
+
+5. Is the idle continuation probability meant to make idle warming reachable at all for prefixes priced like
+   ours? With `warmCost` being the cache-read price of the same prefix, `0.15 * missCost - warmCost` is negative
+   unless the uncached price exceeds the cache-read price by more than 7.67x, so at a 6-7x ratio idle warming
+   stops at every prompt size. We would like to know whether that is intended before we decide how much of the
+   decision an extension should be allowed to take.
 
 1. Is an armed warm meant to survive a settle? If it is, which comparison is intended - entry id, entry
    content, or the snapshot taken when the run was armed? `cacheContextIsCurrent` currently requires
