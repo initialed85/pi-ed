@@ -504,8 +504,11 @@ below and the fixture numbers are not evidence for either half.
   rooter calls harvested for this pod's agents (2026-11-29 09:00Z to 2026-11-30 05:22Z) have median 67,121,
   p90 103,373 and maximum 117,753, so **no turn on this pod reaches the 138k the opus-class idle bar needs**; a
   fleet-wide read on 2026-11-30 measured sessions of 92k, 97k, 140k, 176k, 225k and 271k, which straddle it -
-  about half of turns clear it and half do not. The same models clear the bar trivially while streaming
-  (4k-24k), which is the half of Pi's economics that is obviously tuned to be reachable.
+  about half of turns clear it and half do not. That straddle is a fleet-wide reading, not uniform: a second
+  pod's own session files (11 assistant turns with usage) top out at 45,636 prompt-side tokens with
+  `cacheWrite = 0` on every turn, so both the zero-warm finding and the narrowness of the qualifying set are
+  visible from two independent pods. The same models clear the bar trivially while streaming (4k-24k), which is
+  the half of Pi's economics that is obviously tuned to be reachable.
 - **The fleet currently has neither number.** `rooter/auto` declares `promptCache` with no `cost` block, so
   `calculateCost` returns zero, `economicsAvailable` is false (`cache-warming.js:58`) and the run stops before
   any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
