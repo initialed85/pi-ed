@@ -27,6 +27,15 @@
  * in the messages about to be discarded. A claim counts as retracted only when a withdrawal cue sits *next to it*
  * in the same sentence, which is the precision this needs: a value wrongly declared dead is worse than one missed,
  * because the guard then strikes out the figure that was correct.
+ *
+ * Cue adjacency alone is not enough, and the same audit shows where it stops. Six figures were published in one
+ * sentence at 11:50:01Z - "Against today's measured sizes - 92k, 97k, 140k, 176k, 225k, 271k - we straddle the
+ * line: about half of turns clear pi's idle bar on price alone" - and the 12:23:34Z retraction named two of them:
+ * "My 92k-225k figures came from the idle-compaction log's `tokens=` field, which is `contextTokensBefore`". The
+ * defect was the sentence's, not the two values': 97k, 140k and 176k survived a retraction that killed the claim
+ * they were measuring. So a retracted value carries its numeric list with it (`LIST_MIN_MEMBERS`,
+ * `claimLists`): the members of the list it was stated in are struck in the same round. One round only, seeded
+ * from cue-matched values, so a struck number cannot go on to indict the figures beside it somewhere else.
  */
 
 /** Heading of the carried section. Literal and stable, because it is matched, not remembered. */
@@ -172,6 +181,46 @@ export function findRetractedClaims(text: string): {
   return out;
 }
 
+/** Separators that mean "these belong to one list": a connector and nothing else between the numbers. */
+const LIST_SEPARATOR = /^\s*(?:[,;/]|[-\u2013\u2014]|\b(?:and|or|to)\b)\s*$/i;
+/** Below this, a "list" is a comparison and a retraction of one side says nothing about the other. */
+export const LIST_MIN_MEMBERS = 3;
+
+/**
+ * The numeric lists in one line, in order: runs of claims separated only by list punctuation.
+ *
+ * `findClaims` already flattens a written range, so "92k-271k" arrives as one two-member list and "92k, 97k, 140k"
+ * as a three-member one - which is the difference the rule needs.
+ */
+export function claimLists(line: string): Claim[][] {
+  const claims = findClaims(line);
+  const lists: Claim[][] = [];
+  let run: Claim[] = [];
+  for (const claim of claims) {
+    if (run.length > 0) {
+      const gap = line.slice(run[run.length - 1]!.end, claim.start);
+      if (LIST_SEPARATOR.test(gap)) {
+        run.push(claim);
+        continue;
+      }
+    }
+    if (run.length > 0) lists.push(run);
+    run = [claim];
+  }
+  if (run.length > 0) lists.push(run);
+  return lists;
+}
+
+/** The sentence a position falls in, for judging whether the figures around it stand on their own. */
+function sentenceAt(line: string, at: number): string {
+  let offset = 0;
+  for (const part of line.split(/(?<=[.!?])\s+/)) {
+    if (at < offset + part.length) return part;
+    offset += part.length + 1;
+  }
+  return line;
+}
+
 export type Retractions = {
   /** Carried section entries, oldest first, already in the carried format. */
   lines: string[];
@@ -181,6 +230,18 @@ export type Retractions = {
   /** The same values as written, for telling a person what was struck out. */
   deadLabels: string[];
 };
+
+/**
+ * Sourcing strong enough to protect a figure from being struck as a sibling.
+ *
+ * Strictly narrower than `lineHasProvenance`, and the reason is the retracted sentence itself: "Against today's
+ * *measured* sizes - 92k, 97k, 140k, 176k, 225k, 271k" was measured, and measuring is what made it wrong (a
+ * whole-session number read as a per-call one). "I measured it" is a claim about provenance, not provenance; a
+ * path, a commit, a quoted command output or a dated window is.
+ */
+export function hasHardProvenance(text: string): boolean {
+  return HARD_PROVENANCE.some((pattern) => pattern.test(text));
+}
 
 export function lineHasProvenance(line: string): boolean {
   return PROVENANCE.some((pattern) => pattern.test(line));
@@ -269,6 +330,8 @@ export function collectRetractions(sources: {
   const seenValues = new Set<number>();
   const dead = new Set<number>();
   const deadLabels = new Set<string>();
+  /** When a cue-matched value was retracted, so a sibling entry carries the withdrawal's time rather than the claim's. */
+  const retractedAt = new Map<number, string>();
 
   const add = (entry: string, values: number[], labels: string[]) => {
     if (seenEntries.has(entry)) return;
@@ -299,6 +362,8 @@ export function collectRetractions(sources: {
       if (found.values.every((value) => seenValues.has(value))) continue;
       const fresh = found.values.filter((value) => !seenValues.has(value));
       for (const value of fresh) seenValues.add(value);
+      const when = nearbyTime(source, found.at);
+      if (when) for (const value of found.values) retractedAt.set(value, when);
       add(
         formatRetraction(source, found),
         fresh,
@@ -306,6 +371,37 @@ export function collectRetractions(sources: {
           fresh.includes(found.values[index] as number),
         ),
       );
+    }
+  }
+
+  // One round of sibling reach, seeded only from the values cue matching actually matched. Without it the
+  // 11:50:01Z sentence keeps 97k, 140k and 176k after the retraction killed the claim they were measuring; with a
+  // second round, a number struck here would indict the unrelated figures listed beside it in some other sentence.
+  const cueMatched = new Set(dead);
+  for (const source of sources.messages ?? []) {
+    if (!source) continue;
+    for (const line of source.split("\n")) {
+      for (const list of claimLists(line)) {
+        if (list.length < LIST_MIN_MEMBERS) continue;
+        const deadMembers = list.filter((claim) => cueMatched.has(claim.value));
+        if (deadMembers.length === 0) continue;
+        const sentence = sentenceAt(line, list[0]!.start);
+        if (hasHardProvenance(sentence)) continue;
+        const fresh = list.filter((claim) => !seenValues.has(claim.value));
+        if (fresh.length === 0) continue;
+        for (const claim of fresh) seenValues.add(claim.value);
+        // The retraction's time, not the claim's: "retracted <time>" is read as when the value died, and a
+        // sibling's death is dated by the withdrawal that reached it.
+        const at =
+          deadMembers
+            .map((claim) => retractedAt.get(claim.value))
+            .find((time) => time !== undefined) ?? nearbyTime(source, list[0]!.start);
+        add(
+          `- ${fresh.map((claim) => claim.atom).join(", ")} -> no replacement in this window; wrong: stated in the same list as ${deadMembers.map((claim) => claim.atom).join(", ")}, whose retraction covers the list; retracted ${at ?? "time unknown"}`,
+          fresh.map((claim) => claim.value),
+          fresh.map((claim) => claim.atom),
+        );
+      }
     }
   }
 
@@ -375,13 +471,26 @@ export function citeOffenders(uncited: string[]): string {
 }
 
 /** What this guard accepts as saying where a number came from. */
-const PROVENANCE = [
+const PROVENANCE_PATTERNS = [
   /[\w./-]+\.(?:ts|tsx|js|mjs|cjs|json|jsonl|md|ya?ml|toml|sql|py|go|sh|txt|csv|log|png|jpe?g|webp|gif)\b(?::\d+)?/,
   /\b[0-9a-f]*[a-f][0-9a-f]{6,39}\b/,
   /\b\d{1,2}:\d{2}(?::\d{2})?Z?\b/,
   /\b20\d{2}-\d{2}-\d{2}\b/,
   /`[^`]{4,}`/,
   /\b(?:grep|rg|awk|sed|curl|kubectl|git log|git show|git diff|node|python3?|jq|trace|audit|probe|survey|harvest|usage|measured|observed|jsonl|configmap)\b/i,
+];
+const PROVENANCE = PROVENANCE_PATTERNS;
+
+/**
+ * The hard subset: a path with an optional line, a commit hash, a dated window, quoted command output. Excludes
+ * the soft keywords and a bare clock time, because a figure quoted next to a timestamp is not a figure with a
+ * source. Used only to decide what a sibling retraction may not touch.
+ */
+const HARD_PROVENANCE = [
+  PROVENANCE_PATTERNS[0]!,
+  PROVENANCE_PATTERNS[1]!,
+  PROVENANCE_PATTERNS[3]!,
+  PROVENANCE_PATTERNS[4]!,
 ];
 
 /** Trim to a character allowance at a line boundary, so a kept line's tail stays intact. */

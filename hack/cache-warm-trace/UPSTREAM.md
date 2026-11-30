@@ -564,8 +564,20 @@ of the window about to be discarded (a claim counts as retracted when the withdr
 because a value wrongly declared dead means the guard strikes out the figure that was correct),
 `extensions/compaction-summary-guard.ts` strikes those values out of every summary it accepts and validates that what
 remains has provenance, and `hack/claim-churn-replay.mjs` re-runs the whole deterministic half against that stored
-12:29:55Z summary: dead `18.75`, `92k`, `225k`; struck out of the bullet above; `138k`, `7.667`, `12.5` and `117,753`
-left alone.
+12:29:55Z summary. Against the committed window (`hack/fixtures/claim-churn-window.json`): dead `18.75`, `92k`,
+`225k` from cue adjacency, plus `97k`, `140k`, `176k`, `271k` from the list rule below - 4 values struck out of the
+bullet above, and `138k`, `7.667`, `12.5` and `117,753` left alone.
+
+Cue adjacency alone is not enough, and the six figures above show where it stops. They were published in one sentence
+at 11:50:01Z ("Against today's measured sizes - 92k, 97k, 140k, 176k, 225k, 271k - we straddle the line: about half
+of turns clear pi's idle bar on price alone") and the 12:23:34Z retraction named two of them. The defect was the
+sentence's - a whole-session number read against a per-call threshold - so `97k`, `140k` and `176k` outlived the claim
+they were measuring, and `12:41:30Z` makes three of them impossible rather than merely unsourced: on `auto`, 31,646
+turns, max **120,706**. So a retracted value carries its numeric list with it: three or more figures separated only by
+list punctuation on one line are one unit, and striking one strikes the list. One round only, seeded from the values
+cue matching matched, so a number struck here cannot go on to indict whatever it happens to sit beside elsewhere; and
+a list its sentence sources (path, commit, dated window, quoted output) is left alone. Notably *not* accepted as
+provenance in that test: the word "measured", which is what a wrong measurement calls itself.
 
 ### The opus-class bar sits above the window the route declares, so an opus-price table is inert by construction
 

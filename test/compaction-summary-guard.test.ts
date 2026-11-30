@@ -778,3 +778,87 @@ describe("retraction matching", () => {
     ).toEqual(["137,931"]);
   });
 });
+
+/**
+ * Where cue adjacency stops, measured in the same session. Evidence quoted from
+ * `/workspace/woolworths-online-scraper/INVESTIGATION-2026-11-30-claim-churn.md`: six figures were published in one
+ * sentence at 11:50:01Z and the 12:23:34Z retraction named two of them. The defect belonged to the sentence — a
+ * whole-session number read as a per-call one — so 97k, 140k and 176k stood after the claim that measured them was
+ * withdrawn, and 12:41:30Z showed three of them were impossible anyway (`auto`, 31,646 turns, max 120,706).
+ */
+describe("a retraction reaching the rest of the list it was stated in", () => {
+  const published =
+    "11:50:01Z Against today's measured sizes — 92k, 97k, 140k, 176k, 225k, 271k — we straddle the line: about half of turns clear pi's idle bar on price alone.";
+  const retracted =
+    "12:23:34Z My 92k–225k figures came from the idle-compaction log's `tokens=` field, which is `contextTokensBefore` — whole-session context. I compared a session number against a per-call threshold.";
+  const window = collectRetractions({ messages: [published, retracted] });
+
+  it("kills the four figures the retraction never named", () => {
+    expect(window.deadLabels).toEqual([
+      "92k",
+      "225k",
+      "97k",
+      "140k",
+      "176k",
+      "271k",
+    ]);
+    expect(
+      window.lines.find((line) =>
+        line.startsWith("- 97k, 140k, 176k, 271k ->"),
+      ),
+    ).toContain("whose retraction covers the list");
+  });
+
+  it("dates a sibling's death by the withdrawal that reached it, not by the claim", () => {
+    expect(
+      window.lines.find((line) =>
+        line.startsWith("- 97k, 140k, 176k, 271k ->"),
+      ),
+    ).toContain("retracted 12:23:34Z");
+  });
+
+  it("strikes them out of a summary that states them flat out", () => {
+    const applied = applyRetractions(
+      "- Fleet prompt sizes today: 140k, 176k, 271k, so half clear the bar.",
+      window,
+      8000,
+    );
+    expect(applied.struck).toBe(3);
+    expect(applied.summary.split("## Retracted")[0]).not.toMatch(
+      /140k|176k|271k/,
+    );
+  });
+
+  it("does not reach a list that stands on a source", () => {
+    // The same six numbers, this time sourced. "measured" is not enough to protect them and is not enough to indict
+    // them either: the retracted sentence called itself measured.
+    const sourced = collectRetractions({
+      messages: [
+        "11:50:01Z Per-call sizes 92k, 97k, 140k, 176k, 225k, 271k measured in hack/cache-warm-trace/UPSTREAM.md:563.",
+        retracted,
+      ],
+    });
+    expect(sourced.deadLabels).toEqual(["92k", "225k"]);
+  });
+
+  it("runs one round, so a struck number cannot indict the figures listed beside it elsewhere", () => {
+    const cascaded = collectRetractions({
+      messages: [
+        "11:50:01Z Sizes 92k, 97k, 140k straddle the bar.",
+        retracted,
+        "11:55:00Z A different measurement entirely: 140k, 900k, 1.2M in a4ecbb0.",
+      ],
+    });
+    expect(cascaded.deadLabels).toEqual(["92k", "225k", "97k", "140k"]);
+  });
+
+  it("leaves a two-member comparison alone: withdrawing one side says nothing about the other", () => {
+    const pair = collectRetractions({
+      messages: [
+        "11:50:01Z The bar is 138k against our 120,706 max.",
+        "12:23:34Z Retract the 138k bar: it used retired prices.",
+      ],
+    });
+    expect(pair.deadLabels).toEqual(["138k"]);
+  });
+});

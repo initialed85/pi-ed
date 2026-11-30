@@ -71,6 +71,14 @@ const checks = [
       !body.includes("92k"),
   },
   {
+    // The 11:50:01Z sentence published six figures and the 12:23:34Z retraction named two of them. Cue adjacency
+    // alone leaves 97k, 140k, 176k and 271k standing after the claim that measured them was withdrawn.
+    name: "a retraction reaches the list it was stated in, not only the values it named",
+    pass: [92000, 97000, 140000, 176000, 225000, 271000].every((value) =>
+      retractions.dead.includes(value),
+    ),
+  },
+  {
     name: "the carried section exists",
     pass: extractRetractionSection(applied.summary).length > 0,
   },
