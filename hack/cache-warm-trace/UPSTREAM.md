@@ -524,6 +524,21 @@ below and the fixture numbers are not evidence for either half.
   any of this with `"cache economics unavailable"` (`cache-warmer.js:102`). A `cost` block is therefore the
   first decision, and the check on whatever numbers are chosen is `cacheWrite > 7.67 * cacheRead` and then the
   `T` column against real prompt sizes.
+- **A `cost` block on `auto` is a claim about a route, not about a model, and the declaration *is* the bar.**
+  The id Pi prices is literally `auto`. There is no catalogue lookup behind it: `price()` calls
+  `calculateCost(model, usage)` (`cache-warming.js:70-81`), which reads `model.cost` off the model object it is
+  handed (`models.js:693-714`), and a `models.json` entry with no `cost` gets a zero object from
+  `provider-composer.js:108` (`definition.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }`). So if
+  `auto` resolves upstream to something cheaper or more expensive than what is declared, Pi computes savings
+  against a fiction, and because the token bar is derived from those rates the threshold moves with the
+  declaration. `calculateCost` also supports `cost.tiers` with `inputTokensAbove` (`models.js:695-699`), so a
+  declaration can even be made prompt-size dependent. Any `cost` block added to `rooter/auto` therefore needs a
+  note that it must be re-checked whenever the route changes. Measured basis for what that bar means on this
+  fleet (17 pods, all assistant turns carrying `usage`, attributed to the model that produced them, 2026-11-30):
+  `openai/gpt-5.6-luna` 897 turns, all 332 qualifying turns (>= 137,931), max 334,042, spanning 11-11 to 11-29,
+  on 4 pods - a model that is no longer being used; `auto`, the route every agent actually uses, 31,646 turns on
+  12 pods and live through 2026-11-30, max 120,706 and **never** at the opus-class bar;
+  `beamster/Qwen3.8-Flash-Next-Sushi` 410 turns, max 114,361, never.
 
 
 
@@ -588,21 +603,11 @@ the 1,800 s window - and in our fleet it never gets there, because the run is di
    (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885; `claude-haiku-4-5`: 689,655), while the same model
    in the streaming phase clears at 4k-24k. The number it is applied to is `lastPromptTokens`, the previous
    turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Measured against our own
-   traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar, and 0.24% clear the
-   sonnet-class one - but in this pod all 46 qualifying turns are on a model that no longer runs, and none of
-   the 1,732 `auto` calls rooter recorded for this pod in the last 20 hours does. So the bar is reachable in
-   principle and unreachable on the route the fleet uses today. Is 0.15 meant to sit that
-   high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
-   own catalogue prices? Because `warmCost` is the cache-read price of the same prefix, the idle bar needs
-   `cacheWrite > 7.67 * cacheRead` and then a prompt of 31k-690k tokens across your entries
-   (`claude-opus-4-5`: 137,931; `claude-sonnet-4-5`: 229,885; `claude-haiku-4-5`: 689,655), while the same model
-   in the streaming phase clears at 4k-24k. The number it is applied to is `lastPromptTokens`, the previous
-   turn's `input + cacheRead + cacheWrite` (`cache-warmer.js:3-12`, used at `:222`). Measured against our own
-   traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar, and 0.24% clear the
-   sonnet-class one - but in this pod all 46 qualifying turns are on a model that no longer runs, and none of
-   the 1,732 `auto` calls rooter recorded for this pod in the last 20 hours does. So the bar is reachable in
-   principle and unreachable on the route the fleet uses today. Is 0.15 meant to sit that
-   high, or is it calibrated for a continuation rate that does not match how idle sessions really resume?
+   traffic, 1.00% of turns (332 of 33,348) and 1 of 104 sessions clear the opus-class bar and 0.24% clear the
+   sonnet-class one - but every one of those 332 belongs to `openai/gpt-5.6-luna`, which this fleet stopped using
+   on 2026-11-29, while `auto` (31,646 turns, max 120,706) never reaches it. At the prices in your own catalogue,
+   the idle bar is unreachable on the route we actually run. Is 0.15 meant to sit that high, or is it calibrated
+   for a continuation rate that does not match how idle sessions really resume?
 
 ## What we do in the meantime
 
