@@ -988,6 +988,13 @@ describe("the human-activity gate", () => {
       .filter((entry) => entry.kind === "skip" && entry.stage === "arm");
   }
 
+  function rows(h: Harness): any[] {
+    return readFileSync(path.join(h.cwd, ".pi", "idle-compaction", "log.jsonl"), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  }
+
   it("refuses a session only other agents have been talking to", async () => {
     const h = await setup({ branch: [toolResultEntry("t1", "bash", 5000), relayTurn(9), scheduleTurn(5)] });
     await settle(h);
@@ -1005,6 +1012,23 @@ describe("the human-activity gate", () => {
     await settle(h);
     vi.advanceTimersByTime(QUIET_MS);
     expect(h.compacts).toHaveLength(1);
+  });
+
+  it("stops a summarisation when a person walks back in, and names who stopped it", async () => {
+    // pi-bot measured 2026-11-30: a `session_start:startup` attempt burned 302 s on a 90,688 token context, a person
+    // arrived mid-run, and the only trace in the log was Pi's own `Compaction cancelled`, which names an abort
+    // without naming who asked for it. A queued message could already refuse an attempt; an attempt already running
+    // could not, and it ran to its ceiling in front of the person it was meant to serve.
+    const h = await setup({ branch: [humanTurn(Date.now() - 31 * MIN)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    expect(h.compacts).toHaveLength(1);
+    await h.pi.emit("ui_prompt_start", { type: "ui_prompt_start", kind: "editor" }, h.context);
+    h.compacts[0]!.options.onError(new Error("Compaction cancelled"));
+    expect(h.calls.some((call: any) => String(call.name) === "abort")).toBe(true);
+    const row = rows(h).find((entry) => entry.kind === "skip" || entry.kind === "failed");
+    expect(row.error).toBe("Compaction cancelled");
+    expect(row.cancelledBy).toBe("a turn arriving");
   });
 
   it("refuses when the last person was two hours ago, and says the limit it used", async () => {
@@ -1047,5 +1071,56 @@ describe("the human-activity gate", () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(h.compacts).toHaveLength(1);
     delete process.env.IDLE_COMPACTION_GATE_DIR;
+  });
+
+  /*
+   * A pass has to be as legible as a refusal. Measured 2026-11-30 by pi-bot over the first 40 minutes of this gate
+   * running on a real pod: refusals were explicit, `start` and `compact` carried the whole `cfg` block including
+   * `humanActivityMs`, and nothing said which way the gate had gone. The fleet could count what was stopped, not
+   * what was let through - which is the number the review of a gate is actually for.
+   */
+  it("names the gate verdict on the attempt row, so a pass is as measurable as a refusal", async () => {
+    const h = await setup({ branch: [humanTurn(Date.now() - 31 * MIN), relayTurn(4)] });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    const attempt = rows(h).find((entry) => entry.kind === "compact");
+    expect(attempt?.gate).toBe("pass");
+    expect(attempt?.catalyst).toBe("terminal");
+    expect(typeof attempt?.catalystBasis).toBe("string");
+    expect(String(attempt?.catalystBasis).length).toBeGreaterThan(0);
+    // The age is the gate's own measurement, so the row can be judged without re-reading the session file.
+    expect(attempt?.humanAgeMs).toBeGreaterThanOrEqual(30 * MIN);
+  });
+
+  it("names the exemption that let a peer-only session through, instead of leaving it to be inferred", async () => {
+    const h = await setup({ branch: [relayTurn(200)], contextUsage: { percent: 103, tokens: 135735, contextWindow: 131072 } });
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS);
+    const attempt = rows(h).find((entry) => entry.kind === "compact");
+    expect(attempt?.gate).toBe("exempt-over-window");
+    expect(attempt?.catalyst).toBe("peer");
+    // No human turn was judged, so no age is claimed.
+    expect(attempt?.humanAgeMs).toBeUndefined();
+  });
+
+  it("says when the gate is switched off, so a switch-off is not read as a pass", async () => {
+    process.env.IDLE_COMPACTION_HUMAN_ACTIVITY_MS = "0";
+    try {
+      const h = await setup({ branch: [relayTurn(300)] });
+      await settle(h);
+      vi.advanceTimersByTime(QUIET_MS);
+      const attempt = rows(h).find((entry) => entry.kind === "compact");
+      expect(attempt?.gate).toBe("switched-off");
+    } finally {
+      delete process.env.IDLE_COMPACTION_HUMAN_ACTIVITY_MS;
+    }
+  });
+
+  it("stamps what opened the session on the start row", async () => {
+    const h = await setup({ branch: [humanTurn(Date.now() - 5 * MIN)] });
+    await settle(h);
+    const start = rows(h).find((entry) => entry.kind === "start");
+    expect(start?.bootCatalyst).toBe("terminal");
+    expect(String(start?.bootCatalystBasis).length).toBeGreaterThan(0);
   });
 });

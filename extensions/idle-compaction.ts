@@ -236,7 +236,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { idleCompactionInstructions } from "../lib/compaction.ts";
-import { latestHumanActivity, latestRequestCatalyst } from "../lib/cache-warm.ts";
+import { latestHumanActivity, latestRequestCatalyst, type Catalyst } from "../lib/cache-warm.ts";
 import { planPath, readPlan, renderPlanBlock } from "../lib/plan.ts";
 
 const MARK = "idle-compaction";
@@ -1090,6 +1090,22 @@ interface Tally {
   reclaimedTokens: number;
 }
 
+/**
+ * Which way the human-activity gate went for *this* decision, and what it read to decide it.
+ *
+ * A refusal is already self-describing (`no human-shaped turn on the branch (newest entry was opened by peer)`), so
+ * the only thing missing from the log was the pass: without it a `compact` row cannot tell "the gate let this
+ * through" from "the gate was never consulted", and a review can only count what was stopped. Stamped per call in
+ * `blockReason`, so the row records the evidence the decision actually used.
+ */
+interface GateEvidence {
+  gate: "pass" | "pass-undated-clock" | "exempt-over-window" | "switched-off" | "human-present";
+  catalyst: Catalyst;
+  catalystBasis: string;
+  /** How long ago the newest person-shaped entry was, when the branch carries a clock for it. */
+  humanAgeMs?: number;
+}
+
 interface State {
   cfg: RuntimeConfig;
   forcedOff: boolean;
@@ -1119,10 +1135,16 @@ interface State {
   piPathRenew: NodeJS.Timeout | undefined;
   /** Set when this session's own deadline aborted an attempt, so the failure that follows is named as ours. */
   deadlineFiredAt: number | undefined;
+  /** Set when this extension stopped a summarisation because a turn arrived. Same reason as above: a failure that
+   *  follows is named by what caused it, and `Compaction cancelled` on its own does not say who cancelled. */
+  arrivalAbortAt: number | undefined;
   /** What was read from `.pi/idle-compaction.json` and when. `readConfig` runs at session start on purpose, and a
    *  person editing that file mid-session is entitled to know that their edit is not live yet. */
   configStamp: { path: string; readAt: string | undefined; mtimeMs: number | undefined };
   lastCompactionAt: number | undefined;
+  /** The human-activity gate's verdict for the most recent `blockReason` call, or `undefined` when that call never
+   *  reached the gate (a token bar or a cooldown refused it first). */
+  gateEvidence: GateEvidence | undefined;
   /** When an attempt started and how it ended: `completed`, `did not finish at its deadline`, `stopped part way`,
    *  `failed`, `could not start`. An attempt that burned its ceiling without finishing is the most expensive thing
    *  this extension does to the fleet - it held the gate, queued every neighbour behind it and freed nothing - so it
@@ -1199,6 +1221,8 @@ function usageOf(ctx: ExtensionContext): ContextUsage | undefined {
  * timer running, and again when it fires, because two minutes is long enough for all of this to change.
  */
 function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, options: { force?: boolean; humanPresent?: boolean } = {}): string | undefined {
+  // Cleared on every call: a stamped pass must be this call's evidence, not the last call's.
+  state.gateEvidence = undefined;
   if (!cfg.enabled || state.forcedOff) return "disabled";
   // Print and JSON runs have no idle time worth compacting, and a compaction there only delays the exit.
   if (ctx.mode !== "tui" && ctx.mode !== "rpc") return `mode ${ctx.mode}`;
@@ -1244,18 +1268,32 @@ function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, op
   // A summarisation bought for a session no person will resume is pure cost, and it is the summarisation itself that
   // rewrites the prefix and throws the cache away. A session already past its window is exempt: the next request
   // needs the room whether or not anyone is there.
-  if (!overWindow && cfg.humanActivityMs > 0 && !options.humanPresent) {
+  const opened = latestRequestCatalyst(branch);
+  const humanPresent = options.humanPresent === true;
+  if (overWindow) {
+    // The exemption is the most consequential branch in this function, so it is named on the row rather than left
+    // to be inferred from the token count.
+    state.gateEvidence = { gate: "exempt-over-window", catalyst: opened.catalyst, catalystBasis: opened.basis };
+  } else if (cfg.humanActivityMs <= 0) {
+    state.gateEvidence = { gate: "switched-off", catalyst: opened.catalyst, catalystBasis: opened.basis };
+  } else if (humanPresent) {
+    // Today only `/idle-compact run` sets this: typing the command is the human activity the gate asks about.
+    state.gateEvidence = { gate: "human-present", catalyst: opened.catalyst, catalystBasis: opened.basis };
+  } else {
     const human = latestHumanActivity(branch);
     // No person-shaped entry at all: the turns since the last one were peers, schedules, dreams and harness notes.
     if (!human) {
-      const openedBy = latestRequestCatalyst(branch).catalyst;
-      return `no human-shaped turn on the branch (newest entry was opened by ${openedBy})`;
+      return `no human-shaped turn on the branch (newest entry was opened by ${opened.catalyst})`;
     }
     // An entry with no timestamp says a person was here but not when. Not judging is the honest answer, and refusing
     // on an unreadable clock is the direction that silently stops compaction everywhere.
     if (human.atMs !== undefined && Date.now() - human.atMs > cfg.humanActivityMs) {
       return `no human turn in the last ${Math.round(cfg.humanActivityMs / 60000)} min (newest entry was opened by ${human.newest.catalyst})`;
     }
+    state.gateEvidence =
+      human.atMs === undefined
+        ? { gate: "pass-undated-clock", catalyst: human.catalyst, catalystBasis: human.basis }
+        : { gate: "pass", catalyst: human.catalyst, catalystBasis: human.basis, humanAgeMs: Date.now() - human.atMs };
   }
   // An attempt that burned its ceiling without finishing is the most expensive thing this extension can do to the
   // fleet: it held the gate, queued everyone else behind it, and freed nothing. The success cooldown alone did not
@@ -1306,6 +1344,7 @@ export default function (pi: ExtensionAPI) {
     piPathInFlight: false,
     piPathRenew: undefined,
     deadlineFiredAt: undefined,
+    arrivalAbortAt: undefined,
     compactionHookAt: undefined,
     lastCompactionAt: undefined,
     lastAttemptAt: undefined,
@@ -1319,6 +1358,7 @@ export default function (pi: ExtensionAPI) {
     lastPruneReport: { candidates: 0, tokens: 0 },
     configStamp: { path: "", readAt: undefined, mtimeMs: undefined },
     lastLoggedArmReason: undefined,
+    gateEvidence: undefined,
   };
 
   /** `defaults` when this session read no config file, otherwise the file it read. Pod-local drift is the recurring
@@ -1623,6 +1663,10 @@ export default function (pi: ExtensionAPI) {
       // Recorded when it is true, because it is the fact that explains a compaction that ran inside the cooldown:
       // the cooldown was bypassed on purpose, not missed.
       ...(usage?.tokens !== undefined && usage.tokens !== null && usage.contextWindow !== undefined && usage.tokens >= usage.contextWindow ? { overWindow: true } : {}),
+      // The human-activity gate's own verdict, on the row that proves an attempt ran. `blockReason` reaches this
+      // point only after the gate, so `gateEvidence` is always set here; a missing field would mean the gate was
+      // bypassed, which is the thing pi-bot could not measure on 2026-11-30.
+      ...(state.gateEvidence ?? {}),
       pinnedPlanChars: planBlock?.length ?? 0,
     });
 
@@ -1663,8 +1707,17 @@ export default function (pi: ExtensionAPI) {
           // that was simply too short.
           const diedAtOurCeiling = state.deadlineFiredAt !== undefined;
           state.deadlineFiredAt = undefined;
-          state.lastAttemptOutcome = diedAtOurCeiling ? "did not finish at its deadline" : "stopped part way";
-          handBackGate(`error after ${ms}ms`, diedAtOurCeiling ? "aborted at deadline" : "error");
+          const stoppedByArrival = state.arrivalAbortAt !== undefined;
+          state.arrivalAbortAt = undefined;
+          state.lastAttemptOutcome = diedAtOurCeiling
+            ? "did not finish at its deadline"
+            : stoppedByArrival
+              ? "stopped because a turn arrived"
+              : "stopped part way";
+          handBackGate(
+            `error after ${ms}ms`,
+            diedAtOurCeiling ? "aborted at deadline" : stoppedByArrival ? "cancelled by an arriving turn" : "error",
+          );
           // "Already compacted" and "Nothing to compact (session too small)" are Pi saying the work was
           // already done or there is none: a skip, not a fault worth a warning.
           const benign = /already compacted|too small|cancelled/i.test(error.message);
@@ -1672,7 +1725,19 @@ export default function (pi: ExtensionAPI) {
           state.stats.lastNote = benign ? `skipped: ${error.message}` : `failed after ${Math.round(ms / 1000)}s: ${error.message}`;
           state.stats.lastAt = new Date().toISOString();
           if (!benign) ctx.ui.notify(`${MARK}: ${error.message}`, "warning");
-          record(ctx, benign ? "skip" : "failed", { trigger, ms, error: error.message });
+          record(ctx, benign ? "skip" : "failed", {
+            trigger,
+            ms,
+            error: error.message,
+            // `Compaction cancelled` is what Pi says when an abort lands, and it never says who asked for the abort.
+            // Named here so a fleet review does not have to guess: on 2026-11-30 a 302 s startup attempt on pi-bot's
+            // pod ended exactly this way, with the arriving turn recorded as nothing.
+            cancelledBy: diedAtOurCeiling
+              ? "this extension's deadline"
+              : stoppedByArrival
+                ? "a turn arriving"
+                : "Pi or the model, not this extension",
+          });
         },
       });
     } catch (error) {
@@ -1774,8 +1839,13 @@ export default function (pi: ExtensionAPI) {
     // is. It goes *before* the arm, because arming decides and can log a refusal on the spot, and a reader should
     // meet the pod before they meet its first decision. Before this, a restart was only detectable as a side effect
     // of something else happening, and a pod that never compacts reported nothing at all.
+    const boot = latestRequestCatalyst(ctx.sessionManager.getBranch());
     record(ctx, "start", {
       trigger: `session_start:${event.reason}`,
+      // What opened this session's newest entry at the moment of boot, so a later refusal or pass has a baseline
+      // that was read at boot rather than reconstructed afterwards.
+      bootCatalyst: boot.catalyst,
+      bootCatalystBasis: boot.basis,
       cfgFrom: cfgFrom(),
       gateDir: state.gateDir ?? "none",
       cfg: cfgStamp(state.cfg),
@@ -1796,13 +1866,51 @@ export default function (pi: ExtensionAPI) {
     );
   });
 
-  pi.on("before_agent_start", (event: BeforeAgentStartEvent, ctx) => activity(ctx, event.type));
-  pi.on("agent_start", (_event, ctx) => activity(ctx, "agent_start"));
+  /**
+   * A turn arriving beats a summarisation already running.
+   *
+   * A queued message can already refuse an attempt (`a message is queued`) and a wait in the shared gate is already
+   * cancelled by activity, but an attempt that had started used to run whatever happened. Measured 2026-11-30 on
+   * pi-bot's pod: a `session_start:startup` attempt burned 302 s on a 90,688 token context and the person who
+   * arrived mid-run was logged as nothing - the row said `Compaction cancelled`, which names Pi's abort and not who
+   * asked for it. Pi keeps everything the session had before a summarisation when one is aborted, so cancelling
+   * costs the summarisation's own tokens (which the deadline was going to spend anyway) and hands the gate back
+   * minutes earlier. Wired to the events that can only mean something arriving at this session from outside: a person
+   * typing (`ui_prompt_start`), a person in the terminal (`user_bash`), and a turn beginning (`before_agent_start`,
+   * `agent_start`) which is how a queued chat or relay delivery lands. Deliberately not `turn_start`/`message_end`/
+   * `tool_result`: pi-bot probed a live Pi `compact()` on 2026-11-30 and those three fired zero times during it - Pi
+   * does not run a summarisation as a turn - so the events I am aborting on are not the ones Pi emits itself.
+   */
+  function abortForArrival(ctx: ExtensionContext, what: string): void {
+    if (!state.compacting || state.piPathInFlight) return;
+    state.arrivalAbortAt = Date.now();
+    debug(ctx, `arriving turn (${what}) stops the idle compaction in flight`);
+    try {
+      ctx.abort();
+    } catch (error) {
+      debug(ctx, `abort on arrival failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  pi.on("before_agent_start", (event: BeforeAgentStartEvent, ctx) => {
+    activity(ctx, event.type);
+    abortForArrival(ctx, event.type);
+  });
+  pi.on("agent_start", (_event, ctx) => {
+    activity(ctx, "agent_start");
+    abortForArrival(ctx, "agent_start");
+  });
   pi.on("turn_start", (event: TurnStartEvent, ctx) => activity(ctx, event.type));
   pi.on("tool_result", (event: ToolResultEvent, ctx) => activity(ctx, event.type));
   pi.on("message_end", (event: MessageEndEvent, ctx) => activity(ctx, event.type));
-  pi.on("user_bash", (event: UserBashEvent, ctx) => activity(ctx, event.type));
-  pi.on("ui_prompt_start", (event: UIPromptStartEvent, ctx) => activity(ctx, event.type));
+  pi.on("user_bash", (event: UserBashEvent, ctx) => {
+    activity(ctx, event.type);
+    abortForArrival(ctx, event.type);
+  });
+  pi.on("ui_prompt_start", (event: UIPromptStartEvent, ctx) => {
+    activity(ctx, event.type);
+    abortForArrival(ctx, event.type);
+  });
 
   pi.on("agent_settled", (event: AgentSettledEvent, ctx) => {
     state.lastCtx = ctx;
