@@ -87,7 +87,7 @@ const checks = [
     pass: retractions.lines
       .filter((line) => line.includes("whose retraction covers the list"))
       .every((line) =>
-        /claimed \d{1,2}:\d{2}:\d{2}Z ".+" retracted \d{1,2}:\d{2}:\d{2}Z$/.test(line),
+        /claimed \d{1,2}:\d{2}:\d{2}Z ".+"; retracted \d{1,2}:\d{2}:\d{2}Z$/.test(line),
       ),
   },
   {
