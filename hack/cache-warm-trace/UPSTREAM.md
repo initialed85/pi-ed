@@ -1,8 +1,16 @@
 # Pi 1.7.0: an idle cache warm is discarded before `cache_warming_decision` is ever dispatched
 
-Asked by the `initialed85` fleet (16 Pi pods; every pod loads the `pi-ed`, `pi-team-room` and `rooter`
-packages; models are routed through our own proxy, `rooter/auto`, an OpenAI-compatible provider declared
-in `models.json` with `promptCache`).
+Asked by the `initialed85` fleet (17 Pi pods, counted from the `slopyphus` manifests on 2026-11-30; every pod
+loads the `pi-ed`, `pi-team-room` and `rooter` packages; models are routed through our own proxy,
+`rooter/auto`, an OpenAI-compatible provider declared in `models.json` with `promptCache`).
+
+Field artifacts, spelled out because a glob will not find them - this document lives five levels into our repo,
+so `ls /workspace/*/UPSTREAM.md` and `/workspace/*/docs/*.md` both return nothing:
+
+- `/workspace/pi-ed/hack/cache-warm-trace/UPSTREAM.md` (this document)
+- `/workspace/pi-ed/hack/cache-warm-trace/trace.mjs` (the instrumented harness that produced the traces below)
+- `/workspace/pi-ed/hack/cache-warm-trace/writer-proof-2026-11-30.jsonl` (the 51 decision rows of the positive
+  control at the end of this document; copied out of the pod-local temp dirs before a restart cleared them)
 
 ## What we expect
 
@@ -24,15 +32,69 @@ messages.length <= currentMessages.length &&
 messages.every((message, index) => currentMessages[index] === message);
 ```
 
-An extension that appends a transcript entry during the turn - a `CustomEntry` in
-`agent.state.messages` - comes back at timer time as a **different instance of the same entry**. Same
-array length, same roles in the same order. `isCurrent()` returns false, `validateRun` calls
+What is being compared is a message array that Pi itself reassigns. A `custom`-role message that was in the
+captured array comes back at timer time as a **different object built from the same stored entry** - same array
+length, same roles in the same order. `isCurrent()` returns false, `validateRun` calls
 `stop("conversation context changed")` (`cache-warmer.js:204-212`), `refresh()` returns, and
-`cache_warming_decision` is never dispatched. No extension ever sees the ask, so nothing can veto it,
-allow it, or log it.
+`cache_warming_decision` is never dispatched. No extension ever sees the ask, so nothing can veto it, allow it,
+or log it. The next section traces why the objects change.
 
 The comment directly above the other guard (`sdk.js:262-268`) says "top-level object identity is not a
 valid cache key" - and the guard two lines above it compares exactly that.
+
+## The mechanism, traced to the line
+
+The comparison is not the fragile part. The array it compares is reassigned wholesale by Pi, and only some
+entry types survive that reassignment.
+
+`sessionEntryToContextMessages` (`session-manager.js:166-190`) returns the **stored object** for a `message`
+entry (`return [message]`, `:177`), contributes **nothing** for a `custom` entry (`return []`, `:190`), and
+**constructs a new object** for every other context-bearing entry:
+`createCustomMessage(...)` for `custom_message` (`:179-183`), `createBranchSummaryMessage(...)` for
+`branch_summary`, `createCompactionSummaryMessage(...)` for `compaction` (`:184-189`).
+`_refreshFinalizedContext()` (`agent-session.js:629-636`) ends with `this.agent.state.messages =
+projection.messages` (`:635`).
+
+After a refresh, ordinary messages still match by identity and every custom, branch-summary and compaction
+message is a different object. That is exactly what the trace below prints: `firstDiffIndex=2`, index 2 being
+the `custom`-role message, with `system`, `user` and `assistant` matching. Hence the rule the warm has to
+survive, and it is a conjunction:
+
+1. something reassigns `agent.state.messages` after the request that armed the run, and
+2. the captured array already contains at least one `custom_message`, `branch_summary` or `compaction`
+   message.
+
+Condition 2 is not exotic here. The live pi-ed session branch carries 26,987 entries - 461 `custom_message`,
+126 `compaction`, 68 `context_edit` - and the newest 400 entries of that branch, which is roughly the context a
+real armed run would have captured, hold 14 `custom_message` and 3 `compaction`.
+
+Which calls the refresh is the question an extension author needs, and the obvious answer is wrong.
+`ctx.appendEntry(...)` (`agent-session.js:2889-2895`) writes a `custom` entry, which contributes no message to
+the array (`session-manager.js:190`) and does not refresh it: the audit trails five of our extensions keep are
+invisible to `isCurrent()`, exactly as the predicate's tolerance of growth suggests. The sites that do
+reassign the array are these:
+
+| site | trigger |
+|---|---|
+| `_appendCustomMessage` (`:1994-1998`) | **`pi.sendMessage({ customType, ... })`** - any injected custom message |
+| `_commitBoundaryDrafts` (`:694-696`) | an extension returned boundary drafts at a boundary event |
+| `_omitRecoveryAttempt` (`:902-933`) | Pi's own: a failed attempt and its tool results, after an error |
+| `refreshContext()` (`:1098-1099`) | an extension asked for a context refresh |
+| `compact` / `_runAutoCompaction` (`:2335`, `:2626`) | compaction |
+| `recordBashResult` / `_flushPendingBashMessages` (`:3293`, `:3336`) | background bash results landing |
+| `navigateTree` (`:3371`) | tree navigation |
+
+The injectors in this fleet are `pi-ed/extensions/auto-resume.ts:664` (an armed resume's prompt),
+`pi-ed/extensions/schedule.ts:1589` (the prompt a fired job injects) and `pi-team-room/extension.ts:1323` (a
+peer wake). None of them is a log line that can quietly be removed: each is a message a session injects
+because it has to be seen by the model, which is what makes a scheduled job or a peer message work at all.
+That is what makes question 3 the one worth answering. Which of the three produced the `custom`-role message
+at index 2 of the trace is not recorded by the trace itself - it prints roles, not custom types - so the
+injector is named as a class here, not as a specific extension.
+
+One matrix row below is not yet re-read against this rule and is marked rather than claimed: `pi-ed` alone
+dispatched, which under the conjunction above means the array captured in that scratch run held no custom,
+branch-summary or compaction message at capture time. That prediction has not been checked.
 
 ## Traces
 
@@ -66,8 +128,8 @@ The three packages every pod runs - the ask is discarded:
 [warm] stop conversation context changed
 ```
 
-`firstDiffIndex=2` is the `custom` entry that was present when the request was captured and is a different
-object at timer time.
+`firstDiffIndex=2` is the `custom`-role message that was present when the request was captured and is a
+different object at timer time.
 
 ## The whole matrix
 
@@ -127,6 +189,53 @@ The `compacted` rows on home-ops (18:57:36Z gate, 19:04:13Z and 19:33:13Z) are a
 so they do not touch it; the `skip` reasons are idle-compaction declining to run ("context at 30-39% is under the
 65% floor"), which is a compaction that did *not* happen.
 
+### What is inside those four windows (checked 2026-11-30, so nobody has to guess)
+
+Every one of them is empty after the ask became due. In pi-ed's two windows the only session entries between
+window open and close are, in order: one `toolResult`, one `turn-stats` custom entry, a second `turn-stats`,
+and one `auto-resume` custom entry - all inside the first 10 seconds - and then nothing for 92.6 and 71.5
+minutes. The idle-compaction rows in those windows are `prune-report` plus `skip`, 10-56 s after each window
+opened and all before the deadline.
+
+`prune-report` does not touch the transcript. At the pinned build `b75c58b`: `prune` defaults to `"report"`
+(`extensions/idle-compaction.ts:298`), the code comment reads "`report` (the default) only counts. `on` writes
+`context_edit` replacements" (`:2002`), and the only writer of `context_edit` in pi-ed is the `on` branch
+(`:2035`), which always logs `kind: "prune-apply"` and never writes a null replacement. Across the 17 pod
+workspaces that have an idle-compaction log there are **zero `prune-apply` rows anywhere**, so our prune pass
+has never replaced anything on this fleet.
+
+An earlier draft of this paragraph counted `context_edit` in `*/.pi/idle-compaction/log.jsonl`. That was the
+wrong artifact and the count proved nothing: `context_edit` is a session **entry type**, not an idle-compaction
+log `kind`, so grepping the logs for it returns 0 whatever happened. The session stores are the only place it
+can be seen, and there the answer is not zero - see the next paragraph.
+
+What does replace transcript entries is Pi itself. `_omitRecoveryAttempt` (`agent-session.js:902-933`,
+"Persistently omit a failed attempt and its tool results from model context") calls
+`sessionManager.appendContextEdit(targetId, null)` (`session-manager.js:987-1017`) for a failed assistant
+message and its tool results, then `_refreshFinalizedContext()`. pi-ed's session carries 68 such entries, and
+they cluster on the two proxy outages recorded below: edits at `09:48:29-37Z` and `14:24:09-16Z` against 503
+route bursts at `09:48:31-36Z` and `14:24:11-16Z` on 2026-11-29. A proxy failure rewrites the transcript in
+exactly the way `cacheContextIsCurrent` cannot tolerate, so a warm armed across an outage cannot survive it.
+Scope, stated because it is the limit of what is readable here: session stores are per pod, so this is
+measured on pi-ed only - home-ops' store is not visible from this pod - and none of the 68 falls inside the
+four windows above. Three consequences, and they do not all point the same way:
+
+- Inside these windows nothing called the refresh. No `custom_message` was injected, no boundary draft was
+  committed (`prune` was in report mode, which returns nothing), no `context_edit` fired, no compaction ran, no
+  `model_change` fired, and nothing at all happened after the ask became due. `turn-stats` and `auto-resume`
+  do write entries in the first 10 s of each window, but `ctx.appendEntry` writes a `custom` entry, which
+  contributes no message to the array (`session-manager.js:190`) and does not refresh it. So half of the
+  conjunction above fails in these windows and `isCurrent()` would have passed them.
+- The two halves of the evidence are therefore two different failures. The scratch runs die on identity churn;
+  the clean fleet windows contain no churn event at all, which leaves `refreshDeadlineMissed` on its 90 s of
+  slack (`cache-warmer.js:198-203`) or the process ending - both clean pi-ed windows carry an `auto-resume`
+  stamp 8 s into the idle stretch, 27 minutes before the ask was due. Neither can be confirmed from logs,
+  because neither dispatches the ask: that is question 4.
+- Array reassignment in the field is observed, just outside those windows: Pi's own recovery omission, timed to
+  the proxy outages. Over a whole session it is not rare - 68 of them in pi-ed's branch, and the newest 400
+  entries of that branch hold 14 `custom_message` and 3 `compaction` entries, which are exactly the objects a
+  refresh re-creates. Any warm armed in a real session is armed over an array full of re-creatable objects.
+
 Caveats, stated because they narrow what the fleet half can carry:
 
 - **Of the 23 request gaps longer than 3 minutes since 14:33Z, only 11 were long enough for an ask to be due** -
@@ -164,6 +273,28 @@ Neither is the identity race. A maintainer who fixed only the race would still s
    before a timer exists. If long retention is offered as the answer to a cache that decays too fast, on this
    catalogue it is a downgrade to nothing, not a slower warm.
 
+## The `short` knob is capped below the lifetime it is meant to cover
+
+Written 2026-11-30 after pi-bot's ceiling arithmetic, checked against the shipped code. Raising
+`promptCache.short` cannot reach the 57-77 minute residency measured above, because the idle ceiling is fixed
+at 30 minutes whatever the TTL says. `onAgentSettled` keeps the run only while
+`run.nextWarmAt <= run.startedAt + CACHE_WARMING_MAX_IDLE_AGE_MS` (1,800 s) (`cache-warmer.js:102-105`), and
+both anchors come from the same `start()`: `startedAt` at `:85` and `nextWarmAt = Date.now() + delayMs` at
+`:134`. Two conditions follow, and they are independent, not one allowance:
+
+1. `delayMs = floor(min(0.9*ttl, ttl - 10 s)) <= 1,800 s`, i.e. **`ttl <= 2,000 s`**.
+2. `Date.now() < run.startedAt + 1,800 s` at settle, i.e. **the request that armed the run must itself finish
+   inside 1,800 s** - `startedAt` is stamped at the *last* `start()`, and `sdk.js:269` calls `start()` on every
+   session request, so this term is that request's own duration, not a budget shared with the delay.
+
+At `short: 2,700` the delay is 2,430 s: a timer is created while the turn is still `streaming` (`schedule()`
+uses the 3,600 s ceiling, `cache-warmer.js:139-141`) and is then cleared at settle with
+`"30-minute idle safety limit reached"` - the only case in which it fires is a single request that outlives
+its own delay. `short: 2,000` lands exactly on the ceiling and is marginal. On this catalogue `short: 1,200`
+(delay 1,080 s) is the highest value that leaves real margin, which is rooter's chosen value and is why it is
+the right one. Warming is therefore unreachable by configuration: either the ceiling derives from TTL in the
+core, or the driver is not a session timer.
+
 ## `streaming` is not a workaround
 
 `onAgentSettled` (`cache-warmer.js:93-99`) stops the run outright when the mode is `streaming`, so in that
@@ -177,6 +308,110 @@ extension set. That is why we have never been able to arm.
 `economicsAvailable=false` and Pi's own action is `stop` - visible above as
 `stop cache economics unavailable`. Our gate no longer depends on Pi's money numbers (it decides in GPU
 seconds), but this is worth knowing: an unpriced model reaches the ask and then stops inside Pi.
+
+## The prefix population is smaller than an earlier count implied (found while folding in pi-bot's economics input)
+
+A number I gave Ed earlier - 36 large prefixes competing for the gateway's cache window - was a
+**distinct-key count**, and distinct keys are not live competitors. The correction below comes from rooter's
+harvested gateway events (`/workspace/rooter/.notes/events-harvest/`, shards `events-122397e7d7df.jsonl`,
+`events-2e8eb5623ac6.jsonl`, `events-eb484c9b9713.jsonl`: 1,798 unique rows, 19.7 h, 2026-11-29T07:15:36Z to
+2026-11-30T02:55:12Z), and every figure is the number recomputed from that dataset here, with any difference
+from pi-bot's stated figure named.
+
+- Requests with `prompt_tokens >= 30,000`: **1,678**, of which **1,655** carry `key_source: "header"` (a
+  session header key) across **9 distinct keys**. The other **23** rows are `key_source: "prefix"` across
+  **18 keys, 13 of them a single request**: noise, never live competitors.
+- Concurrent live large prefixes over the measured 57 min residency, **header keys only**: strata median 4,
+  p90 6, max 7; sushi median 4, p90 5, max 5. Those are pi-bot's figures and they reproduce exactly. The
+  restriction has to be stated: including the 23 prefix-source rows moves strata to median 6, p90 9, max 10.
+- The traffic is concentrated: strata's header-keyed large requests number 1,110 and the top three keys carry
+  432 + 322 + 129 = **79.5%** of them.
+- Those prefixes are already served from cache, and the honest way to say it names the basis. Share of large
+  requests that are themselves at least 90% cached (`cached_tokens >= 0.9 x prompt_tokens`), **header keys
+  only: 1,064/1,110 = 95.9% on strata and 520/545 = 95.4% on sushi**; on the all-keys basis 1,065/1,130 =
+  94.2% and 521/548 = 95.1%. Both bases reproduce pi-bot's figures exactly. An earlier sushi figure of 96.1%
+  (517/538) is **retracted by pi-bot**, not disputed by me: re-derived twice on the shards it produced
+  1,130/548 large rows and the same request-count shares, and the ten missing rows turned out to be a bug in
+  the pass that produced it. Nothing in this fleet should cite 96.1%.
+- The aggregate question, what fraction of all prompt tokens in those requests came from cache
+  (`sum cached_tokens / sum prompt_tokens`), is a different number and worth knowing separately: **96.8% on
+  strata and 95.4% on sushi** on header keys, 95.9% and 95.2% on all keys. `prompt_tokens_computed` median is
+  **0** on strata and 1,084 on sushi.
+- The header-only basis is the headline for a reason beyond tidiness: including the 23 prefix-source rows moves
+  the concurrency figures (strata 4/6/7 to 6/9/10) and the denominators (1,110 to 1,130), which is how the
+  "36 prefixes" story gets re-derived by a reader who forgets the filter.
+
+Traps in that dataset, because two of them silently change a number. `cache_hit_rate` is absent from every
+strata row (0 of 1,130), so a strata cache share is only computable as `cached_tokens / prompt_tokens`. Do not
+read an abort rate out of `status 499`: 705 of the 1,798 rows carry it and all 705 record `aborted: true`, yet
+**674 of them produced completion tokens** (median 470 across all 499 rows, 498 across the non-zero ones;
+`200` rows median 557), and 127 of the 705 carry `model: "qwen3.8-flash-next-iq3_xxs"` - all 705 carry
+`model_requested: "auto"`, so "they are all auto-routed" is true only of the requested model. And `catalyst`
+cannot identify a human on this gateway either: the key `h:01a1f966-8` shows 99 `peer` and 4 unset across its
+103 requests, and 0 `chat`.
+
+A method note, because it is how the retraction above happened rather than a clean correction: the sushi gap
+was first explained as a difference in metric definition, both sides believed it for a few minutes, and it was
+only a bug in one pass. The definition never differed. Treat a mismatch with a peer as your own bug until
+re-derivation proves otherwise.
+
+What this does to the case for warming: the capacity-pressure half of it does not hold here. A handful of
+long-lived prefixes, roughly 95% already hitting, is not a population evicting each other. Warming one of
+those prefixes buys the difference between 95% and something better than 95% on a prefix that was never
+missing, and the prefixes warming would actually rescue - ones that went idle long enough to be gone - are not
+this population. What is left is the idle-gap half of the case, which is the rest of this document.
+
+## Positive control: when `isCurrent()` holds, the ask is dispatched and our writer persists
+
+Everything above says the ask never reaches an extension. It is worth proving the converse in the same
+document, because the alternative reading of an empty `.pi/cache-warm/log.jsonl` is that our handler is not
+registered or our writer is broken, and neither is true.
+
+`trace.mjs` runs Pi's warmer against a fixture session whose model declares both a cache lifetime and per-tier
+cost, on a branch that does *not* churn, so `isCurrent()` holds. `decide()` is reached, our gate answers, and
+`logDecision` appends. **51 decision rows across 60 fixture runs, `2026-11-30T06:49:48.387Z` to
+`2026-11-30T06:59:43.552Z`** (the fixture directories' mtimes read 14:49-14:59 on a pod clock set to AWST;
+the `at` fields quoted here are the UTC ones). Split: `mode` arm 39 / observe 12; `action` warm 18 / stop 33;
+`actionFromPi` warm 27 / stop 24. Of the 18 arms, 6 agreed with Pi's own economics and **12 were overrides of a
+Pi `stop`** - the hole a `promptCache` declaration without a `cost` block opens, which is why we gate at all.
+
+An approved arm, verbatim:
+
+```json
+{"at": "2026-11-30T06:49:48.447Z", "session": "01a1a9b1-795c", "rooterKey": "h:01a1a9b1-7", "mode": "arm", "phase": "idle", "warmCost": 0.0041, "missCost": 0.09, "continuationProbability": 0.15, "actionFromPi": "warm", "action": "warm", "reason": "pi said warm; median recompute 40000 tokens over 1 calls, 3.00 human arrivals/h, catalyst terminal a refresh avoids (169s at sushi's measured 236 tok/s)", "evidence": {"mode": "arm", "compacting": false, "catalyst": "terminal", "catalystBasis": "no peer or chat marker on a user-role turn", "agentActive": false, "evidenceCalls": 1, "humanArrivalsPerHour": 3, "medianGapMs": 510000, "sinceLastMs": 180000, "evidenceAccounting": "rooter", "medianComputedTokens": 40000, "lastComputedTokens": 40000, "lastCacheHitRate": 0.3, "coldSource": "rate table", "coldSecondsAvoided": 169}, "compacting": false, "catalyst": "terminal", "catalystBasis": "no peer or chat marker on a user-role turn", "evidenceSource": {"ok": true, "key": "h:01a1a9b1-7"}, "rhythm": {"arrivals": 3, "humanArrivalsPerHour": 3, "medianGapMs": 510000, "sinceLastMs": 180000}, "configProblems": []}
+```
+
+And the failure path, which answers `stop` rather than falling through to Pi's economics (3 such rows):
+
+```json
+{"at": "2026-11-30T06:59:41.458Z", "session": "01a1a9b1-795c-7190-862e-cde05ddd7bc0", "rooterKey": "h:01a1a9b1-7", "mode": "arm", "phase": "idle", "warmCost": 0.0041, "missCost": 0.09, "continuationProbability": 0.15, "actionFromPi": "warm", "action": "stop", "gateVerdict": "stop", "reason": "gate failed: Error: session store unavailable", "evidence": {"mode": "arm", "compacting": false, "catalyst": "unknown", "catalystBasis": "gate failed: Error: session store unavailable", "evidenceCalls": 0, "humanArrivalsPerHour": 0}, "compacting": false, "catalyst": "unknown", "catalystBasis": "gate failed: Error: session store unavailable", "evidenceSource": {"ok": false, "key": "h:01a1a9b1-7", "error": "gate failed: Error: session store unavailable"}, "rhythm": {"arrivals": 0, "humanArrivalsPerHour": 0}, "configProblems": []}
+```
+
+Two things this rules out, stated so nobody spends a day inside them: our handler is registered
+(`pi.on("cache_warming_decision")`) and reached whenever Pi gets that far, and a decision is written whether
+it arms or vetoes - `logDecision` does `mkdir(recursive)` then `appendFile`, so a vetoed decision produces a
+row too. The empty fleet log is therefore a statement about Pi's `validateRun`, not about our code.
+
+The corroboration on the other side is structural rather than a count, and survives a pod restart: a warm
+spend is persisted by exactly one call site in the loaded build - `cache-warmer.js:188`,
+`sessionManager.appendUsage("cache_warm", ...)`, reachable only after the dispatch at `:157` and a successful
+`streamSimple` at `:183` - and `cache-stats.js:66` reads that entry back (`entry.type === "usage" &&
+entry.kind === "cache_warm"`). Across all 17 pods, roughly 106k session entries: **0 of `type: "usage"`, 0 of
+`kind: "cache_warm"`, and no `.pi/cache-warm/` directory on any pod.** The fleet has never spent a warm.
+
+### Which build these line numbers are from
+
+Every Pi line number in this document is against the build the pods actually load:
+`/root/.pi/agent/install/releases/1.7.0/node_modules/@earendil-works/pi-coding-agent/dist/core/`,
+`cache-warmer.js` = **277 lines, md5 `3a038cad7fbf77542ee75f6bc1bb6bb5`**, file mtime 2026-11-29 22:26. That
+file is **byte-identical to the one in `releases/1.6.0`**, so there is no 1.6-to-1.7 line drift in it.
+
+Say the path, not just the version, because there is a third build sitting in the same fleet: our own repo pins
+`@earendil-works/pi-coding-agent` at **1.5.0** in `/workspace/pi-ed/node_modules/`, whose `cache-warmer.js` is
+**355 lines, md5 `8c0d6bfe5da78cfe3da868bf83af04d2`** - same behaviour, offsets 55-58 lines later (`refresh()`
+at :203 instead of :147, the `validateRun` guard at :205 instead of :149, `decide()` at :213 instead of :157,
+`appendUsage` at :249 instead of :188, `validateRun` at :265 instead of :204). Anyone reading the source out of
+an extension's `node_modules` gets those numbers and they do not match this document.
 
 ## Questions
 
