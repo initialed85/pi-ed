@@ -102,7 +102,8 @@ const EXPECTED: Record<string, Surface> = {
     // a warm must not depend on which of the two Pi loaded first.
     // It also stamps `X-Turn-Catalyst` on the way out, which is a provider event and not a session one, and clears
     // its own warm approval when a real turn starts.
-    events: ["agent_start", "before_provider_headers", "session_before_compact", "session_compact", "session_compact_failed", "cache_warming_decision"],
+    // session_shutdown clears the pending post-compaction state, so a new session never inherits one.
+    events: ["agent_start", "before_provider_headers", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown", "cache_warming_decision"],
     tools: [],
     commands: ["cache-warm"],
     flags: [],

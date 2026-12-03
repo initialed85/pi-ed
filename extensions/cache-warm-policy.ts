@@ -69,8 +69,10 @@ import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult, Extens
 import {
   armDecision,
   DEFAULT_WARM_CONFIG,
+  latestHumanActivity,
   latestRequestCatalyst,
   parseCallEvents,
+  postCompactionWarmDecision,
   rooterKey,
   sessionRhythm,
   type ArmDecision,
@@ -102,7 +104,7 @@ function readConfig(ctx: ExtensionContext): RuntimeConfig {
     if (raw) {
       const file = JSON.parse(raw) as Partial<WarmConfig>;
       if (file.mode === "observe" || file.mode === "arm") cfg.mode = file.mode;
-      for (const key of ["minRecomputeTokens", "minArrivalsPerHour", "minSavedSeconds", "vetoCacheHitRate", "maxIdleMs", "evidenceCalls", "evidenceWindowMs", "evidenceTimeoutMs", "logTimeoutMs", "logRetryMs"] as const) {
+      for (const key of ["minRecomputeTokens", "minArrivalsPerHour", "minSavedSeconds", "vetoCacheHitRate", "maxIdleMs", "evidenceCalls", "evidenceWindowMs", "evidenceTimeoutMs", "logTimeoutMs", "logRetryMs", "postCompactionHumanWindowMs"] as const) {
         const value = file[key];
         if (typeof value === "number" && Number.isFinite(value) && value > 0) cfg[key] = value;
         else if (value !== undefined) cfg.problems.push(`${key} ignored (not a positive number)`);
@@ -147,6 +149,9 @@ function readConfig(ctx: ExtensionContext): RuntimeConfig {
   });
   envNumber("CACHE_WARM_MAX_IDLE_MS", (value) => {
     cfg.maxIdleMs = value;
+  });
+  envNumber("CACHE_WARM_POST_COMPACTION_HUMAN_WINDOW_MS", (value) => {
+    cfg.postCompactionHumanWindowMs = value;
   });
   return cfg;
 }
@@ -237,6 +242,13 @@ interface LoggedDecision {
   /** Set when this decision could not be written, or was not attempted because an earlier write is wedged. */
   logStalled?: true;
   logSkipped?: true;
+  /** Post-compaction warm state, when this session had just compacted. */
+  postCompaction?: {
+    humanRecent: boolean;
+    refreshCount: number;
+    compactionAt?: string;
+    reason: string;
+  };
 }
 
 /**
@@ -327,6 +339,15 @@ function catalystStamp(ctx: ExtensionContext, warmApprovedAt: number | undefined
 let lastDecision: LoggedDecision | undefined;
 /** A summarisation in flight on this session, whoever asked for it. See `armDecision`. */
 let compacting = false;
+/**
+ * Post-compaction warm state, per session. Set by `session_compact`, cleared by `session_compact_failed` and by
+ * `session_shutdown`. A pending post-compaction warm means the session just compacted, its prefix is cold, and
+ * a person may return to it inside the window: the gate is then allowed to arm the warm, bounded to
+ * POST_COMPACTION_MAX_REFRESHES sends, for sessions that had a literal human interaction recently.
+ */
+let postCompactionPending = false;
+let postCompactionRefreshCount = 0;
+let postCompactionAt: number | undefined;
 
 export default function extension(pi: ExtensionAPI): void {
   /** When this session was last approved to warm, or `undefined`. Closure state, not module state: a warm decision
@@ -358,9 +379,23 @@ export default function extension(pi: ExtensionAPI): void {
   });
   pi.on("session_compact", () => {
     compacting = false;
+    // A completed compaction leaves a cold prefix and nobody mid-turn: the one window in which a bounded warm can
+    // pay. The count is per compaction, and resets here.
+    postCompactionPending = true;
+    postCompactionRefreshCount = 0;
+    postCompactionAt = Date.now();
   });
   pi.on("session_compact_failed", () => {
     compacting = false;
+    // A failed compaction leaves no new prefix, so no warm is owed.
+    postCompactionPending = false;
+    postCompactionRefreshCount = 0;
+    postCompactionAt = undefined;
+  });
+  pi.on("session_shutdown", () => {
+    postCompactionPending = false;
+    postCompactionRefreshCount = 0;
+    postCompactionAt = undefined;
   });
 
   pi.on("cache_warming_decision", async (event, ctx) => {
@@ -431,7 +466,46 @@ export default function extension(pi: ExtensionAPI): void {
     // session's. Either one being mid-turn is enough to veto, so a warm never lands on a box that is already
     // generating this session's request.
     const active = !ctx.isIdle() || event.continuationProbability >= 1;
-    const decision = armDecision(evidence.rows, rhythm, cfg, event.action, { compacting, catalyst, active });
+    // The post-compaction warm: a session that just compacted is quiet, its prefix is cold, and the person who
+    // asked for the compaction is the one who would pay the cold prefill on their next turn. The predictor is a
+    // literal human interaction, not a return-band guess, because the idle path by definition cannot see when
+    // anyone returns. Only a pending post-compaction warm is eligible; the cap is per compaction.
+    let postCompactionDecision: ReturnType<typeof postCompactionWarmDecision> | undefined;
+    if (postCompactionPending) {
+      let human;
+      try {
+        human = latestHumanActivity(branch);
+      } catch {
+        human = undefined;
+      }
+      postCompactionDecision = postCompactionWarmDecision(human, nowMs, postCompactionRefreshCount, cfg.postCompactionHumanWindowMs);
+    }
+    // A post-compaction session is governed by the post-compaction decision, not by the regular gate: the
+    // session just compacted, its prefix is cold, and the bounded warm is the one path that pays for it. The
+    // regular gate still runs - its evidence is already computed and its detail is what the log row records -
+    // and when the post-compaction decision is not warm, the action is overridden to stop. The cap is not a
+    // ceiling on the regular gate either: the post-compaction decision is the gate for this session.
+    const postCompactionGate = postCompactionDecision?.humanRecent === true
+      ? { humanRecent: true, refreshCount: postCompactionDecision.refreshCount }
+      : undefined;
+    const regular = armDecision(evidence.rows, rhythm, cfg, event.action, { compacting, catalyst, active, postCompaction: postCompactionGate });
+    let decision: ArmDecision;
+    if (postCompactionPending && postCompactionDecision?.action === "stop") {
+      decision = {
+        action: "stop",
+        reason: postCompactionDecision.reason,
+        detail: { ...regular.detail, gateVerdict: "stop", postCompaction: true },
+      };
+    } else {
+      decision = regular;
+      // A warm that was actually sent (arm mode) consumes the bounded refresh; an observe-mode "would have"
+      // warm spends nothing and must not move the count. The cap is per compaction and is enforced by the
+      // post-compaction decision itself, so the pending state is not cleared here: once a session is
+      // post-compaction, the post-compaction decision governs it.
+      if (decision.action === "warm" && cfg.mode === "arm" && postCompactionGate) {
+        postCompactionRefreshCount += 1;
+      }
+    }
     // Pi sends a warm it has just been approved for down the same provider path as a human turn, with nothing on
     // the request telling them apart. Say it here, where the approval is actually made, so the request can be
     // labelled at the header hook; a veto retracts the claim instead of leaving an older one standing.
@@ -463,6 +537,7 @@ export default function extension(pi: ExtensionAPI): void {
         ...(rhythm.sinceLastMs === undefined ? {} : { sinceLastMs: Math.round(rhythm.sinceLastMs / 100) * 100 }),
       },
       configProblems: cfg.problems,
+      ...(postCompactionDecision ? { postCompaction: { humanRecent: postCompactionDecision.humanRecent, refreshCount: postCompactionDecision.refreshCount, compactionAt: postCompactionAt !== undefined ? new Date(postCompactionAt).toISOString() : undefined, reason: postCompactionDecision.reason } } : {}),
     };
     lastDecision = record;
     await logDecision(ctx, record, cfg, nowMs);
@@ -494,6 +569,9 @@ export default function extension(pi: ExtensionAPI): void {
           `  evidence: ${last.evidence.evidenceCalls} calls, median recompute ${last.evidence.medianComputedTokens ?? "n/a"} tokens${saved === undefined ? "" : `, ~${saved}s of prefill a warm would have avoided`}`,
         );
         lines.push(`  rhythm: ${last.rhythm.arrivals} human arrivals in the window, ${last.rhythm.humanArrivalsPerHour}/h (a peer or scheduled turn is not counted here)${last.rhythm.medianGapMs === undefined ? "" : `, median gap ${Math.round(last.rhythm.medianGapMs / 1000)}s`}`);
+        if (last.postCompaction) {
+          lines.push(`  post-compaction warm: ${last.postCompaction.humanRecent ? `human interaction inside the window (${last.postCompaction.refreshCount} refresh(es) already sent)` : "not eligible"} - ${last.postCompaction.reason}`);
+        }
         if (last.evidenceSource.error) lines.push(`  evidence problem: ${last.evidenceSource.error}`);
       }
       lines.push(`decisions: ${join(ctx.cwd, LOG_FILE)}`);

@@ -28,9 +28,8 @@ import {
   latestRequestCatalyst,
   parseCallEvents,
   postCompactionWarmDecision,
+  POST_COMPACTION_HUMAN_WINDOW_MS,
   POST_COMPACTION_MAX_REFRESHES,
-  POST_COMPACTION_MAX_GAP_MS,
-  POST_COMPACTION_MIN_GAP_MS,
   rooterKey,
   sessionRhythm,
   type CallEvidence,
@@ -276,24 +275,37 @@ describe("sessionRhythm", () => {
 });
 
 describe("postCompactionWarmDecision", () => {
-  const human = { catalyst: "terminal" as const, basis: "terminal input" };
+  const human = (ageMs: number | undefined) => ({
+    atMs: ageMs === undefined ? undefined : NOW - ageMs,
+    catalyst: "terminal" as const,
+    basis: "terminal input",
+    newest: { catalyst: "terminal" as const, basis: "terminal input" },
+  });
 
-  it("arms only for a human return predicted after the TTL but before two refreshes", () => {
-    const decision = postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS + 60_000 }, human);
+  it("arms for a literal human interaction inside the window", () => {
+    const decision = postCompactionWarmDecision(human(5 * 60_000), NOW);
     expect(decision.action).toBe("warm");
     expect(decision.refreshCount).toBe(0);
+    expect(decision.humanRecent).toBe(true);
   });
 
-  it("stops inside the TTL, beyond the two-refresh ceiling, or without a human catalyst", () => {
-    expect(postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS }, human).action).toBe("stop");
-    expect(postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MAX_GAP_MS + 1 }, human).action).toBe("stop");
-    expect(postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS + 1 }, { catalyst: "peer", basis: "team room" }).action).toBe("stop");
+  it("stops for a human interaction older than the window, for an undated entry and for no human at all", () => {
+    expect(postCompactionWarmDecision(human(POST_COMPACTION_HUMAN_WINDOW_MS + 1), NOW).action).toBe("stop");
+    expect(postCompactionWarmDecision(human(undefined), NOW).action).toBe("stop");
+    expect(postCompactionWarmDecision(undefined, NOW).action).toBe("stop");
   });
 
-  it("hard-stops after two refreshes", () => {
-    const decision = postCompactionWarmDecision({ ...BUSY, medianGapMs: POST_COMPACTION_MIN_GAP_MS + 1 }, human, POST_COMPACTION_MAX_REFRESHES);
+  it("stops when the bounded refresh ceiling is reached", () => {
+    const decision = postCompactionWarmDecision(human(5 * 60_000), NOW, POST_COMPACTION_MAX_REFRESHES);
     expect(decision.action).toBe("stop");
     expect(decision.reason).toContain("cap reached");
+    // The human was recent; the cap is the reason for the stop, not the recency.
+    expect(decision.humanRecent).toBe(true);
+  });
+
+  it("honours a caller-supplied window instead of the default", () => {
+    const decision = postCompactionWarmDecision(human(2 * 60_000), NOW, 0, 60_000);
+    expect(decision.action).toBe("stop");
   });
 });
 
@@ -1039,6 +1051,168 @@ describe("cache-warm-policy extension", () => {
     await pi.commands.get("cache-warm")?.handler?.("", ctx.context);
     const notice = ctx.ui.notifications.at(-1)?.message ?? "";
     expect(notice).toContain("log problem: 1 write(s) failed (no write inside 2000ms) and 1 decision(s) were not written while a wedged write was outstanding");
+  });
+
+  describe("the post-compaction warm", () => {
+    // A compaction leaves a cold prefix and nobody mid-turn. The warm is bounded and owed to a person who was
+    // here recently, not to a session that merely compacted - the two are not the same thing.
+    it("arms for a session with a literal human interaction inside the window", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(8), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.45, status: 200 },
+            { ts: ago(3), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 44000, prompt_tokens_computed: 24000, cache_hit_rate: 0.42, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(10) });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [decision] = await pi.emit("cache_warming_decision", {
+        type: "cache_warming_decision",
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "warm",
+      }, ctx.context);
+      expect(decision).toEqual({ action: "warm" });
+
+      const records = await readLog();
+      expect(records[0]?.postCompaction?.humanRecent).toBe(true);
+      expect(records[0]?.postCompaction?.refreshCount).toBe(0);
+      expect(records[0]?.reason).toContain("post-compaction warm");
+      delete process.env.CACHE_WARM_MODE;
+    });
+
+    it("refuses when the human was active longer than the window", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(70), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.45, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(120) });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [decision] = await pi.emit("cache_warming_decision", {
+        type: "cache_warming_decision",
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "warm",
+      }, ctx.context);
+      expect(decision).toEqual({ action: "stop" });
+
+      const records = await readLog();
+      expect(records[0]?.postCompaction?.humanRecent).toBe(false);
+      delete process.env.CACHE_WARM_MODE;
+    });
+
+    it("refuses once the bounded refresh ceiling is reached", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(8), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.45, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(10) });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const event = {
+        type: "cache_warming_decision" as const,
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "warm" as const,
+      };
+      const [first] = await pi.emit("cache_warming_decision", event, ctx.context);
+      const [second] = await pi.emit("cache_warming_decision", event, ctx.context);
+      const [third] = await pi.emit("cache_warming_decision", event, ctx.context);
+      expect(first).toEqual({ action: "warm" });
+      expect(second).toEqual({ action: "warm" });
+      expect(third).toEqual({ action: "stop" });
+
+      const records = await readLog();
+      expect(records.map((record) => record.postCompaction?.refreshCount)).toEqual([0, 1, 2]);
+      expect(records[2]?.reason).toContain("cap reached");
+      delete process.env.CACHE_WARM_MODE;
+    });
+
+    it("relaxes the idle bar for a session that just compacted and went quiet", async () => {
+      // 30 minutes quiet, with the human's arrival inside the 60-minute window: the regular bar would veto on
+      // the silence alone, which is precisely the case a post-compaction warm exists for.
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(35), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.45, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(30) });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [decision] = await pi.emit("cache_warming_decision", {
+        type: "cache_warming_decision",
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "warm",
+      }, ctx.context);
+      expect(decision).toEqual({ action: "warm" });
+      expect((await readLog())[0]?.postCompaction?.humanRecent).toBe(true);
+      delete process.env.CACHE_WARM_MODE;
+    });
+
+    it("does not relax the compacting veto", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      stubFetch(() => ({
+        ok: true,
+        body: {
+          events: [
+            { ts: ago(8), kind: "gen", key: "h:01a1a9b1-7", backend: "sushi", prompt_tokens: 42000, prompt_tokens_computed: 20000, cache_hit_rate: 0.45, status: 200 },
+          ],
+        },
+      }));
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0", model: rooterModel, branch: humanBranch(10) });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      // A new summarisation starts: the warm must not land on a box already writing one.
+      await pi.emit("session_before_compact", { type: "session_before_compact" }, ctx.context);
+      const [decision] = await pi.emit("cache_warming_decision", {
+        type: "cache_warming_decision",
+        warmCost: 0.0041,
+        missCost: 0.0219,
+        continuationProbability: 0.15,
+        action: "warm",
+      }, ctx.context);
+      expect(decision).toEqual({ action: "stop" });
+      delete process.env.CACHE_WARM_MODE;
+    });
   });
 
   describe("the catalyst label stamped on the way out", () => {

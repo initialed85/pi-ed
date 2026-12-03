@@ -200,51 +200,74 @@ export interface WarmConfig {
   evidenceWindowMs: number;
   /** How long to wait for rooter before giving up on evidence and logging the decision anyway. */
   evidenceTimeoutMs: number;
+  /**
+   * How long after a compaction a warm is still owed a session: the session must have had a literal human
+   * interaction within this window. Matches the bar idle-compaction uses for the same question (a summarisation
+   * is only bought for a session a person opened a turn in within the last hour), so the compaction and the
+   * warm agree on what "recent" means. Configurable so the fleet can widen it without a code change.
+   */
+  postCompactionHumanWindowMs: number;
 }
 
 /**
- * A compacted prefix has already been written once. Re-prefilling immediately duplicates that write for
- * sessions whose next human turn arrives inside the cache TTL; repeatedly refreshing a session that stays away
- * is more expensive than simply writing it again. The measured useful band is therefore a bounded return window:
- * one or two refreshes (1,800–5,400 seconds), never an unbounded keep-alive loop.
+ * How long after a compaction a warm is still owed a session. A compacted prefix is cold, and the person who
+ * asked for the compaction is the one who pays that cold prefill on their next turn - unless a warm has already
+ * rewritten it. The predictor is not a return-band guess (the idle path fires because the session is quiet, so
+ * it cannot see when anyone returns); it is the one thing a transcript carries: a literal human interaction, and
+ * when it happened.
+ *
+ * One hour matches the bar `idle-compaction` already uses for the same question - a summarisation is only bought
+ * for a session a person has opened a turn in within the last hour - so the warm and the compaction agree on
+ * what "recent" means. It is longer than the cache TTL and shorter than the session's own lifetime, and it is a
+ * ceiling rather than a target: a warm sent for a session whose person has gone quiet for two hours buys nothing.
  */
-export const POST_COMPACTION_MIN_GAP_MS = 1_800_000;
-export const POST_COMPACTION_MAX_GAP_MS = 5_400_000;
+export const POST_COMPACTION_HUMAN_WINDOW_MS = 3_600_000;
 export const POST_COMPACTION_MAX_REFRESHES = 2;
 
 export interface PostCompactionWarmDecision {
   action: "warm" | "stop";
   reason: string;
   refreshCount: number;
+  /** Whether the session had a literal human interaction inside the window. Recorded on the log row. */
+  humanRecent: boolean;
 }
 
 /**
- * Decide whether a post-compaction prefix is in the narrow band where a bounded warm can pay.
- * This is deliberately pure: the extension supplies the actual provider request only through a request path that
- * preserves Pi's normal context/payload transforms and usage accounting. A direct ad-hoc stream is not safe.
+ * Decide whether a post-compaction prefix is worth a bounded warm, given the one predictor that matters: the
+ * session's most recent literal human interaction.
+ *
+ * Pure and synchronous: the extension supplies the provider request only through Pi's normal cache-warmer path
+ * (a direct ad-hoc stream is not safe), so this function is the gate, never the sender. It deliberately does not
+ * consult the return gap - the idle path by definition cannot see when anyone returns - and it does not consult
+ * the catalyst of the newest entry, which after a compaction is the compaction entry itself.
  */
 export function postCompactionWarmDecision(
-  rhythm: SessionRhythm,
-  catalyst: CatalystRead | undefined,
+  human: HumanActivity | undefined,
+  nowMs: number,
   refreshCount = 0,
+  windowMs = POST_COMPACTION_HUMAN_WINDOW_MS,
 ): PostCompactionWarmDecision {
+  const age = human?.atMs !== undefined ? Math.max(0, nowMs - human.atMs) : undefined;
+  const humanRecent = age !== undefined && age <= windowMs;
   if (refreshCount >= POST_COMPACTION_MAX_REFRESHES) {
-    return { action: "stop", reason: `post-compaction warm cap reached (${POST_COMPACTION_MAX_REFRESHES})`, refreshCount };
+    return { action: "stop", reason: `post-compaction warm cap reached (${POST_COMPACTION_MAX_REFRESHES})`, refreshCount, humanRecent };
   }
-  if (!isHumanCatalyst(catalyst?.catalyst)) {
-    return { action: "stop", reason: `post-compaction catalyst ${catalyst?.catalyst ?? "unknown"} is not human`, refreshCount };
+  if (!human) {
+    return { action: "stop", reason: "no literal human interaction on the branch", refreshCount, humanRecent: false };
   }
-  const gap = rhythm.medianGapMs;
-  if (gap === undefined) {
-    return { action: "stop", reason: "post-compaction return gap is unknown", refreshCount };
+  if (age === undefined) {
+    // An undated entry says a person was here but not when. Without a clock there is no honest answer to "recently".
+    return { action: "stop", reason: "the newest human entry carries no timestamp", refreshCount, humanRecent: false };
   }
-  if (gap <= POST_COMPACTION_MIN_GAP_MS) {
-    return { action: "stop", reason: `post-compaction median return gap ${Math.round(gap / 1000)}s is inside the cache TTL`, refreshCount };
+  if (age > windowMs) {
+    return { action: "stop", reason: `no literal human interaction in the last ${Math.round(windowMs / 60000)} min (newest was ${Math.round(age / 60000)} min ago)`, refreshCount, humanRecent: false };
   }
-  if (gap > POST_COMPACTION_MAX_GAP_MS) {
-    return { action: "stop", reason: `post-compaction median return gap ${Math.round(gap / 1000)}s exceeds the two-refresh ceiling`, refreshCount };
-  }
-  return { action: "warm", reason: `human return gap ${Math.round(gap / 1000)}s is within the bounded post-compaction band`, refreshCount };
+  return {
+    action: "warm",
+    reason: `literal human interaction ${Math.round(age / 60000)} min ago; bounded post-compaction warm (${refreshCount + 1}/${POST_COMPACTION_MAX_REFRESHES})`,
+    refreshCount,
+    humanRecent: true,
+  };
 }
 
 export const DEFAULT_WARM_CONFIG: WarmConfig = {
@@ -259,6 +282,7 @@ export const DEFAULT_WARM_CONFIG: WarmConfig = {
   evidenceCalls: 8,
   evidenceWindowMs: 60 * 60_000,
   evidenceTimeoutMs: 1500,
+  postCompactionHumanWindowMs: POST_COMPACTION_HUMAN_WINDOW_MS,
 };
 
 /** One generation rooter recorded for this session. */
@@ -463,6 +487,18 @@ export function latestRequestCatalyst(entries: RhythmEntry[]): CatalystRead {
   return best ? best.read : { catalyst: "unknown", basis: "no user or custom_message entry on the branch" };
 }
 
+/**
+ * The post-compaction state the gate was handed: the session had a literal human interaction inside the window
+ * and the bounded refresh this warm is allowed is not exhausted. When it is true, the two bars that do not fit the
+ * post-compaction case are relaxed: a warm that protects a cold prefix for a person who was here recently is the
+ * point of the extension, not a reason to stop one, and the newest entry on a quiet post-compaction branch is the
+ * compaction entry rather than the human's turn. Every other rule still applies.
+ */
+export interface PostCompactionGate {
+  humanRecent: boolean;
+  refreshCount: number;
+}
+
 export interface ArmDecision {
   action: "warm" | "stop";
   reason: string;
@@ -495,6 +531,8 @@ export interface ArmDecision {
     sinceLastMs?: number;
     /** In observe mode, what the gate would have said. `action` is what actually happened. */
     gateVerdict?: "warm" | "stop";
+    /** True when this decision is a post-compaction warm (bounded, human-gated). */
+    postCompaction?: boolean;
   };
 }
 
@@ -686,9 +724,13 @@ function gateDecision(
   rhythm: SessionRhythm,
   cfg: WarmConfig,
   piAction: "warm" | "stop",
-  session: { compacting: boolean; catalyst?: CatalystRead; active?: boolean },
+  session: { compacting: boolean; catalyst?: CatalystRead; active?: boolean; postCompaction?: PostCompactionGate },
 ): ArmDecision {
   const recent = evidence.slice(-cfg.evidenceCalls);
+  // The post-compaction warm is the same warm with two bars that do not fit it relaxed. It is deliberately not a
+  // bypass: the compacting, active, evidence, recompute-floor, human-arrivals-floor and cold-seconds bars all
+  // still apply, and the bounded refresh ceiling is enforced by the caller before this gate is reached.
+  const postCompaction = session.postCompaction?.humanRecent === true && session.postCompaction.refreshCount < POST_COMPACTION_MAX_REFRESHES;
   const detail: ArmDecision["detail"] = {
     mode: cfg.mode,
     compacting: session.compacting,
@@ -726,8 +768,9 @@ function gateDecision(
 
   // Checked before the recompute evidence, because it is the sharper of the two questions. A warm protects the
   // entry until the next call arrives; a session that has already been silent for longer than the interval a
-  // warm runs on has nothing left to protect.
-  if (rhythm.sinceLastMs !== undefined && rhythm.sinceLastMs > cfg.maxIdleMs) {
+  // warm runs on has nothing left to protect. A post-compaction warm is the one exception: the session is quiet
+  // *because* it just compacted, and the whole point is that a person may return to it inside the window.
+  if (!postCompaction && rhythm.sinceLastMs !== undefined && rhythm.sinceLastMs > cfg.maxIdleMs) {
     return stop(
       `${base}; nothing has arrived for ${Math.round(rhythm.sinceLastMs / 60000)}m, longer than the ${Math.round(cfg.maxIdleMs / 60000)}m a refresh would have to cover`,
     );
@@ -792,7 +835,7 @@ function gateDecision(
   // this is the one question evidence cannot answer - whether a person is the reason the prefix exists. It runs
   // after the evidence rules so that a vetoed decision still records what the evidence said, and so observe mode
   // can count how often this rule alone would have stopped a spend.
-  if (!isHumanCatalyst(detail.catalyst)) {
+  if (!postCompaction && !isHumanCatalyst(detail.catalyst)) {
     detail.catalystVetoed = true;
     const avoid = coldSec === undefined ? "" : ` (the other rules cleared, and a refresh would have avoided${costNote})`;
     return stop(
@@ -801,8 +844,8 @@ function gateDecision(
   }
   return {
     action: "warm",
-    reason: `${base}; median recompute ${Math.round(medians)} tokens over ${recent.length} calls, ${rhythm.humanArrivalsPerHour.toFixed(2)} human arrivals/h, catalyst ${detail.catalyst}${cold}`,
-    detail,
+    reason: `${base}; median recompute ${Math.round(medians)} tokens over ${recent.length} calls, ${rhythm.humanArrivalsPerHour.toFixed(2)} human arrivals/h, catalyst ${detail.catalyst}${cold}${postCompaction ? ", post-compaction warm" : ""}`,
+    detail: { ...detail, postCompaction: postCompaction || undefined },
   };
 }
 
@@ -816,7 +859,7 @@ export function armDecision(
   rhythm: SessionRhythm,
   cfg: WarmConfig,
   piAction: "warm" | "stop",
-  session: { compacting: boolean; catalyst?: CatalystRead; active?: boolean } = { compacting: false },
+  session: { compacting: boolean; catalyst?: CatalystRead; active?: boolean; postCompaction?: PostCompactionGate } = { compacting: false },
 ): ArmDecision {
   const gate = gateDecision(evidence, rhythm, cfg, piAction, session);
   if (cfg.mode === "arm") return gate;
