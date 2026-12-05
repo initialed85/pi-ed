@@ -396,6 +396,12 @@ export interface ContextOptions {
   branch?: any[];  apiKeyResult?: { ok: true; apiKey?: string; headers?: Record<string, unknown>; env?: Record<string, string> } | { ok: false; error?: string };
   completeResult?: any;
   completeError?: Error;
+  /** What `ctx.modelRegistry.streamSimple(...)` resolves its `result()` to. */
+  streamResult?: any;
+  /** When set, the returned stream rejects from `result()` - the shape of a provider request that failed. */
+  streamError?: Error;
+  /** What `ctx.sessionManager.buildSessionProjection()` returns as `messages`, oldest first. */
+  projectionMessages?: any[];
   /** When set, `ctx.reload()` records the attempt and throws this - the shape of a reload Pi refused. */
   reloadError?: string;
 }
@@ -415,6 +421,11 @@ export interface ContextRecord {
   ui: FakeUi;
   calls: RecordedCall[];
   completed: Array<{ payload: any; options: any }>;
+  /**
+   * What `ctx.modelRegistry.streamSimple()` was handed, in call order. Recorded separately from `completed`
+   * because a cache warm is a stream, not a request Pi's own decision path made.
+   */
+  streams: Array<{ context: any; options: any }>;
   /**
    * What `ctx.compact()` was asked for, in call order. The callbacks are recorded rather than run: Pi compacts
    * asynchronously and reports through `onComplete`/`onError`, so a test drives the outcome it wants to assert on.
@@ -437,6 +448,7 @@ export interface ContextRecord {
 export function createContext(options: ContextOptions = {}): ContextRecord {
   const calls: RecordedCall[] = [];
   const completed: Array<{ payload: any; options: any }> = [];
+  const streams: Array<{ context: any; options: any }> = [];
   const compacts: Array<{ options: any }> = [];
   const newSessionArgs: Array<{ options: any; setupCalls: unknown[] }> = [];
   const state = { reloads: 0, waitIdleCalls: 0 };
@@ -514,6 +526,17 @@ export function createContext(options: ContextOptions = {}): ContextRecord {
         track("sessionManager.buildContextEntries")([]);
         return fakeBuildContextEntries(options.branch ?? []);
       },
+      // Pi's compaction-aware transcript: the summary checkpoint and its retained tail as the model would see them.
+      // A warm that rebuilt the branch any other way would send a prefix nobody asks for, so what it reads is this.
+      buildSessionProjection: () => {
+        track("sessionManager.buildSessionProjection")([]);
+        return {
+          entries: [],
+          messages: options.projectionMessages ?? [],
+          thinkingLevel: "high",
+          model: null,
+        };
+      },
     },
     modelRegistry: {
       getApiKeyAndHeaders: async (model: any) => {
@@ -526,6 +549,25 @@ export function createContext(options: ContextOptions = {}): ContextRecord {
             env: { TEST_PROVIDER_KEY: "test-api-key" },
           }
         );
+      },
+      streamSimple: (model: any, context: any, opts: any) => {
+        track("modelRegistry.streamSimple")([model, context, opts]);
+        streams.push({ context, options: opts });
+        // Pi hands back a stream whose `result()` is the whole exchange. A warm only ever reads the result, so
+        // that is the whole double: a test can say what the refresh cost, whether it aborted, or that it threw.
+        return {
+          result: async () => {
+            if (options.streamError) throw options.streamError;
+            return (
+              options.streamResult ?? {
+                provider: "rooter",
+                model: "auto",
+                stopReason: "length",
+                usage: { input: 29000, cacheRead: 0, cacheWrite: 0, output: 1 },
+              }
+            );
+          },
+        };
       },
       complete: async (model: any, payload: any, opts: any) => {
         track("modelRegistry.complete")([model, payload, opts]);
@@ -578,6 +620,7 @@ export function createContext(options: ContextOptions = {}): ContextRecord {
     ui,
     calls,
     completed,
+    streams,
     compacts,
     newSessionArgs,
     state,

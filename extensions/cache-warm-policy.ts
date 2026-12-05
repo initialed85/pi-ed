@@ -56,8 +56,16 @@
  *     per-session estimates were not better than it. The rhythm here is logged next to that constant so
  *     the claim "busy sessions are the ones worth warming" is measured rather than assumed.
  *
- * `/cache-warm` shows the mode, the last decision and the rhythm it was judged from. Config lives in
- * `.pi/cache-warm.json` with `CACHE_WARM_*` overrides; decisions land in `.pi/cache-warm/log.jsonl`.
+ * One path in this file is not an answer to Pi, and it is the one case Pi cannot cover. A compaction leaves a cold
+ * prefix and, on the idle path, no request after it - so Pi's refresh timer never arms for the transcript that
+ * matters, and the first post-compaction call pays 0-7% cached. The post-compaction warm therefore sends its own
+ * one-token-capped refresh a settle-time after `session_compact`, bounded and gated on a literal human interaction,
+ * with the prefix rebuilt from Pi's own `buildSessionProjection` so it is the transcript the person's next turn will
+ * extend. See "The post-compaction warm" in the README.
+ *
+ * `/cache-warm` shows the mode, the last decision and the rhythm it was judged from, and the last post-compaction
+ * warm with what it cost. Config lives in `.pi/cache-warm.json` with `CACHE_WARM_*` overrides; decisions land in
+ * `.pi/cache-warm/log.jsonl`.
  */
 
 import { readFileSync } from "node:fs";
@@ -65,6 +73,12 @@ import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { convertToLlm } from "@earendil-works/pi-coding-agent";
+// The same two helpers Pi's own request path uses: `buildSessionProjection` is the compaction-aware transcript
+// (the summary checkpoint included), `convertToLlm` is the message conversion, and `normalizeContext` folds the
+// leading system message back on. A post-compaction warm that reconstructed the transcript any other way would
+// send a prefix nobody will ever ask for, which is a whole prefill spent for no cache entry.
+import { normalizeContext } from "@earendil-works/pi-ai";
 
 import {
   armDecision,
@@ -104,7 +118,7 @@ function readConfig(ctx: ExtensionContext): RuntimeConfig {
     if (raw) {
       const file = JSON.parse(raw) as Partial<WarmConfig>;
       if (file.mode === "observe" || file.mode === "arm") cfg.mode = file.mode;
-      for (const key of ["minRecomputeTokens", "minArrivalsPerHour", "minSavedSeconds", "vetoCacheHitRate", "maxIdleMs", "evidenceCalls", "evidenceWindowMs", "evidenceTimeoutMs", "logTimeoutMs", "logRetryMs", "postCompactionHumanWindowMs"] as const) {
+      for (const key of ["minRecomputeTokens", "minArrivalsPerHour", "minSavedSeconds", "vetoCacheHitRate", "maxIdleMs", "evidenceCalls", "evidenceWindowMs", "evidenceTimeoutMs", "logTimeoutMs", "logRetryMs", "postCompactionHumanWindowMs", "postCompactionWarmDelayMs", "postCompactionWarmTimeoutMs", "postCompactionWarmIdleWaitMs"] as const) {
         const value = file[key];
         if (typeof value === "number" && Number.isFinite(value) && value > 0) cfg[key] = value;
         else if (value !== undefined) cfg.problems.push(`${key} ignored (not a positive number)`);
@@ -153,7 +167,24 @@ function readConfig(ctx: ExtensionContext): RuntimeConfig {
   envNumber("CACHE_WARM_POST_COMPACTION_HUMAN_WINDOW_MS", (value) => {
     cfg.postCompactionHumanWindowMs = value;
   });
+  envNumber("CACHE_WARM_POST_COMPACTION_DELAY_MS", (value) => {
+    cfg.postCompactionWarmDelayMs = value;
+  });
+  envNumber("CACHE_WARM_POST_COMPACTION_TIMEOUT_MS", (value) => {
+    cfg.postCompactionWarmTimeoutMs = value;
+  });
+  envNumber("CACHE_WARM_POST_COMPACTION_IDLE_WAIT_MS", (value) => {
+    cfg.postCompactionWarmIdleWaitMs = value;
+  });
   return cfg;
+}
+
+/** Await a real timer, not a poll of one. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
 }
 
 /** Same derivation idle-compaction's pre-flight uses: rooter's front door is the provider base minus /v1. */
@@ -209,7 +240,13 @@ async function readEvidence(ctx: ExtensionContext, cfg: RuntimeConfig, nowMs: nu
   }
 }
 
-interface LoggedDecision {
+/** What every row in the decision log has to carry for the writer, and nothing else. */
+interface LoggableRecord {
+  logStalled?: true;
+  logSkipped?: true;
+}
+
+interface LoggedDecision extends LoggableRecord {
   at: string;
   session: string;
   rooterKey: string;
@@ -263,7 +300,7 @@ interface LoggedDecision {
  */
 const logState = { broken: false, failures: 0, stalls: 0, skipped: 0, blockedUntilMs: 0, lastError: "" };
 
-async function logDecision(ctx: ExtensionContext, record: LoggedDecision, cfg: RuntimeConfig, nowMs: number): Promise<void> {
+async function logDecision(ctx: ExtensionContext, record: LoggableRecord, cfg: RuntimeConfig, nowMs: number): Promise<void> {
   if (nowMs < logState.blockedUntilMs) {
     logState.skipped += 1;
     record.logSkipped = true;
@@ -340,14 +377,20 @@ let lastDecision: LoggedDecision | undefined;
 /** A summarisation in flight on this session, whoever asked for it. See `armDecision`. */
 let compacting = false;
 /**
- * Post-compaction warm state, per session. Set by `session_compact`, cleared by `session_compact_failed` and by
- * `session_shutdown`. A pending post-compaction warm means the session just compacted, its prefix is cold, and
- * a person may return to it inside the window: the gate is then allowed to arm the warm, bounded to
- * POST_COMPACTION_MAX_REFRESHES sends, for sessions that had a literal human interaction recently.
+ * Post-compaction warm state, per session.
+ *
+ * Set by `session_compact`, cleared by `session_compact_failed` and by `session_shutdown`. `compactionAt` surviving
+ * means the session is still post-compaction (the idle gate below reads that too); the timer is one warm per
+ * compaction, and the count is what bounds a session that stays away from becoming a keep-alive loop.
  */
-let postCompactionPending = false;
-let postCompactionRefreshCount = 0;
-let postCompactionAt: number | undefined;
+interface PostCompactionState {
+  compactionAt: number;
+  refreshCount: number;
+  timer?: ReturnType<typeof setTimeout>;
+  controller?: AbortController;
+  inFlight: boolean;
+}
+let postCompaction: PostCompactionState | undefined;
 
 export default function extension(pi: ExtensionAPI): void {
   /** When this session was last approved to warm, or `undefined`. Closure state, not module state: a warm decision
@@ -372,30 +415,33 @@ export default function extension(pi: ExtensionAPI): void {
     // A real turn is starting. Whatever warm this session was approved for has either gone out or been overtaken,
     // and a stale approval must not label a human request as a refresh.
     warmApprovedAt = undefined;
+    // A real turn also answers the post-compaction question by itself: the request that is starting re-sends the
+    // compacted prefix, so a warm waiting behind this turn would be a second full prefill of the same tokens on the
+    // same box, and the person would feel it. Drop the pending timer rather than race them; the state survives,
+    // because the session is still post-compaction for the idle gate.
+    cancelPostCompactionTimer();
   });
 
   pi.on("session_before_compact", () => {
     compacting = true;
   });
-  pi.on("session_compact", () => {
+  pi.on("session_compact", (_event, ctx) => {
     compacting = false;
-    // A completed compaction leaves a cold prefix and nobody mid-turn: the one window in which a bounded warm can
-    // pay. The count is per compaction, and resets here.
-    postCompactionPending = true;
-    postCompactionRefreshCount = 0;
-    postCompactionAt = Date.now();
+    // A completed compaction leaves a cold prefix and nobody mid-turn, and it is the *only* moment a warm can land
+    // before the person's next turn: Pi's own refresh timer fires from the request that opened a run, and after an
+    // idle compaction there is no such request until the person comes back - which is the call the warm exists to
+    // pay for. So this extension sends it, on a short settle timer, bounded to `POST_COMPACTION_MAX_REFRESHES`.
+    armPostCompactionWarm(ctx);
   });
   pi.on("session_compact_failed", () => {
     compacting = false;
     // A failed compaction leaves no new prefix, so no warm is owed.
-    postCompactionPending = false;
-    postCompactionRefreshCount = 0;
-    postCompactionAt = undefined;
+    clearPostCompaction();
   });
   pi.on("session_shutdown", () => {
-    postCompactionPending = false;
-    postCompactionRefreshCount = 0;
-    postCompactionAt = undefined;
+    // A session that is going away owes nobody a refresh, and a timer outliving it would be a request for a prefix
+    // no one can come back to.
+    clearPostCompaction();
   });
 
   pi.on("cache_warming_decision", async (event, ctx) => {
@@ -446,6 +492,233 @@ export default function extension(pi: ExtensionAPI): void {
     }
   }
 
+  /**
+   * A row for the post-compaction warm. Deliberately not a `LoggedDecision`: Pi never asked this question, so there is
+   * no `actionFromPi`, no warm/miss cost and no continuation probability to record. What it says instead is what the
+   * gate decided, what the request actually cost, and how long after the compaction it went out - the three things
+   * that decide whether this feature earns its keep.
+   */
+  interface PostCompactionWarmRecord extends LoggableRecord {
+    at: string;
+    kind: "post-compaction-warm";
+    session: string;
+    rooterKey: string;
+    mode: WarmConfig["mode"];
+    compactionAt: string;
+    /** How long after the compaction the decision was taken. */
+    ageMs: number;
+    humanRecent: boolean;
+    humanAgeMs?: number;
+    /** The kind of interaction that made this session owed a warm, or `unknown` when there was none. */
+    catalyst: Catalyst;
+    catalystBasis: string;
+    refreshCount: number;
+    action: "warm" | "stop";
+    gateVerdict: "warm" | "stop";
+    /** Whether a request left the pod. Observe mode answers no and logs the verdict it would have acted on. */
+    sent: boolean;
+    reason: string;
+    /** Wall time of the refresh, when one was sent. */
+    ms?: number;
+    stopReason?: string;
+    usage?: { input: number; cacheRead: number; cacheWrite: number; output: number };
+    error?: string;
+    configProblems: string[];
+  }
+
+  /** The last post-compaction warm this process decided, for `/cache-warm`. */
+  let lastPostCompaction: PostCompactionWarmRecord | undefined;
+
+  function cancelPostCompactionTimer(): void {
+    const state = postCompaction;
+    if (!state?.timer) return;
+    clearTimeout(state.timer);
+    state.timer = undefined;
+  }
+
+  function clearPostCompaction(): void {
+    const state = postCompaction;
+    cancelPostCompactionTimer();
+    state?.controller?.abort();
+    postCompaction = undefined;
+  }
+
+  /**
+   * A compaction just completed: wait the settle time, then try one bounded warm.
+   *
+   * One timer per compaction, so a session that compacts twice is judged twice rather than queued twice, and the
+   * count resets here because the cap is per compaction (a fresh prefix, a fresh budget).
+   */
+  function armPostCompactionWarm(ctx: ExtensionContext): void {
+    cancelPostCompactionTimer();
+    const state: PostCompactionState = { compactionAt: Date.now(), refreshCount: 0, inFlight: false };
+    postCompaction = state;
+    // The config is read here rather than inside the timer so a bad `.pi/cache-warm.json` is reported on the row
+    // that the same file decided.
+    let cfg: RuntimeConfig;
+    try {
+      cfg = readConfig(ctx);
+    } catch {
+      cfg = { ...DEFAULT_WARM_CONFIG, problems: ["config unreadable"] };
+    }
+    const timer = setTimeout(() => {
+      void runPostCompactionWarm(ctx, state);
+    }, cfg.postCompactionWarmDelayMs);
+    // A warm must never be the reason a process stays alive: a shut-down session owes nobody a refresh.
+    timer.unref?.();
+    state.timer = timer;
+  }
+
+  /**
+   * Send the post-compaction warm, or say why not.
+   *
+   * This is the one place in the package that issues a provider request of its own. It exists because Pi's refresh
+   * timer cannot cover this case: it arms from the request that opened an agent run, and an idle compaction has no
+   * such request after it - so the first post-compaction call is the *first* call, and it pays 0-7% cached. The
+   * transcript is rebuilt with Pi's own helpers (`buildSessionProjection` + `convertToLlm` + `normalizeContext`),
+   * which is what makes the prefix the same one the person's next turn will extend; `X-Turn-Catalyst: warm` says on
+   * the wire what this request is, exactly as the approved-refresh path does.
+   */
+  async function runPostCompactionWarm(ctx: ExtensionContext, state: PostCompactionState): Promise<void> {
+    if (postCompaction !== state) return;
+    state.timer = undefined;
+    const nowMs = Date.now();
+    const cfg = readConfig(ctx);
+    let branch: RhythmEntry[] = [];
+    try {
+      branch = ctx.sessionManager.getBranch() as unknown as RhythmEntry[];
+    } catch {
+      branch = [];
+    }
+    let human: ReturnType<typeof latestHumanActivity>;
+    try {
+      human = latestHumanActivity(branch);
+    } catch {
+      human = undefined;
+    }
+    const decision = postCompactionWarmDecision(human, nowMs, state.refreshCount, cfg.postCompactionHumanWindowMs);
+    const record: PostCompactionWarmRecord = {
+      at: new Date(nowMs).toISOString(),
+      kind: "post-compaction-warm",
+      session: ctx.sessionManager.getSessionName?.() || ctx.sessionManager.getSessionId(),
+      rooterKey: rooterKey(ctx.sessionManager.getSessionId()),
+      mode: cfg.mode,
+      compactionAt: new Date(state.compactionAt).toISOString(),
+      ageMs: nowMs - state.compactionAt,
+      humanRecent: decision.humanRecent,
+      ...(human?.atMs === undefined ? {} : { humanAgeMs: Math.max(0, nowMs - human.atMs) }),
+      catalyst: human?.catalyst ?? "unknown",
+      catalystBasis: human?.basis ?? "no literal human interaction on the branch",
+      refreshCount: decision.refreshCount,
+      action: decision.action,
+      gateVerdict: decision.action,
+      sent: false,
+      reason: decision.reason,
+      configProblems: cfg.problems,
+    };
+
+    if (decision.action !== "warm") {
+      lastPostCompaction = record;
+      await logDecision(ctx, record, cfg, nowMs);
+      return;
+    }
+    if (cfg.mode !== "arm") {
+      // Observe: the point of shipping dark is to see what a spend would have bought, without buying it.
+      record.reason = `${decision.reason}; observe mode sends nothing`;
+      lastPostCompaction = record;
+      await logDecision(ctx, record, cfg, nowMs);
+      return;
+    }
+    // A run that compacted mid-flight has already re-issued the request it compacted for, and that request writes
+    // the cache itself; warming beside it would be a second prefill of the same tokens on the same box, in front of
+    // whoever is waiting. Give the session its grace period to settle and refuse if it is still working.
+    const idleBy = Date.now() + cfg.postCompactionWarmIdleWaitMs;
+    while (!ctx.isIdle() && Date.now() < idleBy) {
+      if (postCompaction !== state) return;
+      await sleep(250);
+    }
+    if (!ctx.isIdle()) {
+      record.reason = `${decision.reason}; the session is mid-run, and the request Pi re-issued for this compaction re-sends the prefix itself`;
+      lastPostCompaction = record;
+      await logDecision(ctx, record, cfg, Date.now());
+      return;
+    }
+    const model = ctx.model as (Record<string, unknown> & { provider?: string; id?: string; promptCache?: { short?: number } }) | undefined;
+    if (!model || !model.provider || !model.id) {
+      record.reason = `${decision.reason}; no model selected, so there is no prefix to warm`;
+      lastPostCompaction = record;
+      await logDecision(ctx, record, cfg, nowMs);
+      return;
+    }
+    // Pi's own rule: a model that declares no prompt cache lifetime has no entry for a warm to refresh.
+    if (typeof model.promptCache?.short !== "number" || model.promptCache.short <= 0) {
+      record.reason = `${decision.reason}; ${model.provider}/${model.id} declares no prompt-cache lifetime`;
+      lastPostCompaction = record;
+      await logDecision(ctx, record, cfg, nowMs);
+      return;
+    }
+
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    state.controller = controller;
+    state.inFlight = true;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const projection = ctx.sessionManager.buildSessionProjection();
+      const messages = await convertToLlm(projection.messages as never);
+      const context = normalizeContext({ messages: messages as never });
+      timeout = setTimeout(() => controller.abort(), cfg.postCompactionWarmTimeoutMs);
+      timeout.unref?.();
+      // Thinking level on or off is part of the cached prefix on the templates these boxes run, so it is copied from
+      // the session rather than defaulted: a warm sent with the wrong one refreshes a prefix nobody will ask for.
+      const level = ctx.thinkingLevel;
+      const stream = ctx.modelRegistry.streamSimple(model as never, context as never, {
+        maxTokens: 1,
+        cacheRetention: "short",
+        // Not in this package's pinned Pi types (1.5.0) but honoured by the runtime: a replay must not replace the
+        // real conversation's provider-side state.
+        ...{ disableContinuation: true },
+        signal: controller.signal,
+        headers: { [HEADER_CATALYST]: "warm" },
+        ...(level === undefined || level === "off" ? {} : { reasoning: level as never }),
+      } as never);
+      const message = await stream.result();
+      const usage = (message as unknown as { usage?: Record<string, number> }).usage;
+      record.sent = true;
+      record.ms = Date.now() - startedAt;
+      record.stopReason = (message as { stopReason?: string }).stopReason;
+      const failure = (message as { errorMessage?: string }).errorMessage;
+      if (failure) record.error = failure;
+      if (usage) {
+        record.usage = {
+          input: Number(usage.input ?? 0),
+          cacheRead: Number(usage.cacheRead ?? 0),
+          cacheWrite: Number(usage.cacheWrite ?? 0),
+          output: Number(usage.output ?? 0),
+        };
+      }
+      if (record.stopReason === "error" || record.stopReason === "aborted") {
+        record.reason = `${decision.reason}; the refresh ${record.stopReason === "aborted" ? "was aborted" : "failed"}`;
+      } else {
+        // Only a warm that actually went out spends one of the bounded refreshes.
+        state.refreshCount += 1;
+        record.reason = `${decision.reason}; warm sent`;
+        record.refreshCount = state.refreshCount;
+      }
+    } catch (error) {
+      record.sent = true;
+      record.ms = Date.now() - startedAt;
+      record.error = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      record.reason = `${decision.reason}; the refresh threw`;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      state.controller = undefined;
+      state.inFlight = false;
+    }
+    lastPostCompaction = record;
+    await logDecision(ctx, record, cfg, nowMs);
+  }
+
   async function decideWarming(event: CacheWarmingDecisionEvent, ctx: ExtensionContext): Promise<CacheWarmingDecisionEventResult> {
     const nowMs = Date.now();
     const cfg = readConfig(ctx);
@@ -469,16 +742,19 @@ export default function extension(pi: ExtensionAPI): void {
     // The post-compaction warm: a session that just compacted is quiet, its prefix is cold, and the person who
     // asked for the compaction is the one who would pay the cold prefill on their next turn. The predictor is a
     // literal human interaction, not a return-band guess, because the idle path by definition cannot see when
-    // anyone returns. Only a pending post-compaction warm is eligible; the cap is per compaction.
+    // anyone returns. Only a session whose last compaction is still on record is eligible; the cap is per
+    // compaction. This is the *second* chance for the case: the extension already sent its own warm right after the
+    // compaction, and this path is what keeps the prefix resident afterwards, while the cap holds.
+    const postCompactionState = postCompaction;
     let postCompactionDecision: ReturnType<typeof postCompactionWarmDecision> | undefined;
-    if (postCompactionPending) {
+    if (postCompactionState !== undefined) {
       let human;
       try {
         human = latestHumanActivity(branch);
       } catch {
         human = undefined;
       }
-      postCompactionDecision = postCompactionWarmDecision(human, nowMs, postCompactionRefreshCount, cfg.postCompactionHumanWindowMs);
+      postCompactionDecision = postCompactionWarmDecision(human, nowMs, postCompactionState.refreshCount, cfg.postCompactionHumanWindowMs);
     }
     // A post-compaction session is governed by the post-compaction decision, not by the regular gate: the
     // session just compacted, its prefix is cold, and the bounded warm is the one path that pays for it. The
@@ -490,7 +766,7 @@ export default function extension(pi: ExtensionAPI): void {
       : undefined;
     const regular = armDecision(evidence.rows, rhythm, cfg, event.action, { compacting, catalyst, active, postCompaction: postCompactionGate });
     let decision: ArmDecision;
-    if (postCompactionPending && postCompactionDecision?.action === "stop") {
+    if (postCompactionState !== undefined && postCompactionDecision?.action === "stop") {
       decision = {
         action: "stop",
         reason: postCompactionDecision.reason,
@@ -502,8 +778,8 @@ export default function extension(pi: ExtensionAPI): void {
       // warm spends nothing and must not move the count. The cap is per compaction and is enforced by the
       // post-compaction decision itself, so the pending state is not cleared here: once a session is
       // post-compaction, the post-compaction decision governs it.
-      if (decision.action === "warm" && cfg.mode === "arm" && postCompactionGate) {
-        postCompactionRefreshCount += 1;
+      if (decision.action === "warm" && cfg.mode === "arm" && postCompactionGate && postCompaction) {
+        postCompaction.refreshCount += 1;
       }
     }
     // Pi sends a warm it has just been approved for down the same provider path as a human turn, with nothing on
@@ -537,7 +813,7 @@ export default function extension(pi: ExtensionAPI): void {
         ...(rhythm.sinceLastMs === undefined ? {} : { sinceLastMs: Math.round(rhythm.sinceLastMs / 100) * 100 }),
       },
       configProblems: cfg.problems,
-      ...(postCompactionDecision ? { postCompaction: { humanRecent: postCompactionDecision.humanRecent, refreshCount: postCompactionDecision.refreshCount, compactionAt: postCompactionAt !== undefined ? new Date(postCompactionAt).toISOString() : undefined, reason: postCompactionDecision.reason } } : {}),
+      ...(postCompactionDecision ? { postCompaction: { humanRecent: postCompactionDecision.humanRecent, refreshCount: postCompactionDecision.refreshCount, compactionAt: postCompactionState !== undefined ? new Date(postCompactionState.compactionAt).toISOString() : undefined, reason: postCompactionDecision.reason } } : {}),
     };
     lastDecision = record;
     await logDecision(ctx, record, cfg, nowMs);
@@ -575,6 +851,20 @@ export default function extension(pi: ExtensionAPI): void {
         if (last.evidenceSource.error) lines.push(`  evidence problem: ${last.evidenceSource.error}`);
       }
       lines.push(`decisions: ${join(ctx.cwd, LOG_FILE)}`);
+      const warm = lastPostCompaction;
+      if (warm) {
+        // The post-compaction warm is its own path, with its own sender, so it gets its own line rather than being
+        // folded into a Pi decision that never asked this question.
+        lines.push(
+          `last post-compaction warm ${warm.at}: ${warm.action === "warm" ? (warm.sent ? "sent" : `would have sent (${warm.mode})`) : "refused"} - ${warm.reason}`,
+        );
+        if (warm.sent && warm.usage) {
+          const cached = warm.usage.input + warm.usage.cacheRead > 0 ? Math.round((100 * warm.usage.cacheRead) / (warm.usage.input + warm.usage.cacheRead)) : 0;
+          lines.push(
+            `  ${warm.ms ?? "?"}ms, ${warm.usage.input} input / ${cached}% cached before it, ${warm.usage.output} output, stop ${warm.stopReason ?? "?"}${warm.error ? `, error ${warm.error}` : ""}`,
+          );
+        }
+      }
       if (logState.broken || logState.skipped > 0) {
         lines.push(
           `log problem: ${logState.failures + logState.stalls} write(s) failed (${logState.lastError || "no detail"}) and ${logState.skipped} decision(s) were not written while a wedged write was outstanding; the decisions still ran and still answered Pi — the log is what is missing`,

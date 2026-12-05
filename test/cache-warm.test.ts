@@ -451,6 +451,10 @@ describe("cache-warm-policy extension", () => {
     for (const key of Object.keys(process.env)) {
       if (key.startsWith("CACHE_WARM_")) delete process.env[key];
     }
+    // The post-compaction warm arms a real settle timer (1.5s by default). Left at its default it would fire in the
+    // middle of whichever test happened to be running, writing a row nobody asserted on: park it out of reach here,
+    // and let the tests that are about the sender set a 1ms delay and wait for it.
+    process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "600000";
     stubFetch(() => ({ ok: true, status: 200, body: { events: [] } }));
   });
 
@@ -482,7 +486,16 @@ describe("cache-warm-policy extension", () => {
     return text.trim().split("\n").map((line) => JSON.parse(line));
   }
 
-  const rooterModel = { provider: "rooter", id: "auto", baseUrl: "https://rooter.dev.initialed85.cc/v1", apiKey: "sk-test" };
+  // `promptCache` is the fleet catalogue's own declaration (`rooter/auto`, models.json). It is here because the
+  // post-compaction warm refuses a model that declares no cache lifetime, and every other test should be able to
+  // reach that path without inventing a model.
+  const rooterModel = {
+    provider: "rooter",
+    id: "auto",
+    baseUrl: "https://rooter.dev.initialed85.cc/v1",
+    apiKey: "sk-test",
+    promptCache: { short: 1800 },
+  };
 
   // Rooter rows and branch entries are stamped relative to the real clock: the extension judges evidence
   // against Date.now(), and absolute timestamps would age out of its window whenever the suite runs later
@@ -1212,6 +1225,206 @@ describe("cache-warm-policy extension", () => {
       }, ctx.context);
       expect(decision).toEqual({ action: "stop" });
       delete process.env.CACHE_WARM_MODE;
+    });
+  });
+
+
+  describe("the post-compaction warm's own sender", () => {
+    // Pi's refresh timer cannot cover the case the post-compaction warm exists for: it arms from the request that
+    // opened an agent run, and an idle compaction has none after it, so the first post-compaction call is the first
+    // call and it pays 0-7% cached. The extension therefore sends the refresh itself, immediately after the
+    // compaction, with the transcript rebuilt by Pi's own projection helpers so the prefix is the one the person's
+    // next turn will extend. These tests pin the mechanism, the gate and the two ways it must not spend.
+
+    const projection = [
+      { role: "system", content: "", sections: { preamble: "you are pi" }, toolsAdded: [{ name: "read" }], timestamp: 0 },
+      { role: "user", content: [{ type: "text", text: "## Goal\nsummarised" }], timestamp: 1 },
+    ];
+
+    /** Wait for the settle timer to fire and the row it writes to land. The sender is fire-and-forget by design. */
+    async function rowAfterSend(count = 1): Promise<any[]> {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        try {
+          const rows = await readLog();
+          if (rows.length >= count) return rows;
+        } catch {
+          // no log yet
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`expected ${count} log row(s) and got none`);
+    }
+
+    it("sends its own one-token refresh against the projection, right after the compaction", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "1";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({
+        cwd,
+        sessionId: "01a1a9b1-795c-7190-862e-cde05ddd7bc0",
+        model: rooterModel,
+        branch: humanBranch(10),
+        projectionMessages: projection,
+      });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [record] = await rowAfterSend();
+
+      // The request: a refresh, not a turn. One output token, short retention, no provider-side continuation state,
+      // and the label rooter asked for - a warm that does not say it is a warm is indistinguishable on the wire.
+      expect(ctx.streams).toHaveLength(1);
+      const sent = ctx.streams[0];
+      expect(sent.options.maxTokens).toBe(1);
+      expect(sent.options.cacheRetention).toBe("short");
+      expect(sent.options.disableContinuation).toBe(true);
+      expect(sent.options.headers["X-Turn-Catalyst"]).toBe("warm");
+      // The prefix: built from the compaction-aware projection, not from the raw branch, so it is the transcript the
+      // next real request will extend.
+      expect(sent.context.messages[1]).toMatchObject({ role: "user" });
+
+      expect(record.kind).toBe("post-compaction-warm");
+      expect(record.mode).toBe("arm");
+      expect(record.action).toBe("warm");
+      expect(record.gateVerdict).toBe("warm");
+      expect(record.sent).toBe(true);
+      expect(record.humanRecent).toBe(true);
+      expect(record.catalyst).toBe("terminal");
+      expect(record.usage).toMatchObject({ input: 29000, output: 1 });
+      expect(record.refreshCount).toBe(1);
+      expect(record.reason).toContain("warm sent");
+
+      delete process.env.CACHE_WARM_MODE;
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
+    });
+
+    it("spends nothing in observe mode but records the verdict it would have acted on", async () => {
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "1";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c", model: rooterModel, branch: humanBranch(10), projectionMessages: projection });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [record] = await rowAfterSend();
+
+      // Nothing left the pod. This is the whole reason observe is the shipped default: the verdict is free.
+      expect(ctx.streams).toHaveLength(0);
+      expect(record.mode).toBe("observe");
+      expect(record.gateVerdict).toBe("warm");
+      expect(record.action).toBe("warm");
+      expect(record.sent).toBe(false);
+      expect(record.reason).toContain("observe mode sends nothing");
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
+    });
+
+    it("refuses a session whose newest human interaction is older than the window", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "1";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      // Two hours: a compaction happened and then nobody came back, so there is no next turn to make warm. This is
+      // the peer-driven and scheduled session, which is exactly the spend this gate exists to refuse.
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c", model: rooterModel, branch: humanBranch(120), projectionMessages: projection });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [record] = await rowAfterSend();
+
+      expect(ctx.streams).toHaveLength(0);
+      expect(record.action).toBe("stop");
+      expect(record.sent).toBe(false);
+      expect(record.humanRecent).toBe(false);
+      expect(record.reason).toContain("no literal human interaction in the last 60 min");
+      delete process.env.CACHE_WARM_MODE;
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
+    });
+
+    it("cancels the queued warm when a real turn starts first", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "60";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c", model: rooterModel, branch: humanBranch(2), projectionMessages: projection });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      // The person typed: the request that is starting re-sends the compacted prefix itself, so a queued warm would
+      // be a second full prefill of the same tokens on the same box, in front of the person waiting for it.
+      await pi.emit("agent_start", { type: "agent_start" }, ctx.context);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      expect(ctx.streams).toHaveLength(0);
+      await expect(readLog()).rejects.toThrow();
+      delete process.env.CACHE_WARM_MODE;
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
+    });
+
+    it("refuses a model that declares no prompt-cache lifetime", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "1";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({
+        cwd,
+        sessionId: "01a1a9b1-795c",
+        // No `promptCache`: Pi's own rule says there is no entry for a warm to refresh, so there is nothing to send.
+        model: { provider: "rooter", id: "auto", baseUrl: "https://rooter.dev.initialed85.cc/v1" },
+        branch: humanBranch(5),
+        projectionMessages: projection,
+      });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [record] = await rowAfterSend();
+
+      expect(ctx.streams).toHaveLength(0);
+      expect(record.action).toBe("warm");
+      expect(record.sent).toBe(false);
+      expect(record.reason).toContain("declares no prompt-cache lifetime");
+      delete process.env.CACHE_WARM_MODE;
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
+    });
+
+    it("refuses while the session is mid-run, because that request re-sends the prefix itself", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "1";
+      process.env.CACHE_WARM_POST_COMPACTION_IDLE_WAIT_MS = "1";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      // A `pi:threshold` compaction: Pi compacts inside `prepareNextTurn`, mid-run, and then re-issues the request it
+      // compacted for. That request writes the cache itself, so warming beside it is a second prefill of the same
+      // tokens on the same box, in front of the person waiting on the first one.
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c", model: rooterModel, branch: humanBranch(3), projectionMessages: projection, idle: false });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      const [record] = await rowAfterSend();
+
+      expect(ctx.streams).toHaveLength(0);
+      expect(record.sent).toBe(false);
+      expect(record.reason).toContain("the session is mid-run");
+      delete process.env.CACHE_WARM_MODE;
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
+      delete process.env.CACHE_WARM_POST_COMPACTION_IDLE_WAIT_MS;
+    });
+
+    it("drops the queued warm when the compaction is reported failed", async () => {
+      process.env.CACHE_WARM_MODE = "arm";
+      process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS = "60";
+      const mod = await load();
+      const pi = createFakePi();
+      mod.default(pi as any);
+      const ctx = createContext({ cwd, sessionId: "01a1a9b1-795c", model: rooterModel, branch: humanBranch(2), projectionMessages: projection });
+
+      await pi.emit("session_compact", { type: "session_compact" }, ctx.context);
+      await pi.emit("session_compact_failed", { type: "session_compact_failed" }, ctx.context);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      expect(ctx.streams).toHaveLength(0);
+      delete process.env.CACHE_WARM_MODE;
+      delete process.env.CACHE_WARM_POST_COMPACTION_DELAY_MS;
     });
   });
 

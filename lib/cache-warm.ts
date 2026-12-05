@@ -207,6 +207,35 @@ export interface WarmConfig {
    * warm agree on what "recent" means. Configurable so the fleet can widen it without a code change.
    */
   postCompactionHumanWindowMs: number;
+  /**
+   * How long to wait after `session_compact` before sending the post-compaction warm, in ms.
+   *
+   * The warm exists to land *between* the compaction and the person's next turn, and Pi's own refresh timer cannot
+   * do that: it fires `min(short x 0.9, short - 10s)` after the request that opened the run, so at a 1800-second
+   * catalogue it asks 27 minutes later, by which time the entry it would refresh has usually died. This extension
+   * therefore sends the post-compaction warm itself, and this number is the settle time: long enough that a
+   * compaction that was going to be immediately followed by a real request (the `pi:threshold` path, where Pi
+   * re-issues the request it compacted for) has done so and `agent_start` has cancelled us, short enough that the
+   * person coming back a minute later still finds the new prefix resident.
+   */
+  postCompactionWarmDelayMs: number;
+  /**
+   * How long the post-compaction warm request may run before it is aborted, in ms.
+   *
+   * It re-sends the session's whole prompt with a one-token output cap, so it is bounded by prefill, not by output:
+   * a 30,000-token prefix on the slower box is tens of seconds. The ceiling is what keeps a wedged box from leaving a
+   * request (and a GPU slot) hanging for a session nobody is watching.
+   */
+  postCompactionWarmTimeoutMs: number;
+  /**
+   * How long to keep looking for an idle session before sending the post-compaction warm, in ms.
+   *
+   * The case this excludes is a `pi:threshold` compaction: Pi compacts inside `prepareNextTurn`, mid-run, and then
+   * re-issues the very request it compacted for - so that request writes the cache itself, and a second full prefill
+   * beside it would only compete with the person waiting on it. A compaction a person or idle-compaction asked for
+   * finishes with the session idle, and this is the grace period in which that shows.
+   */
+  postCompactionWarmIdleWaitMs: number;
 }
 
 /**
@@ -236,10 +265,13 @@ export interface PostCompactionWarmDecision {
  * Decide whether a post-compaction prefix is worth a bounded warm, given the one predictor that matters: the
  * session's most recent literal human interaction.
  *
- * Pure and synchronous: the extension supplies the provider request only through Pi's normal cache-warmer path
- * (a direct ad-hoc stream is not safe), so this function is the gate, never the sender. It deliberately does not
- * consult the return gap - the idle path by definition cannot see when anyone returns - and it does not consult
- * the catalyst of the newest entry, which after a compaction is the compaction entry itself.
+ * Pure and synchronous, and deliberately only the gate: the sender lives in the extension, and it is this
+ * extension's own request rather than Pi's refresh timer. Pi's timer arms from the request that opened the run and
+ * fires `min(short x 0.9, short - 10s)` later - 27 minutes at the fleet's 1800-second catalogue - which is *after*
+ * the window this function exists for. Measured on 2026-12-05: the first call after a compaction pays 0-7% cached
+ * and the entry is gone by ~20 minutes, so a warm that lands 27 minutes later protects nobody. The predictor is a
+ * literal human interaction because the idle path by definition cannot see when anyone returns, and the newest
+ * entry after a compaction is the compaction itself, not a person.
  */
 export function postCompactionWarmDecision(
   human: HumanActivity | undefined,
@@ -283,6 +315,9 @@ export const DEFAULT_WARM_CONFIG: WarmConfig = {
   evidenceWindowMs: 60 * 60_000,
   evidenceTimeoutMs: 1500,
   postCompactionHumanWindowMs: POST_COMPACTION_HUMAN_WINDOW_MS,
+  postCompactionWarmDelayMs: 1_500,
+  postCompactionWarmTimeoutMs: 120_000,
+  postCompactionWarmIdleWaitMs: 5_000,
 };
 
 /** One generation rooter recorded for this session. */

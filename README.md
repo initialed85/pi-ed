@@ -655,17 +655,38 @@ measured. The bound is `POST_COMPACTION_MAX_REFRESHES` (2) per compaction, so a 
 become a keep-alive loop, and the window is `postCompactionHumanWindowMs` (one hour, matching the bar idle-compaction
 uses for the same question) so the compaction and the warm agree on what "recent" means.
 
-The mechanics are the regular Pi path, not a new sender: `session_compact` marks the session pending and resets the
-count, the decision handler computes the human interaction off the branch (`latestHumanActivity`, not the newest
-entry — the compaction entry is not a person), and when the post-compaction decision is warm it relaxes the two bars
-that do not fit the case: the idle bar (the session is quiet *because* it just compacted) and the catalyst bar (the
-newest entry is the compaction, not the human's turn). Every other bar still applies — the compacting veto, the
-active veto, the evidence requirement, the recompute floor, the human-arrivals floor and the cold-seconds floor. A
-post-compaction decision that is not warm is a stop, whatever the regular gate would have said: once a session is
-post-compaction, the post-compaction decision governs it. An observe-mode warm spends nothing and does not move the
-count; an arm-mode warm consumes one of the two refreshes. The warm still lands on Pi's normal refresh timer
-(27 minutes after the request that opened the run), so the human's immediate return still pays the cold prefill —
-what it buys is the prefix being resident for the *next* turn, not the next one.
+**The mechanics are its own sender, and that is the point.** Pi's refresh timer cannot cover this case: it arms from
+the request that opened an agent run and fires `min(short x 0.9, short - 10s)` later - 27 minutes at the fleet's
+1800-second catalogue - and an idle compaction has no request after it, so the first post-compaction call *is* the
+first call and it pays 0-7% cached. A warm that arrives 27 minutes late protects nobody: the entry it would refresh is
+gone by ~20. So `session_compact` arms a short settle timer (`postCompactionWarmDelayMs`, 1.5s) and the extension sends
+the refresh itself:
+
+- The prefix is rebuilt with Pi's own helpers - `buildSessionProjection()` (compaction-aware: the summary checkpoint
+  and its retained tail), `convertToLlm`, `normalizeContext` - so it is the transcript the person's next turn will
+  extend, rather than a reconstruction that warms a prefix nobody asks for. `X-Turn-Catalyst: warm` is set on the
+  request, exactly as the approved-refresh path does, and the thinking level is copied from the session because it is
+  part of the cached prefix on the templates these boxes run.
+- The predictor is the same one: a literal human interaction inside `postCompactionHumanWindowMs` (`latestHumanActivity`,
+  not the newest entry - the compaction entry is not a person). A session that compacted and then had nobody type gets
+  no warm, which is the peer-driven and scheduled case this gate exists to refuse.
+- Two things cancel it: `agent_start` (the person typed first, and their request re-sends the compacted prefix itself,
+  so a queued warm would be a second full prefill of the same tokens in front of them) and `session_compact_failed` /
+  `session_shutdown` (no new prefix, or nobody left to come back). The request is bounded by
+  `postCompactionWarmTimeoutMs` (120s) and by `POST_COMPACTION_MAX_REFRESHES` (2) per compaction.
+- Observe mode sends nothing and records the verdict it would have acted on. Arm mode sends, and the row carries what
+  the refresh cost: `ms`, `stopReason`, and `usage` (input / cacheRead / cacheWrite / output) - which is how the claim
+  that this buys the prefix for the *next* turn gets checked rather than asserted. Measured 2026-12-05 on a scratch
+  session through rooter: the first real turn after a compaction read 12 uncached / 2,102 cached tokens with the warm
+  sent, against 204 uncached / 1,536 cached without it, and a warm that arrives while a foreground generation is busy
+  is refused by rooter (`503 session_busy`) rather than queued beside it.
+
+The idle decision handler keeps its own post-compaction branch as the second chance: a session whose last compaction is
+still on record relaxes the idle bar (the session is quiet *because* it just compacted) and the catalyst bar (the newest
+entry is the compaction, not the human's turn), while every other bar still applies - the compacting veto, the active
+veto, the evidence requirement, the recompute floor, the human-arrivals floor and the cold-seconds floor. That path can
+only fire on Pi's timer, so it is what keeps a prefix resident *after* the first warm, not what delivers the first one.
+A post-compaction decision that is not warm is a stop, whatever the regular gate would have said.
 
 **What this extension's tests are not allowed to do** (they broke this once, and it cost three red pipelines):
 they may not reach the network, and they may not read their expectations from the ambient environment. Pipelines
