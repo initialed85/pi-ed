@@ -45,7 +45,7 @@
  * is passed through unchanged.
  */
 
-import { compact, type CompactionResult, type ExtensionAPI, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
+import { compact, type CompactionResult, type ExtensionAPI, convertToLlm, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -513,8 +513,34 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const started = Date.now();
+			// The request has to be a strict *extension* of the state the box already holds, never a rewrite of it.
+			//
+			// The state parked after a request contains that request's reply, so "the capture plus an instruction" is not an
+			// extension of it: it diverges exactly where the reply begins. Splicing there is only sound if the engine can
+			// restore the state at the splice point, and it cannot - the recurrent state (DeltaNet conv and matrices, the
+			// draft head's hidden, the PLE and QSA rings) summarises every token up to the end of the parked state, and no
+			// snapshot exists at the splice. A cache-hit counter cannot see that; logits can.
+			//
+			// So send what the next turn would have sent - the capture, then whatever the session has appended since - and
+			// put the instruction on the end. That is a continuation by construction: nothing is spliced, the tail the
+			// instruction points at stays in context, and the request reuses the whole parked state instead of the part of it
+			// that happens to match.
+			const appended = (await convertToLlm(ctx.sessionManager.buildSessionProjection().messages as never)) as unknown[];
+			const captureTail = captured.messages.slice(1) as unknown[];
+			const projectionIsPrefix = captureTail.length <= appended.length && captureTail.every((m, i) => JSON.stringify(m) === JSON.stringify(appended[i]));
+			// The capture is the literal prefix, because it *is* the last request: rebuilding it from the session projection
+			// produced 242 messages that did not match the request byte for byte (measured: 1,004 of 53,835 tokens reused,
+			// a full cold prefill - worse than the compaction it replaces). So only the entries the session has appended
+			// since the capture are converted, and the capture is carried through untouched. If that tail is imperfect it
+			// costs its own few tokens; the cached prefix stays exact because nothing in it was rebuilt.
+			const since = branchEntries.filter((entry) => {
+				const at = Date.parse(entry.timestamp);
+				return Number.isFinite(at) && at > captured.at && (entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary");
+			});
+			const tail = (await convertToLlm(since.flatMap((entry) => sessionEntryToContextMessages(entry)))) as unknown[];
 			const messages = [
 				...captured.messages,
+				...tail,
 				{ role: "user" as const, content: [{ type: "text" as const, text: reverseInstruction({ anchor, previousSummary: preparation.previousSummary, customInstructions }) }], timestamp: Date.now() },
 			];
 			// Streamed rather than completed so the request reports the split Ed asks of every other call: ttft is where
@@ -603,6 +629,8 @@ export default function (pi: ExtensionAPI) {
 				decodeTokPerSec: Math.round(decode),
 				capturedAt: new Date(captured.at).toISOString(),
 				capturedMessages: captured.messages.length,
+				appended: tail.length,
+				projectionIsPrefix,
 				tokensBefore: preparation.tokensBefore,
 				summaryChars: compaction.summary.length,
 			});
