@@ -157,6 +157,11 @@ function trimToBudget(result: CompactionResult): CompactionResult {
 	return { ...result, summary: kept ? kept + note : result.summary.slice(0, SUMMARY_MAX_CHARS) + note };
 }
 
+/** Below this many fresh tokens, a prefill rate is mostly per-request overhead rather than prefill: measured on the box,
+ * a fully cached request reported 5 tokens in 704 ms (7 tok/s), which says nothing about the box and everything about
+ * dividing a fixed cost by a tiny number. The line quotes the time instead of the rate. */
+const MIN_TOKENS_TO_RATE_PREFILL = 256;
+
 /** How many characters of the first kept message are quoted to the summariser, so it can find its stopping point. */
 const ANCHOR_CHARS = 200;
 
@@ -197,6 +202,36 @@ let lastRequest: { messages: ReadonlyArray<unknown>; at: number; model: string }
 /** `"on"` survives every later compaction in this process; `once` is consumed by the next one. Both start off. */
 let reverseMode: "off" | "on" = "off";
 let reverseOnce = false;
+
+/**
+ * The box's own timing for the request this extension makes, read from the last stream chunk.
+ *
+ * Wall clock cannot tell queue from prefill: on a single-slot box a cached request that waited 13 s for the slot and
+ * prefilled 223 tokens in 0.2 s looks identical to one that spent 13 s prefilling. Strata (like sushi) puts `timings`
+ * in the final chunk - `prompt_ms`/`prompt_per_second` measured after the request was admitted, `predicted_ms` for the
+ * decode - so the honest split is available, and it is preferred over anything derived from ttft.
+ */
+interface BoxTimings {
+	promptMs?: number;
+	prefillTokPerSec?: number;
+	decodeMs?: number;
+	decodeTokPerSec?: number;
+}
+
+function numField(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Fold one raw provider chunk's `timings` into `into`. Absent for providers that do not report them, which is not an
+ * error: the line then says the split is unavailable instead of inventing one. */
+function readTimings(chunk: unknown, into: BoxTimings): void {
+	const timings = (chunk as { timings?: Record<string, unknown> } | null)?.timings;
+	if (!timings || typeof timings !== "object") return;
+	into.promptMs = numField(timings.prompt_ms) ?? into.promptMs;
+	into.prefillTokPerSec = numField(timings.prompt_per_second) ?? into.prefillTokPerSec;
+	into.decodeMs = numField(timings.predicted_ms) ?? into.decodeMs;
+	into.decodeTokPerSec = numField(timings.predicted_per_second) ?? into.decodeTokPerSec;
+}
 
 /** The instruction appended to the live conversation. It has to name a stopping point the model can find, forbid
  * continuing the conversation, and ask for Pi's own headings — the summary replaces the head in a session whose next
@@ -397,6 +432,9 @@ export default function (pi: ExtensionAPI) {
 		 * can price. The cached share is the interesting part of the line: Pi writes summaries with `cacheRetention:
 		 * "none"` under a system prompt the conversation never used, so it is 0 by construction and the row says so
 		 * rather than leaving it to be inferred from silence.
+		 *
+		 * No generation rate: `compact()` is one opaque library call, so there is no first-token moment to split prefill
+		 * from decode, and dividing output by the whole wall time reports the prefill as if it were slow generation.
 		 */
 		const quote = (result: CompactionResult, ms: number) => {
 			const usage = result.usage;
@@ -406,7 +444,7 @@ export default function (pi: ExtensionAPI) {
 			const fresh = usage.input + usage.cacheWrite;
 			const cached = (usage.cacheRead / prompt) * 100;
 			ctx.ui.notify(
-				`Compaction (Pi's summariser): ${prompt.toLocaleString()} prompt (${cached.toFixed(1)}% cached: ${usage.cacheRead.toLocaleString()} reused, ${fresh.toLocaleString()} fresh) | gen ${usage.output.toLocaleString()} tok at ${(usage.output / (ms / 1000)).toFixed(0)} tok/s | ${(ms / 1000).toFixed(1)} s`,
+				`Compaction (Pi's summariser): ${prompt.toLocaleString()} prompt (${cached.toFixed(1)}% cached: ${usage.cacheRead.toLocaleString()} reused, ${fresh.toLocaleString()} fresh) | gen ${usage.output.toLocaleString()} tok in ${(ms / 1000).toFixed(1)} s (no decode split: Pi's call is not streamed here)`,
 				"info",
 			);
 		};
@@ -483,7 +521,14 @@ export default function (pi: ExtensionAPI) {
 			// prefill ends, and without it a single wall time cannot say whether the seconds went to the 227 fresh tokens
 			// or to writing the summary. The first content event is the marker, not the first text one: a reasoning model
 			// emits thinking first, and charging that to prefill would make a cached request look like a slow prefill.
-			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never }, { maxTokens: SUMMARY_OUTPUT_TOKENS, signal } as never);
+			const timings: BoxTimings = {};
+			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never }, {
+				maxTokens: SUMMARY_OUTPUT_TOKENS,
+				signal,
+				// The SDK passes this callback for its own calls; our request bypasses the agent, so it has to ask for the
+				// raw chunks itself to see the box's `timings`.
+				onProviderStreamEvent: (chunk: unknown) => readTimings(chunk, timings),
+			} as never);
 			let ttftMs: number | undefined;
 			let streamed = "";
 			for await (const event of stream) {
@@ -523,13 +568,23 @@ export default function (pi: ExtensionAPI) {
 			// The two rates a caller can act on: prefill is what the reuse avoided, generation is what the summary cost.
 			// Both are omitted rather than guessed when the phase is empty (a fully cached request has no prefill to
 			// rate) or unattributable (a provider that never reported ttft).
-			const decode = ttftMs !== undefined && wallMs > ttftMs ? output / ((wallMs - ttftMs) / 1000) : output / (wallMs / 1000);
-			const prefill = ttftMs !== undefined && ttftMs > 0 ? fresh / (ttftMs / 1000) : undefined;
+			const decode = timings.decodeTokPerSec ?? (ttftMs !== undefined && wallMs > ttftMs ? output / ((wallMs - ttftMs) / 1000) : output / (wallMs / 1000));
+			// Where the wall clock went, in the box's own units when it reports them. `prompt_ms` is measured after the
+			// request was admitted, so the difference between it and ttft is what the slot queue cost - the number that
+			// makes a 19 s compaction legible instead of mysterious.
+			const prefillRate = timings.prefillTokPerSec;
+			const queueMs = timings.promptMs !== undefined && ttftMs !== undefined ? ttftMs - timings.promptMs : undefined;
+			const prefillNote = prefillRate === undefined
+				? "prefill not reported"
+				: fresh >= MIN_TOKENS_TO_RATE_PREFILL
+					? `prefill ${fresh.toLocaleString()} tok at ${prefillRate.toFixed(0)} tok/s`
+					: `prefill ${fresh.toLocaleString()} tok in ${((timings.promptMs ?? 0) / 1000).toFixed(2)} s (too few to rate)`;
 			const line = [
 				`${prompt.toLocaleString()} prompt (${pct}% cached: ${reused.toLocaleString()} reused, ${fresh.toLocaleString()} fresh)`,
-				...[...(prefill === undefined ? [] : [`prefill ${prefill.toFixed(0)} tok/s`]), `ttft ${(ttftMs ?? 0) / 1000 || wallMs / 1000} s`],
+				prefillNote,
 				`gen ${output.toLocaleString()} tok at ${decode.toFixed(0)} tok/s`,
 				`${(wallMs / 1000).toFixed(1)} s total`,
+				...(queueMs !== undefined && queueMs > 100 ? [`${(queueMs / 1000).toFixed(1)} s of it waiting for the slot`] : []),
 			];
 			ctx.ui.notify(`Reverse compaction: ${line.join(" | ")} — ${compaction.summary.length.toLocaleString()}-char summary`, reused < prompt * 0.5 ? "warning" : "info");
 			// One row per compaction, under the fleet's own convention (.pi/<feature>/log.jsonl), because whether the
@@ -542,7 +597,9 @@ export default function (pi: ExtensionAPI) {
 				output,
 				ms: wallMs,
 				ttftMs,
-				prefillTokPerSec: prefill === undefined ? undefined : Math.round(prefill),
+				queueMs: queueMs === undefined ? undefined : Math.round(queueMs),
+				prefillMs: timings.promptMs === undefined ? undefined : Math.round(timings.promptMs),
+				prefillTokPerSec: prefillRate === undefined ? undefined : Math.round(prefillRate),
 				decodeTokPerSec: Math.round(decode),
 				capturedAt: new Date(captured.at).toISOString(),
 				capturedMessages: captured.messages.length,
