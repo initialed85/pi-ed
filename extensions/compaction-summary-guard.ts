@@ -478,8 +478,11 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(`Reverse compaction: the captured request was for ${captured.model}, falling back to default compaction`, "warning");
 				return;
 			}
-			// The stopping point: the message the cut keeps, by its own words. If the capture does not contain it, the
-			// capture stops before the head this compaction has to summarise, and extending it would drop real content.
+			// The stopping point: the message the cut keeps, by its own words. The anchor has to appear in the request we are
+			// about to send, or the instruction points at something the model cannot see; whether it was in the captured
+			// request only decides how much of the request is already cached, so it is recorded rather than enforced. A kept
+			// entry the session added after the last request (a team-room pulse, a queued steer) is a normal case: it is in
+			// the appended tail, and it costs its own tokens.
 			// A kept entry that carries no text part (thinking/tool-call-only blocks map to "") is not a reason to
 			// fall back: the anchor only has to be content at or after the cut, so walk forward to the first kept entry
 			// that has words, and let capture-behind guard any divergence.
@@ -505,13 +508,6 @@ export default function (pi: ExtensionAPI) {
 				});
 				return;
 			}
-			const captureText = JSON.stringify(captured.messages);
-			if (!captureText.includes(anchor)) {
-				skip("capture-behind", { anchor: anchor.slice(0, 60), capturedMessages: captured.messages.length, anchorSkippedEntries: anchorFrom - (keptIndex >= 0 ? keptIndex : 0) });
-				ctx.ui.notify("Reverse compaction: the captured request stops before this compaction's cut point, falling back to default compaction", "warning");
-				return;
-			}
-
 			const started = Date.now();
 			// The request has to be a strict *extension* of the state the box already holds, never a rewrite of it.
 			//
@@ -538,9 +534,19 @@ export default function (pi: ExtensionAPI) {
 				return Number.isFinite(at) && at > captured.at && (entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary");
 			});
 			const tail = (await convertToLlm(since.flatMap((entry) => sessionEntryToContextMessages(entry)))) as unknown[];
+			const sent = [...captured.messages, ...tail];
+			// Searched without the instruction, which quotes the anchor itself: a hit there would prove nothing about what the
+			// model can see. `anchorInCapture` is the only part of this that is about cost, so it goes in the row and nowhere
+			// else - Ed's home-ops session hit the old version of this check with a team-room pulse the cut had kept and the
+			// captured request had never carried, and it fell back for no reason.
+			const anchorInCapture = JSON.stringify(captured.messages).includes(anchor);
+			if (!JSON.stringify(sent).includes(anchor)) {
+				skip("capture-behind", { anchor: anchor.slice(0, 60), capturedMessages: captured.messages.length, tail: tail.length, anchorSkippedEntries: anchorFrom - (keptIndex >= 0 ? keptIndex : 0) });
+				ctx.ui.notify("Reverse compaction: the cut point is not in what this session can send, falling back to default compaction", "warning");
+				return;
+			}
 			const messages = [
-				...captured.messages,
-				...tail,
+				...sent,
 				{ role: "user" as const, content: [{ type: "text" as const, text: reverseInstruction({ anchor, previousSummary: preparation.previousSummary, customInstructions }) }], timestamp: Date.now() },
 			];
 			// Streamed rather than completed so the request reports the split Ed asks of every other call: ttft is where
@@ -630,6 +636,7 @@ export default function (pi: ExtensionAPI) {
 				capturedAt: new Date(captured.at).toISOString(),
 				capturedMessages: captured.messages.length,
 				appended: tail.length,
+				anchorInCapture,
 				projectionIsPrefix,
 				tokensBefore: preparation.tokensBefore,
 				summaryChars: compaction.summary.length,
