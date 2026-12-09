@@ -88,7 +88,29 @@ const EXPECTED: Record<string, Surface> = {
     entryRenderers: [],
   },
   "compaction-summary-guard.ts": {
-    events: ["session_before_compact"],
+    // `context_with_system` is the capture point for prefix-preserving compaction: it is the last hook before the
+    // provider call, so its `messages` array is the request the model is about to hold. The handler never returns
+    // messages - it is a witness, and a compaction request built from a rewritten transcript would miss the cache it
+    // exists to hit. Verified as a real lifecycle event rather than assumed: typed in
+    // dist/core/extensions/types.d.ts (`ContextWithSystemEvent`) and dispatched per LLM call by
+    // `emitContext` in dist/core/extensions/runner.js.
+    events: ["session_before_compact", "context_with_system"],
+    tools: [],
+    commands: ["reverse-compact"],
+    flags: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
+  "stream-loop-guard.ts": {
+    events: ["agent_start", "input", "session_start", "message_update", "message_end"],
+    tools: [],
+    commands: [],
+    flags: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
+  "truncated-continue.ts": {
+    events: ["agent_start", "agent_settled"],
     tools: [],
     commands: [],
     flags: [],
@@ -429,6 +451,10 @@ describe("extensions directory", () => {
           "message_update",
           "message_end",
           "context",
+          // Verified against the installed pi rather than assumed: `transformContext` in dist/core/sdk.js hands every
+          // LLM call to `emitContext`, which dispatches `context_with_system` after the plain `context` handlers, with
+          // the finished transcript including the system prompt at index 0.
+          "context_with_system",
           "user_bash",
           "ui_prompt_start",
           "cache_warming_decision",
