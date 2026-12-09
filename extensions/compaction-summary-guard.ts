@@ -391,6 +391,26 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`Compaction summary guard: ${uncited.length} figure(s) stated with no provenance (${uncited.slice(0, 6).join(", ")}); accepted rather than spending another summarisation call`, validationRetries < MAX_VALIDATION_RETRIES ? "warning" : "info");
 		};
 
+		/**
+		 * The same numbers the reverse path reports, for a compaction that went through Pi's own summarisation. This fleet
+		 * asks every other call what it cost and what it reused; a compaction that hides those numbers is the one nobody
+		 * can price. The cached share is the interesting part of the line: Pi writes summaries with `cacheRetention:
+		 * "none"` under a system prompt the conversation never used, so it is 0 by construction and the row says so
+		 * rather than leaving it to be inferred from silence.
+		 */
+		const quote = (result: CompactionResult, ms: number) => {
+			const usage = result.usage;
+			if (!usage) return;
+			const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
+			if (prompt <= 0) return;
+			const fresh = usage.input + usage.cacheWrite;
+			const cached = (usage.cacheRead / prompt) * 100;
+			ctx.ui.notify(
+				`Compaction (Pi's summariser): ${prompt.toLocaleString()} prompt (${cached.toFixed(1)}% cached: ${usage.cacheRead.toLocaleString()} reused, ${fresh.toLocaleString()} fresh) | gen ${usage.output.toLocaleString()} tok at ${(usage.output / (ms / 1000)).toFixed(0)} tok/s | ${(ms / 1000).toFixed(1)} s`,
+				"info",
+			);
+		};
+
 		const summarize = (extra: string | undefined): Promise<CompactionResult> => {
 			const instructions = [customInstructions, LENGTH_BUDGET, RETRACTION_RULE, extra, retractionNote, validationFix].filter(Boolean).join("\n\n");
 			// "off" here only affects the summarization call; the session keeps its thinking level.
@@ -422,35 +442,34 @@ export default function (pi: ExtensionAPI) {
 			}
 			// The stopping point: the message the cut keeps, by its own words. If the capture does not contain it, the
 			// capture stops before the head this compaction has to summarise, and extending it would drop real content.
-			const kept = branchEntries.find((entry) => entry.id === preparation.firstKeptEntryId);
-			const anchor = kept
-				? sessionEntryToContextMessages(kept)
-						.map(messageText)
-						.find((text) => text.length > 0)
-						?.slice(0, ANCHOR_CHARS)
-				: undefined;
+			// A kept entry that carries no text part (thinking/tool-call-only blocks map to "") is not a reason to
+			// fall back: the anchor only has to be content at or after the cut, so walk forward to the first kept entry
+			// that has words, and let capture-behind guard any divergence.
+			const keptIndex = branchEntries.findIndex((entry) => entry.id === preparation.firstKeptEntryId);
+			const anchorCandidates = keptIndex >= 0 ? branchEntries.slice(keptIndex) : branchEntries;
+			let anchor: string | undefined;
+			let anchorFrom = -1;
+			for (let i = 0; i < Math.min(anchorCandidates.length, 20) && anchor === undefined; i++) {
+				const text = sessionEntryToContextMessages(anchorCandidates[i])
+					.map(messageText)
+					.find((t) => t.length > 0);
+				if (text) {
+					anchor = text.slice(0, ANCHOR_CHARS);
+					anchorFrom = keptIndex >= 0 ? keptIndex + i : i;
+				}
+			}
 			if (!anchor) {
-				const keptMessages = kept ? sessionEntryToContextMessages(kept) : [];
 				skip("no-anchor", {
 					firstKeptEntryId: preparation.firstKeptEntryId,
-					keptFound: Boolean(kept),
-					keptEntryType: (kept as { type?: string } | undefined)?.type ?? null,
-					keptMessageCount: keptMessages.length,
-					keptContentShapes: keptMessages
-						.map((m) =>
-							typeof (m as { content?: unknown }).content === "string"
-								? "string"
-								: Array.isArray((m as { content?: unknown[] }).content)
-									? ((m as { content: Array<{ type?: string }> }).content.map((p) => p?.type ?? "?").join(",") || "empty")
-									: "none",
-						)
-						.slice(0, 5),
+					keptFound: keptIndex >= 0,
+					keptEntryType: (branchEntries[keptIndex] as { type?: string } | undefined)?.type ?? null,
+					candidatesScanned: Math.min(anchorCandidates.length, 20),
 				});
 				return;
 			}
 			const captureText = JSON.stringify(captured.messages);
 			if (!captureText.includes(anchor)) {
-				skip("capture-behind", { anchor: anchor.slice(0, 60), capturedMessages: captured.messages.length });
+				skip("capture-behind", { anchor: anchor.slice(0, 60), capturedMessages: captured.messages.length, anchorSkippedEntries: anchorFrom - (keptIndex >= 0 ? keptIndex : 0) });
 				ctx.ui.notify("Reverse compaction: the captured request stops before this compaction's cut point, falling back to default compaction", "warning");
 				return;
 			}
@@ -559,6 +578,7 @@ export default function (pi: ExtensionAPI) {
 		let bestTokens = Number.POSITIVE_INFINITY;
 		for (let attempt = 0; attempt < compressionInstructions.length; attempt++) {
 			try {
+				const attemptStarted = Date.now();
 				const result = await summarize(compressionInstructions[attempt]);
 				if (!result.summary.trim()) {
 					lastFailure = "summary was empty";
@@ -587,11 +607,13 @@ export default function (pi: ExtensionAPI) {
 						);
 					}
 					acceptUncited(uncited);
+					quote(result, Date.now() - attemptStarted);
 					return guarded(result);
 				}
 				if (over.tokens <= SUMMARY_TARGET_TOKENS * SOFT_OVERLIMIT_RATIO) {
 					ctx.ui.notify(`Compaction summary guard: ${over.reason}; accepted rather than spending two more summarisation calls`, "info");
 					acceptUncited(uncited);
+					quote(result, Date.now() - attemptStarted);
 					return guarded(result);
 				}
 				lastFailure = over.reason;
