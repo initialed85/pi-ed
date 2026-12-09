@@ -430,7 +430,22 @@ export default function (pi: ExtensionAPI) {
 						?.slice(0, ANCHOR_CHARS)
 				: undefined;
 			if (!anchor) {
-				skip("no-anchor");
+				const keptMessages = kept ? sessionEntryToContextMessages(kept) : [];
+				skip("no-anchor", {
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					keptFound: Boolean(kept),
+					keptEntryType: (kept as { type?: string } | undefined)?.type ?? null,
+					keptMessageCount: keptMessages.length,
+					keptContentShapes: keptMessages
+						.map((m) =>
+							typeof (m as { content?: unknown }).content === "string"
+								? "string"
+								: Array.isArray((m as { content?: unknown[] }).content)
+									? ((m as { content: Array<{ type?: string }> }).content.map((p) => p?.type ?? "?").join(",") || "empty")
+									: "none",
+						)
+						.slice(0, 5),
+				});
 				return;
 			}
 			const captureText = JSON.stringify(captured.messages);
@@ -445,11 +460,25 @@ export default function (pi: ExtensionAPI) {
 				...captured.messages,
 				{ role: "user" as const, content: [{ type: "text" as const, text: reverseInstruction({ anchor, previousSummary: preparation.previousSummary, customInstructions }) }], timestamp: Date.now() },
 			];
-			const response = await ctx.modelRegistry.complete(model, { messages: messages as never }, { maxTokens: SUMMARY_OUTPUT_TOKENS, signal });
-			const text = response.content
+			// Streamed rather than completed so the request reports the split Ed asks of every other call: ttft is where
+			// prefill ends, and without it a single wall time cannot say whether the seconds went to the 227 fresh tokens
+			// or to writing the summary. The first content event is the marker, not the first text one: a reasoning model
+			// emits thinking first, and charging that to prefill would make a cached request look like a slow prefill.
+			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never }, { maxTokens: SUMMARY_OUTPUT_TOKENS, signal } as never);
+			let ttftMs: number | undefined;
+			let streamed = "";
+			for await (const event of stream) {
+				if (event.type === "text_delta") {
+					ttftMs ??= Date.now() - started;
+					streamed += event.delta;
+				} else if (event.type === "text_start" || event.type === "thinking_start") ttftMs ??= Date.now() - started;
+			}
+			const response = await stream.result();
+			const wallMs = Date.now() - started;
+			const text = (streamed.trim() || response.content
 				.filter((part): part is { type: "text"; text: string } => part.type === "text")
 				.map((part) => part.text)
-				.join("\n")
+				.join("\n"))
 				.replace(/^```[a-z]*\n/i, "")
 				.replace(/\n```$/, "")
 				.replace(/^<summary>\s*/i, "")
@@ -469,17 +498,33 @@ export default function (pi: ExtensionAPI) {
 			const usage = response.usage;
 			const prompt = usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
 			const reused = usage?.cacheRead ?? 0;
-			const secs = (Date.now() - started) / 1000;
-			const line = `${reused.toLocaleString()} of ${prompt.toLocaleString()} tokens reused (${prompt > 0 ? ((reused / prompt) * 100).toFixed(1) : "0.0"}%), ${secs.toFixed(1)} s`;
-			ctx.ui.notify(`Reverse compaction: ${line} — ${Math.ceil(compaction.summary.length / 4)}-token summary`, reused < prompt * 0.5 ? "warning" : "info");
+			const fresh = usage ? usage.input + usage.cacheWrite : 0;
+			const output = usage?.output ?? 0;
+			const pct = prompt > 0 ? ((reused / prompt) * 100).toFixed(1) : "0.0";
+			// The two rates a caller can act on: prefill is what the reuse avoided, generation is what the summary cost.
+			// Both are omitted rather than guessed when the phase is empty (a fully cached request has no prefill to
+			// rate) or unattributable (a provider that never reported ttft).
+			const decode = ttftMs !== undefined && wallMs > ttftMs ? output / ((wallMs - ttftMs) / 1000) : output / (wallMs / 1000);
+			const prefill = ttftMs !== undefined && ttftMs > 0 ? fresh / (ttftMs / 1000) : undefined;
+			const line = [
+				`${prompt.toLocaleString()} prompt (${pct}% cached: ${reused.toLocaleString()} reused, ${fresh.toLocaleString()} fresh)`,
+				...[...(prefill === undefined ? [] : [`prefill ${prefill.toFixed(0)} tok/s`]), `ttft ${(ttftMs ?? 0) / 1000 || wallMs / 1000} s`],
+				`gen ${output.toLocaleString()} tok at ${decode.toFixed(0)} tok/s`,
+				`${(wallMs / 1000).toFixed(1)} s total`,
+			];
+			ctx.ui.notify(`Reverse compaction: ${line.join(" | ")} — ${compaction.summary.length.toLocaleString()}-char summary`, reused < prompt * 0.5 ? "warning" : "info");
 			// One row per compaction, under the fleet's own convention (.pi/<feature>/log.jsonl), because whether the
 			// request stayed a prefix is a fact about the request and not about the summary it produced.
 			logRow(ctx.cwd, {
 				reason,
 				prompt,
 				reused,
-				output: usage?.output ?? 0,
-				ms: Date.now() - started,
+				fresh,
+				output,
+				ms: wallMs,
+				ttftMs,
+				prefillTokPerSec: prefill === undefined ? undefined : Math.round(prefill),
+				decodeTokPerSec: Math.round(decode),
 				capturedAt: new Date(captured.at).toISOString(),
 				capturedMessages: captured.messages.length,
 				tokensBefore: preparation.tokensBefore,
