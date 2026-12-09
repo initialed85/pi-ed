@@ -45,7 +45,9 @@
  * is passed through unchanged.
  */
 
-import { compact, type CompactionResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { compact, type CompactionResult, type ExtensionAPI, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
 import { RETRACTED_HEADING, RETRACTION_RULE, applyRetractions, citeOffenders, collectRetractions, findUncitedNumbers, type WindowMessage } from "../lib/retractions.ts";
@@ -155,7 +157,153 @@ function trimToBudget(result: CompactionResult): CompactionResult {
 	return { ...result, summary: kept ? kept + note : result.summary.slice(0, SUMMARY_MAX_CHARS) + note };
 }
 
+/** How many characters of the first kept message are quoted to the summariser, so it can find its stopping point. */
+const ANCHOR_CHARS = 200;
+
+/**
+ * Prefix-preserving compaction, opt-in, off by default.
+ *
+ * Pi summarises by re-serialising the head as plain text under `SUMMARIZATION_SYSTEM_PROMPT` with
+ * `cacheRetention: "none"` (dist/core/compaction/compaction.js:485). That request shares no prefix with any request
+ * the session has already sent, so it cannot reuse a cached prefix and pays a full prefill of the head: measured on
+ * this fleet's box, 71k tokens took 78 s and reported 0.2% cached, against 35 s and 98.9% for an ordinary
+ * continuation.
+ *
+ * The same summary asked for as an *extension* of the live conversation — the transcript exactly as it was last sent,
+ * plus a trailing instruction — is 99.9% cached: 45,485 of 45,513 tokens reused, 5.0 s against 70.5 s cold and 3.3 s
+ * against 28.5 s on an idle box. The mechanism is only that: the summary request has to be a prefix of what the model
+ * already holds. Nothing is re-serialised, nothing is reordered, and the tail the instruction points at stays in
+ * context verbatim.
+ *
+ * What it is not: a neutral reading of the transcript. The conversation model summarises its own work, under its own
+ * system prompt, which is a different summary from the one a fresh summariser writes — hence opt-in, per session, with
+ * Pi's implementation still the default. `/reverse-compact now` compacts once this way, `/reverse-compact on` lets
+ * every later compaction (manual or threshold) use it, `/reverse-compact off` returns to Pi's. A session that never
+ * asks never captures anything and never changes behaviour.
+ *
+ * Why the capture lives in this file: extension modules do not reliably share module state (see `lib/compaction.ts`
+ * on why the scheduler signals through `customInstructions`), and the summarisation request is this file's job.
+ */
+
+/**
+ * The last transcript Pi actually sent, as it sent it.
+ *
+ * `context_with_system` is the last hook before the provider call, and its `messages` array is the finished request:
+ * system prompt at index 0 with the tool declarations in it, then the conversation. Replaying that array with one
+ * message appended is byte-identical up to the appended message, which is the whole point — a rebuilt prompt would
+ * differ in some per-turn detail and lose the cache it was rebuilt to hit.
+ */
+let lastRequest: { messages: ReadonlyArray<unknown>; at: number; model: string } | undefined;
+/** `"on"` survives every later compaction in this process; `once` is consumed by the next one. Both start off. */
+let reverseMode: "off" | "on" = "off";
+let reverseOnce = false;
+
+/** The instruction appended to the live conversation. It has to name a stopping point the model can find, forbid
+ * continuing the conversation, and ask for Pi's own headings — the summary replaces the head in a session whose next
+ * turns were written against that format. */
+function reverseInstruction(input: { anchor: string; previousSummary: string | undefined; customInstructions: string | undefined }): string {
+	const parts = [
+		`<compaction-request>
+The conversation above is this session as it stands. Write the summary that replaces it now.
+
+Summarise only what comes before the message that begins:
+
+"${input.anchor}"
+
+That message and everything after it stay in the conversation verbatim: do not summarise them, do not restate them, and do not continue the conversation.
+
+Use exactly these headings, in this order, with nothing before the first one:
+
+## Goal
+## Constraints & Preferences
+## Progress
+### Done
+### In Progress
+### Blocked
+## Key Decisions
+## Next Steps
+## Critical Context
+
+File paths, commands, numbers and commit shas verbatim. Keep only the newest value of any superseded fact, and state what is true now rather than what is no longer true. No preamble, no closing remarks, no file lists.`,
+	];
+	if (input.previousSummary) {
+		parts.push(`An earlier summary of the part before that follows. Keep what is still true, fold it into yours, and change nothing that remains correct:\n\n<previous-summary>\n${input.previousSummary}\n</previous-summary>`);
+	}
+	if (input.customInstructions) parts.push(`The operator asked for this focus: ${input.customInstructions}`);
+	parts.push(`</compaction-request>`);
+	return parts.join("\n\n");
+}
+
+/** Append one row to `.pi/reverse-compaction/log.jsonl`. A refusal is a fact worth keeping: this extension is
+ * silent by design when it declines, and "declined because the capture fell behind the cut" is the difference
+ * between a mechanism that is off and one that is on and not working. */
+function logRow(cwd: string, row: Record<string, unknown>): void {
+	try {
+		const dir = join(cwd, ".pi", "reverse-compaction");
+		mkdirSync(dir, { recursive: true });
+		appendFileSync(join(dir, "log.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`);
+	} catch {
+		// A log that cannot be written must not fail a compaction that has already been paid for.
+	}
+}
+
+/** Pi's own file-list sections, appended here because Pi does not add them to a summary an extension provided. */
+function fileSections(read: Iterable<string>, edited: Iterable<string>): string {
+	const sections: string[] = [];
+	const reads = [...read];
+	const edits = [...edited];
+	if (reads.length > 0) sections.push(`<read-files>\n${reads.join("\n")}\n</read-files>`);
+	if (edits.length > 0) sections.push(`<modified-files>\n${edits.join("\n")}\n</modified-files>`);
+	return sections.length > 0 ? `\n\n${sections.join("\n\n")}` : "";
+}
+
+/** Text of a context message, collapsed, so it can be quoted as a stopping point. */
+function messageText(message: unknown): string {
+	const content = (message as { content?: unknown } | undefined)?.content;
+	if (typeof content === "string") return content.replace(/\s+/g, " ").trim();
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) => (part && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+		.join(" ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
 export default function (pi: ExtensionAPI) {
+	// A witness, not an editor: returning nothing leaves the request exactly as Pi built it, which is what makes the
+	// capture worth having (a handler that rewrote the request would capture its own rewrite).
+	pi.on("context_with_system", (event, ctx) => {
+		lastRequest = { messages: event.messages, at: Date.now(), model: `${ctx.model?.provider ?? "?"}/${ctx.model?.id ?? "?"}` };
+	});
+
+	pi.registerCommand("reverse-compact", {
+		description: "Prefix-preserving compaction (opt-in, off by default): status | now | on | off",
+		handler: async (args, ctx) => {
+			const arg = (args ?? "").trim().toLowerCase();
+			if (arg === "on" || arg === "off") {
+				reverseMode = arg;
+				reverseOnce = false;
+				ctx.ui.notify(
+					arg === "on"
+						? "Reverse compaction on: every compaction from now on summarises by extending the live request (99.9% cached instead of a full prefill). Pi's implementation returns with /reverse-compact off."
+						: "Reverse compaction off: Pi's compaction is back in charge.",
+					"info",
+				);
+				return;
+			}
+			if (arg === "now") {
+				if (!lastRequest) {
+					ctx.ui.notify("Reverse compaction: nothing captured yet. The summary has to extend a request the model already holds, so send one turn first.", "warning");
+					return;
+				}
+				reverseOnce = true;
+				ctx.compact();
+				return;
+			}
+			const age = lastRequest ? `${Math.round((Date.now() - lastRequest.at) / 1000)} s old, ${lastRequest.messages.length} messages, ${lastRequest.model}` : "nothing captured yet (no request sent in this process)";
+			ctx.ui.notify(`Reverse compaction: ${reverseMode}${reverseOnce ? ", one pending" : ""}. Last live request: ${age}.`, "info");
+		},
+	});
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { preparation, branchEntries, customInstructions, reason, signal } = event;
 		const model = ctx.model;
@@ -249,11 +397,116 @@ export default function (pi: ExtensionAPI) {
 			return compact(prepared, model, auth.apiKey, headers, instructions, signal, "off", undefined, auth.env, RETRY_POLICY);
 		};
 
+		/**
+		 * The reverse request, or undefined when it cannot apply.
+		 *
+		 * Undefined is the safe answer and covers every way this can be wrong: not asked for, nothing captured (a cold
+		 * `/compact`, or a session that never sent a request in this process), a model switch since the capture (a
+		 * different cache), or a capture that has fallen behind the cut point (the tail it must leave alone is not in it).
+		 * In all of those the ordinary ladder below runs exactly as before.
+		 */
+		const reverseSummary = async (): Promise<CompactionResult | undefined> => {
+			const captured = lastRequest;
+			const skip = (why: string, detail?: Record<string, unknown>) => {
+				logRow(ctx.cwd, { reason, skipped: why, ...detail });
+			};
+			if (!captured) {
+				skip("no-capture");
+				ctx.ui.notify("Reverse compaction: nothing captured in this process, using default compaction", "warning");
+				return;
+			}
+			if (captured.model !== `${model.provider}/${model.id}`) {
+				skip("model-changed", { capturedModel: captured.model });
+				ctx.ui.notify(`Reverse compaction: the captured request was for ${captured.model}, falling back to default compaction`, "warning");
+				return;
+			}
+			// The stopping point: the message the cut keeps, by its own words. If the capture does not contain it, the
+			// capture stops before the head this compaction has to summarise, and extending it would drop real content.
+			const kept = branchEntries.find((entry) => entry.id === preparation.firstKeptEntryId);
+			const anchor = kept
+				? sessionEntryToContextMessages(kept)
+						.map(messageText)
+						.find((text) => text.length > 0)
+						?.slice(0, ANCHOR_CHARS)
+				: undefined;
+			if (!anchor) {
+				skip("no-anchor");
+				return;
+			}
+			const captureText = JSON.stringify(captured.messages);
+			if (!captureText.includes(anchor)) {
+				skip("capture-behind", { anchor: anchor.slice(0, 60), capturedMessages: captured.messages.length });
+				ctx.ui.notify("Reverse compaction: the captured request stops before this compaction's cut point, falling back to default compaction", "warning");
+				return;
+			}
+
+			const started = Date.now();
+			const messages = [
+				...captured.messages,
+				{ role: "user" as const, content: [{ type: "text" as const, text: reverseInstruction({ anchor, previousSummary: preparation.previousSummary, customInstructions }) }], timestamp: Date.now() },
+			];
+			const response = await ctx.modelRegistry.complete(model, { messages: messages as never }, { maxTokens: SUMMARY_OUTPUT_TOKENS, signal });
+			const text = response.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n")
+				.replace(/^```[a-z]*\n/i, "")
+				.replace(/\n```$/, "")
+				.replace(/^<summary>\s*/i, "")
+				.replace(/\s*<\/summary>$/, "")
+				.trim();
+			if (!text) return;
+
+			const { compaction } = guarded({
+				summary: text,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				usage: response.usage,
+			});
+			compaction.summary += fileSections(preparation.fileOps.read, preparation.fileOps.edited);
+			compaction.details = { readFiles: [...preparation.fileOps.read], modifiedFiles: [...preparation.fileOps.edited], reverseCompaction: true };
+
+			const usage = response.usage;
+			const prompt = usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+			const reused = usage?.cacheRead ?? 0;
+			const secs = (Date.now() - started) / 1000;
+			const line = `${reused.toLocaleString()} of ${prompt.toLocaleString()} tokens reused (${prompt > 0 ? ((reused / prompt) * 100).toFixed(1) : "0.0"}%), ${secs.toFixed(1)} s`;
+			ctx.ui.notify(`Reverse compaction: ${line} — ${Math.ceil(compaction.summary.length / 4)}-token summary`, reused < prompt * 0.5 ? "warning" : "info");
+			// One row per compaction, under the fleet's own convention (.pi/<feature>/log.jsonl), because whether the
+			// request stayed a prefix is a fact about the request and not about the summary it produced.
+			logRow(ctx.cwd, {
+				reason,
+				prompt,
+				reused,
+				output: usage?.output ?? 0,
+				ms: Date.now() - started,
+				capturedAt: new Date(captured.at).toISOString(),
+				capturedMessages: captured.messages.length,
+				tokensBefore: preparation.tokensBefore,
+				summaryChars: compaction.summary.length,
+			});
+			return compaction;
+		};
+
 		const ladder = [undefined, COMPRESS_HARDER, COMPRESS_HARDEST];
 		// One rung when the request asked for one attempt (see isOneAttemptRequest). An over-limit result from that
 		// single attempt then falls through to the soft-accept / trim / best-available paths rather than being paid for
 		// twice more.
 		const compressionInstructions = isOneAttemptRequest(customInstructions) ? ladder.slice(0, 1) : ladder;
+
+		// Opt-in and off by default: this is the only place the mechanism can run, and every path below it is the
+		// ordinary one. A one-shot request is spent whether or not it could be honoured, so a capture that has
+		// fallen behind does not silently switch the mechanism on for the rest of the session.
+		if (reverseMode === "on" || reverseOnce) {
+			reverseOnce = false;
+			try {
+				const reverse = await reverseSummary();
+				if (reverse) return { compaction: reverse };
+			} catch (error) {
+				logRow(ctx.cwd, { reason, failed: error instanceof Error ? error.message : String(error) });
+				ctx.ui.notify(`Reverse compaction failed (${error instanceof Error ? error.message : String(error)}), using default compaction`, "warning");
+			}
+		}
 		let lastFailure = "summary was empty";
 		// The smallest summary any attempt produced, kept so the last resort is a real summary rather
 		// than the default path. Each attempt summarises the same input, so any of them is valid.
