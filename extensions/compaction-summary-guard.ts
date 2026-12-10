@@ -50,7 +50,7 @@
  */
 
 import { compact, type CompactionResult, type ExtensionAPI, convertToLlm, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
@@ -170,7 +170,10 @@ const MIN_TOKENS_TO_RATE_PREFILL = 256;
 const ANCHOR_CHARS = 200;
 
 /**
- * Prefix-preserving compaction, opt-in, off by default.
+ * Prefix-preserving compaction, opt-in, off by default. The choice is remembered per project
+ * (`.pi/reverse-compaction/mode`), because a module-level flag does not survive the reload that follows every pi-ed
+ * reinstall - `/reverse-compact on` silently became "off" again fleet-wide. The one-shot is never remembered: a
+ * request that could not be honoured is spent.
  *
  * Pi summarises by re-serialising the head as plain text under `SUMMARIZATION_SYSTEM_PROMPT` with
  * `cacheRetention: "none"` (dist/core/compaction/compaction.js:485). That request shares no prefix with any request
@@ -254,9 +257,45 @@ function thinkingFlag(flags: Record<string, unknown>): boolean | undefined {
 
 /** The live turn's request body, as last sent: the only observable form of the prompt the engine holds. */
 let lastLiveRender: Record<string, unknown> | undefined;
-/** `"on"` survives every later compaction in this process; `once` is consumed by the next one. Both start off. */
-let reverseMode: "off" | "on" = "off";
-let reverseOnce = false;
+/**
+ * The switches. `"on"` survives every later compaction; `once` is consumed by the next one.
+ *
+ * A module-level flag only survives until the next reload, and this extension is reloaded every time pi-ed is
+ * reinstalled fleet-wide - so the mode is written to the project (`.pi/reverse-compaction/mode`) and read back the
+ * first time a directory is asked about. Per directory, because it is a property of the project's compaction, not
+ * of the process: one pane switching projects must not carry the mechanism into the other one's transcript.
+ */
+const reverseModes = new Map<string, "off" | "on">();
+let reverseOnce = false; // never persisted: a request that was not honoured is spent
+
+function modeFile(cwd: string): string {
+	return join(cwd, ".pi", "reverse-compaction", "mode");
+}
+
+/** The mode for `cwd`: what was last chosen there, or off if nothing was ever chosen. */
+function reverseModeFor(cwd: string): "off" | "on" {
+	const known = reverseModes.get(cwd);
+	if (known) return known;
+	let mode: "off" | "on" = "off";
+	try {
+		const saved = readFileSync(modeFile(cwd), "utf8").trim();
+		if (saved === "on" || saved === "off") mode = saved;
+	} catch {
+		// No file is the default state, not an error.
+	}
+	reverseModes.set(cwd, mode);
+	return mode;
+}
+
+function setReverseMode(cwd: string, mode: "off" | "on"): void {
+	reverseModes.set(cwd, mode);
+	try {
+		mkdirSync(join(cwd, ".pi", "reverse-compaction"), { recursive: true });
+		writeFileSync(modeFile(cwd), `${mode}\n`);
+	} catch {
+		// A mode that cannot be written still holds for this process; only the reload is lost.
+	}
+}
 
 /**
  * The box's own timing for the request this extension makes, read from the last stream chunk.
@@ -400,12 +439,12 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const arg = (args ?? "").trim().toLowerCase();
 			if (arg === "on" || arg === "off") {
-				reverseMode = arg;
+				setReverseMode(ctx.cwd, arg);
 				reverseOnce = false;
 				ctx.ui.notify(
 					arg === "on"
-						? "Reverse compaction on: every compaction from now on summarises by extending the live request (99.9% cached instead of a full prefill). Pi's implementation returns with /reverse-compact off."
-						: "Reverse compaction off: Pi's compaction is back in charge.",
+						? "Reverse compaction on: every compaction from now on summarises by extending the live request (99.9% cached instead of a full prefill). Remembered for this project across reloads. Pi's implementation returns with /reverse-compact off."
+						: "Reverse compaction off: Pi's compaction is back in charge. Remembered for this project across reloads.",
 					"info",
 				);
 				return;
@@ -420,7 +459,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const age = lastRequest ? `${Math.round((Date.now() - lastRequest.at) / 1000)} s old, ${lastRequest.messages.length} messages, ${lastRequest.model}` : "nothing captured yet (no request sent in this process)";
-			ctx.ui.notify(`Reverse compaction: ${reverseMode}${reverseOnce ? ", one pending" : ""}. Last live request: ${age}.`, "info");
+			ctx.ui.notify(`Reverse compaction: ${reverseModeFor(ctx.cwd)}${reverseOnce ? ", one pending" : ""}. Last live request: ${age}.`, "info");
 		},
 	});
 
@@ -804,7 +843,7 @@ export default function (pi: ExtensionAPI) {
 		// Opt-in and off by default: this is the only place the mechanism can run, and every path below it is the
 		// ordinary one. A one-shot request is spent whether or not it could be honoured, so a capture that has
 		// fallen behind does not silently switch the mechanism on for the rest of the session.
-		if (reverseMode === "on" || reverseOnce) {
+		if (reverseModeFor(ctx.cwd) === "on" || reverseOnce) {
 			reverseOnce = false;
 			try {
 				const reverse = await reverseSummary();

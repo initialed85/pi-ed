@@ -944,6 +944,9 @@ describe("reverse compaction request", () => {
   async function runReverse(options: { thinkingLevel?: string; livePayload?: unknown } = {}) {
     const pi = await load();
     const { context, ui, streams } = createContext({
+      // A cwd of its own: `/reverse-compact on` is remembered in the project now, and a shared `/work` here would
+      // leave "on" on disk for every later test in the file to inherit.
+      cwd: mkdtempSync(path.join(tmpdir(), "pi-ed-reverse-")),
       model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 },
       streamResult: {
         provider: "sushi",
@@ -1115,5 +1118,69 @@ describe("anchor lookup", () => {
     const { ui, streams } = await runWithToolResult({ captureHasIt: false });
     expect(streams).toHaveLength(0);
     expect(ui.notifications.map((n) => n.message).join("\n")).toContain("cut point is not in what this session can send");
+  });
+});
+
+// `/reverse-compact on` used to live in a module-level flag, so every pi-ed reinstall - which reloads extensions -
+// quietly turned the mechanism off again across the whole fleet. The choice belongs to the project, not the process.
+describe("mode persistence", () => {
+  const CAPTURE = [{ role: "user", content: [{ type: "text", text: "keep me: the table of contents" }] }];
+  const ENTRY = {
+    id: "entry-7",
+    type: "message",
+    timestamp: "2026-12-10T03:00:00Z",
+    message: { role: "user", content: [{ type: "text", text: "keep me: the table of contents" }] },
+  };
+
+  /** A "reload": a brand new module instance, as Pi builds each time extensions are reloaded. */
+  async function fresh(cwd: string) {
+    const pi = await load();
+    const record = createContext({
+      cwd,
+      branch: [ENTRY],
+      model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 },
+      streamResult: {
+        provider: "sushi",
+        model: "qwen3.8-flash-next",
+        stopReason: "stop",
+        content: [{ type: "text", text: GOOD }],
+        usage: { input: 5000, cacheRead: 4900, cacheWrite: 0, output: 200 },
+      },
+    });
+    return { pi, ...record };
+  }
+
+  async function compactOnce(cwd: string) {
+    const { pi, context, streams } = await fresh(cwd);
+    await pi.emit("context_with_system", { type: "context_with_system", messages: CAPTURE }, context);
+    const [result] = await pi.emit("session_before_compact", makeEvent({ branchEntries: [ENTRY] }), context);
+    return { reverse: Boolean(result?.compaction?.details?.reverseCompaction), streams: streams.length };
+  }
+
+  it("remembers \"on\" across a reload", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "pi-ed-mode-"));
+    const first = await fresh(cwd);
+    await first.pi.commands.get("reverse-compact")!.handler!("on", first.context);
+    expect(readFileSync(path.join(cwd, ".pi", "reverse-compaction", "mode"), "utf8").trim()).toBe("on");
+    // Nothing was asked in this run; the answer has to come from the file.
+    expect(await compactOnce(cwd)).toMatchObject({ reverse: true, streams: 1 });
+  });
+
+  it("remembers \"off\", and off is what an unasked project gets", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "pi-ed-mode-"));
+    const first = await fresh(cwd);
+    await first.pi.commands.get("reverse-compact")!.handler!("on", first.context);
+    await first.pi.commands.get("reverse-compact")!.handler!("off", first.context);
+    expect(await compactOnce(cwd)).toMatchObject({ reverse: false, streams: 0 });
+
+    const never = mkdtempSync(path.join(tmpdir(), "pi-ed-mode-"));
+    expect(await compactOnce(never)).toMatchObject({ reverse: false, streams: 0 });
+  });
+
+  it("does not remember a one-shot", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "pi-ed-mode-"));
+    const first = await fresh(cwd);
+    await first.pi.commands.get("reverse-compact")!.handler!("now", first.context);
+    expect(existsSync(path.join(cwd, ".pi", "reverse-compaction", "mode"))).toBe(false);
   });
 });
