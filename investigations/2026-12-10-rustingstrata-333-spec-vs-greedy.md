@@ -242,6 +242,25 @@ the fleet lost one request, which is the cost of the window and was announced to
    several at the same `real_hash=sha256:ad7facb2...`. Disk verity on the root partition, worth a look that is not
    this issue.
 
+## Round four (2026-12-10 13:23-13:29Z, two windows, rooter told before each)
+
+Reply: <https://github.com/RustingStudio/RustingStrata/issues/333#issuecomment-7587602916>. Vasyl's two asks (7587418094)
+plus his read that `moe_combine_seq` is an `expf` rounding difference, not a bug (he is fixing the test).
+
+- **Q1 answered, cleanly: vulkan matches spec to greedy on all 12 points** (both splits, short 32/1, k 1/2/3, residency
+  8509-8631 of 10496). HIP mismatches all 12. Same card, same weights, same commit.
+- **Q2: `STRATA_EXPERT_MB=6144` does not fix it** (4068/10496 resident, 4,255 more experts on CPU). All 12 still
+  mismatch; the two `split=false` rows swapped their first-mismatch index (1<->15) while the *pairs* stayed the same
+  (760/623, 279/48681), plus 34256/4627 in `split=true short=1`. The index is not a stable property: greedy moves with
+  residency, so "earlier" partly means the reference moved.
+- **The stock test cannot run either configuration.** Both abort at `tests/gpu_model.rs:263` (CPU-vs-GPU logits
+  tolerance) on **row 1**, in every configuration: 2.7037 (vulkan default), 2.9461 (hip default), 2.8794 (hip 6144),
+  against `0.1 * range` = 2.6069. `argmax` agrees on that row (2614 vs 2614, 314 vs 314), so it is logit magnitude at a
+  boundary. That assert is why the spec comparison is unreachable away from default residency — flagged to Vasyl as a
+  separate thing worth fixing.
+- Numbers came from a copy with `:263` printing `TOLFAIL` and `:493` printing `RESULT ... MATCH|MISMATCH_AT=n`, both
+  reverted, `git status` clean.
+
 ## What is still open
 
 1. The `hipModuleLoadData` / `hipMalloc` init flake above (unexplained, awaited Vasyl's read).
@@ -253,7 +272,7 @@ the fleet lost one request, which is the cost of the window and was announced to
    `initialed85/RustingStrata` branch `clip-parked-prefix` (`615e254`, `5f90abb`); opening it
    upstream is Ed's call.
 
-The hourly poll job was removed on 2026-12-10 and **re-added the same evening** (Ed's ask). It reads the newest
+The hourly poll job was removed on 2026-12-10 and **re-added the same evening** (owned by session `handoff`) (Ed's ask). It reads the newest
 `Vasyl-Trefilov` comment, compares the id against `.pi/issue333-watch.json`, and only touches the box when the id
 moved; an unchanged hour stays silent, which is the expected outcome. Standing authority for that work is Ed's,
 2026-12-10: "you've got authority to take rustingstrata down / rerun on another port / whatever you need to answer
