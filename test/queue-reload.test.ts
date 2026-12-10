@@ -214,6 +214,19 @@ describe("queue_reload (the tool)", () => {
     expect(sent.options?.deliverAs).toBeUndefined();
   });
 
+  it("stays armed when a compaction owns the session, and dispatches on the next settle", async () => {
+    // Pi refuses `sendUserMessage` during a compaction, and the refusal is unobservable from an extension, so the
+    // dispatch has to wait rather than disappear.
+    const tool = createToolContext();
+    await call(tool.context);
+    tool.context.isIdle = () => false;
+    await pi.emit("agent_settled", {}, tool.context);
+    expect(pi.sentUserMessages).toHaveLength(0);
+    tool.context.isIdle = () => true;
+    await pi.emit("agent_settled", {}, tool.context);
+    expect(pi.sentUserMessages).toHaveLength(1);
+  });
+
   it("does not dispatch anything when no reload was requested", async () => {
     const tool = createToolContext();
     await pi.emit("agent_settled", {}, tool.context);

@@ -103,8 +103,13 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (_event, ctx) => {
     if (!requestedByTool) return;
+    // Not while a compaction owns the session. `pi.sendUserMessage` during one is refused by Pi core
+    // (`agent-session.js:2910` routes the rejection into `runner.emitError({ extensionPath: "<runtime>", event:
+    // "send_user_message" })`, and `runner.onError` is not on `ExtensionAPI`), so the dispatch would vanish with no
+    // catch to write - the same loss that ate a human Chat message on pi-bot. Staying armed costs one settle.
+    if (!ctx.isIdle()) return;
     requestedByTool = false;
     // `expandPromptTemplates` is what dispatches the text as a command instead of handing it to the model as a
     // prompt. Sent from a settled handler, so the command runs after every settled handler finishes, while Pi is

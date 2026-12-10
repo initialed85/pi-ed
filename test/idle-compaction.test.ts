@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -147,6 +147,11 @@ async function status(h: Harness): Promise<string> {
 /** The boundary event as Pi hands it: the entries already proposed at this boundary, and the run's outcome. */
 function settleBoundary(entries: unknown[] = []) {
   return { type: "agent_before_settle", entries, continue: false, context: {}, outcome: "end" };
+}
+
+/** The flag the bridge writes: present means a person is waiting, and the scheduler must not start one in front of them. */
+function humanPendingForTest(dir: string): boolean {
+  return existsSync(path.join(dir, "human-pending"));
 }
 
 describe("idle compaction", () => {
@@ -312,6 +317,24 @@ describe("idle compaction", () => {
       vi.advanceTimersByTime(QUIET_MS * 5);
       expect(single.compacts, event).toHaveLength(0);
     }
+  });
+
+  it("will not start a compaction in front of a human turn a bridge is holding", async () => {
+    // A bridge queues the turn in its own process because Pi refuses `sendUserMessage` during a compaction, and
+    // nothing in Pi reports that queue, so the signal is a file in the shared gate directory.
+    const gateDir = mkdtempSync(path.join(tmpdir(), "pi-ed-human-pending-"));
+    dirs.push(gateDir);
+    process.env.IDLE_COMPACTION_GATE_DIR = gateDir;
+    writeFileSync(path.join(gateDir, "human-pending"), "");
+    const h = await setup();
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS * 5);
+    expect(h.compacts).toHaveLength(0);
+    expect(await status(h)).toContain("waiting outside Pi");
+    // Removed once the bridge flushes it, the scheduler stops naming it: the flag is a brake, not a stop.
+    unlinkSync(path.join(gateDir, "human-pending"));
+    expect(humanPendingForTest(gateDir)).toBe(false);
+    delete process.env.IDLE_COMPACTION_GATE_DIR;
   });
 
   it("will not start a compaction in front of a queued prompt", async () => {

@@ -1220,6 +1220,29 @@ function usageOf(ctx: ExtensionContext): ContextUsage | undefined {
  * Asked twice: once when the quiet timer is armed, so a session that would never compact does not sit with a
  * timer running, and again when it fires, because two minutes is long enough for all of this to change.
  */
+/** A bridge's held-turn flag lives in the shared gate directory, so every app writes the same file name. */
+const HUMAN_PENDING_FILE = "human-pending";
+/** Past this age the flag is assumed stuck and stops refusing: a bug in a bridge must not freeze compaction. */
+const HUMAN_PENDING_MAX_MS = 900_000;
+
+/**
+ * Whether a bridge is holding a human turn, and how long it has been holding it (`undefined` = no).
+ *
+ * Deliberately a file and not an HTTP probe of one pod: this extension runs in nineteen pods across ten apps, and a
+ * fleet-wide scheduler that depends on one application's endpoint would need every future application to grow one.
+ */
+function humanTurnPending(dir: string | undefined): string | undefined {
+  if (!dir) return undefined;
+  const file = join(dir, HUMAN_PENDING_FILE);
+  try {
+    const age = Date.now() - statSync(file).mtimeMs;
+    if (age > HUMAN_PENDING_MAX_MS) return undefined;
+    return `held for ${Math.round(age / 1000)} s`;
+  } catch {
+    return undefined;
+  }
+}
+
 function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, options: { force?: boolean; humanPresent?: boolean } = {}): string | undefined {
   // Cleared on every call: a stamped pass must be this call's evidence, not the last call's.
   state.gateEvidence = undefined;
@@ -1270,6 +1293,17 @@ function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, op
   // needs the room whether or not anyone is there.
   const opened = latestRequestCatalyst(branch);
   const humanPresent = options.humanPresent === true;
+  // A person waiting outside Pi. A bridge that holds a human turn in its own process cannot be seen by
+  // `hasPendingMessages`: it has to hold it there because `pi.sendUserMessage` during a compaction is refused by Pi
+  // core (`agent-session.js:2910`, routed to `runner.emitError` as `<runtime>`, and `runner.onError` is not on
+  // `ExtensionAPI` - so no extension can catch it). The bridge drops a flag instead, and the person is not made to
+  // wait behind a compaction they did not ask for. Bounded, because a flag nobody removes must degrade to the old
+  // behaviour rather than to no compaction at all; over-window is exempt, since that session needs the room
+  // whatever is waiting.
+  if (!overWindow) {
+    const waiting = humanTurnPending(state.gateDir);
+    if (waiting) return `a human turn is waiting outside Pi (${waiting})`;
+  }
   if (overWindow) {
     // The exemption is the most consequential branch in this function, so it is named on the row rather than left
     // to be inferred from the token count.
