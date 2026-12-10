@@ -39,6 +39,10 @@
  * Separately, file lists are carried forward by hand, because Pi only merges them between its own
  * (non-extension) compactions — see the loop over branchEntries in the handler below.
  *
+ * Asked without a keyboard: touching `.pi/reverse-compaction/trigger-now` requests one reverse compaction on the
+ * next settled tick (see the `agent_settled` handler). A scheduled prompt cannot do it - measured on home-ops,
+ * 2026-12-10, an injected "/reverse-compact now" arrived as ordinary user text and no row was written.
+ *
  * Side effects: compaction summaries are shorter and generated without thinking.
  * Tune SUMMARY_TARGET_TOKENS / SUMMARY_OUTPUT_TOKENS below, or delete this file to
  * revert to Pi's default behaviour. `/compact <focus>` still works: the focus text
@@ -46,7 +50,7 @@
  */
 
 import { compact, type CompactionResult, type ExtensionAPI, convertToLlm, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
@@ -403,6 +407,41 @@ export default function (pi: ExtensionAPI) {
 			const age = lastRequest ? `${Math.round((Date.now() - lastRequest.at) / 1000)} s old, ${lastRequest.messages.length} messages, ${lastRequest.model}` : "nothing captured yet (no request sent in this process)";
 			ctx.ui.notify(`Reverse compaction: ${reverseMode}${reverseOnce ? ", one pending" : ""}. Last live request: ${age}.`, "info");
 		},
+	});
+
+	// The only way in without a keyboard. A command is dispatched by the TUI and by nothing else that is reachable
+	// from outside: `sendUserMessage(..., { expandPromptTemplates: true })` works, but an extension can only call it
+	// on itself, and a scheduled prompt arrives as ordinary text (home-ops, 2026-12-10: the injected
+	// "/reverse-compact now" was answered as a user message and no row was written). So the trigger is a file, read
+	// on the same settled tick that makes a compaction legal - `agent_settled` follows every turn boundary and fires
+	// while Pi is idle, which is where `ctx.compact()` is allowed.
+	//
+	// Consumed before anything else can go wrong: a file that cannot be honoured is still removed, so a stale
+	// trigger cannot fire twice, and the two refusals are written down (no capture yet, compaction threw) instead
+	// of vanishing into a notification nobody is watching.
+	const triggerPath = join(".pi", "reverse-compaction", "trigger-now");
+	pi.on("agent_settled", (_event, ctx) => {
+		if (!existsSync(join(ctx.cwd, triggerPath))) return;
+		try {
+			unlinkSync(join(ctx.cwd, triggerPath));
+		} catch {
+			// Somebody else consumed it between the check and the unlink; treat that as their compaction, not ours.
+			return;
+		}
+		if (!lastRequest) {
+			logRow(ctx.cwd, { reason: "manual", skipped: "trigger-no-capture" });
+			ctx.ui.notify("Reverse compaction: trigger consumed, but nothing is captured yet (no request sent in this process). Send a turn, then touch the trigger again.", "warning");
+			return;
+		}
+		reverseOnce = true;
+		ctx.ui.notify(`Reverse compaction: trigger consumed, ${lastRequest.messages.length} messages captured. Compacting at thinking level ${ctx.thinkingLevel ?? "unknown"}.`, "info");
+		try {
+			ctx.compact();
+		} catch (error) {
+			reverseOnce = false;
+			logRow(ctx.cwd, { reason: "manual", skipped: "trigger-threw", error: String(error) });
+			ctx.ui.notify(`Reverse compaction: trigger compaction failed: ${String(error)}`, "error");
+		}
 	});
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { preparation, branchEntries, customInstructions, reason, signal } = event;

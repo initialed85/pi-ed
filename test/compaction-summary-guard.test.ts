@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import path from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { createFakePi, createContext } from "./harness.ts";
@@ -975,5 +977,68 @@ describe("reverse compaction request", () => {
     // absent one, and Pi's own call at `off` omits the field too.
     expect(streams[0]!.options.reasoning).toBeUndefined();
     expect(ui.notifications.map((n) => n.message).join("\n")).toContain("the live turn was sent with thinking true");
+  });
+});
+
+// A command is dispatched by the TUI and by nothing else reachable from outside an extension, so the only way to ask
+// for a reverse compaction without a keyboard is a file the guard itself reads. These tests pin the contract: the
+// trigger fires exactly once, it is consumed before anything can fail, and both refusals are written down.
+describe("trigger file", () => {
+  const CAPTURE = [
+    { role: "system", content: [{ type: "text", text: "you are the session" }] },
+    { role: "user", content: [{ type: "text", text: "keep me: the table of contents" }] },
+  ];
+
+  function triggerDir(): string {
+    const cwd = mkdtempSync(path.join(tmpdir(), "pi-ed-reverse-trigger-"));
+    mkdirSync(path.join(cwd, ".pi", "reverse-compaction"), { recursive: true });
+    return cwd;
+  }
+
+  function touch(cwd: string) {
+    writeFileSync(path.join(cwd, ".pi", "reverse-compaction", "trigger-now"), "");
+  }
+
+  function rows(cwd: string): Array<Record<string, any>> {
+    const file = path.join(cwd, ".pi", "reverse-compaction", "log.jsonl");
+    if (!existsSync(file)) return [];
+    return readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  }
+
+  it("compacts once and consumes the file", async () => {
+    const cwd = triggerDir();
+    const pi = await load();
+    const { context, compacts, ui } = createContext({ cwd, model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 } });
+    await pi.emit("context_with_system", { type: "context_with_system", messages: CAPTURE }, context);
+    touch(cwd);
+    await pi.emit("agent_settled", { type: "agent_settled" } as any, context);
+    expect(compacts).toHaveLength(1);
+    expect(existsSync(path.join(cwd, ".pi", "reverse-compaction", "trigger-now"))).toBe(false);
+    expect(ui.notifications.map((n) => n.message).join("\n")).toContain("2 messages captured");
+    // A second settled tick must not fire again.
+    await pi.emit("agent_settled", { type: "agent_settled" } as any, context);
+    expect(compacts).toHaveLength(1);
+  });
+
+  it("does nothing when no file is there", async () => {
+    const cwd = triggerDir();
+    const pi = await load();
+    const { context, compacts } = createContext({ cwd, model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 } });
+    await pi.emit("context_with_system", { type: "context_with_system", messages: CAPTURE }, context);
+    await pi.emit("agent_settled", { type: "agent_settled" } as any, context);
+    expect(compacts).toHaveLength(0);
+    expect(rows(cwd)).toHaveLength(0);
+  });
+
+  it("consumes the file and says why when nothing is captured yet", async () => {
+    const cwd = triggerDir();
+    const pi = await load();
+    const { context, compacts, ui } = createContext({ cwd, model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 } });
+    touch(cwd);
+    await pi.emit("agent_settled", { type: "agent_settled" } as any, context);
+    expect(compacts).toHaveLength(0);
+    expect(existsSync(path.join(cwd, ".pi", "reverse-compaction", "trigger-now"))).toBe(false);
+    expect(ui.notifications.map((n) => n.message).join("\n")).toContain("nothing is captured yet");
+    expect(rows(cwd)[0]).toMatchObject({ reason: "manual", skipped: "trigger-no-capture" });
   });
 });

@@ -97,7 +97,10 @@ const EXPECTED: Record<string, Surface> = {
     // `before_provider_request` is the payload witness: the rendered request (template flags and all) is only
     // visible there, and a summary that renders a different prompt shares no cached prefix however identical the
     // messages are. Neither handler returns anything, so both leave the live request exactly as Pi built it.
-    events: ["session_before_compact", "context_with_system", "before_provider_request"],
+    // `agent_settled` is the trigger-file tick: it follows every turn boundary and fires while Pi is idle, which is
+    // the only place `ctx.compact()` is legal, and it is the one entry point a compaction can be asked for without a
+    // keyboard (a scheduled prompt arrives as ordinary text - measured on home-ops 2026-12-10).
+    events: ["session_before_compact", "context_with_system", "before_provider_request", "agent_settled"],
     tools: [],
     commands: ["reverse-compact"],
     flags: [],
