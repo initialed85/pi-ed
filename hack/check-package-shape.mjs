@@ -46,7 +46,13 @@ const EXPECTED_EXTENSIONS = [
   "searxng.ts",
   "session-commands.ts",
   "session-markers.ts",
+  // Inside one streamed response, for the small quants that fall into a filler cycle and spend the whole output cap
+  // saying "OK." - the case loop-guard cannot see, because the run never ends.
+  "stream-loop-guard.ts",
   "tags.ts",
+  // The other half of that: a response cut by the output limit or a provider error leaves the work unfinished, and at
+  // 3am nobody is at the keyboard to type "continue".
+  "truncated-continue.ts",
   "turn-stats.ts",
 ];
 /**
