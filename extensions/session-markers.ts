@@ -10,7 +10,16 @@
  * Pi stamps each entry with id, parentId and an ISO timestamp, and puts it in the tree at the
  * point you made the mark, which is what makes them usable for later analysis:
  *
- *   jq -r 'select(.customType=="model-marker") | [.timestamp, .data.kind, .data.score, .data.text // .data.note] | @tsv'
+ *   python3 -c 'import json,sys
+ *   for line in open(sys.argv[1]):
+ *       r = json.loads(line)
+ *       if r.get("customType") == "model-marker":
+ *           d = r.get("data") or {}
+ *           print(r.get("timestamp"), d.get("kind"), d.get("score"), d.get("text") or d.get("note"), sep="\t")' \
+ *     ~/.pi/agent/sessions/<path>/<session>.jsonl
+ *
+ *   python3 and not jq on purpose: jq is absent from the agent images, and a missing binary prints nothing - which
+ *   reads exactly like "no rows". rooter reported three null results as data on 2026-12-10 before noticing.
  *
  * The point is to review model performance afterwards, so each marker also records the model
  * and thinking level in use at the time, and the entry id of the message it is about.

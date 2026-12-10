@@ -825,11 +825,26 @@ zone is what the prompt was timed against, and `Etc` offsets keep their POSIX si
 `Etc/GMT-8` is the one spelling Intl accepts for Perth's own UTC+8.
 
 ```bash
-jq -r 'select(.customType=="schedule")
-       | [.timestamp, .data.op, .data.id, .data.key, .data.wall // "", .data.reason // ""] | @tsv' \
+# `python3`, not `jq`. jq is not installed in the agent images, and a missing binary prints nothing - which reads
+# exactly like "no matching rows". rooter reported three null results as data on 2026-12-10 before noticing.
+python3 -c 'import json, sys
+for path in sys.argv[1:]:
+    for line in open(path):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("customType") != "schedule":
+            continue
+        data = row.get("data") or {}
+        print(row.get("timestamp"), data.get("op"), data.get("id"), data.get("key"),
+              data.get("wall") or "", data.get("reason") or "", sep="\t")' \
   ~/.pi/agent/sessions/*/*.jsonl
 # the same audit, outside the session tree:
-jq -r '[(.at / 1000 | todate), .op, .id, .key, .session, .node] | @tsv' .pi/schedule/events.jsonl
+python3 -c 'import json
+for line in open(".pi/schedule/events.jsonl"):
+    r = json.loads(line)
+    print(r.get("at"), r.get("op"), r.get("id"), r.get("key"), r.get("session"), r.get("node"), sep="\t")'
 ```
 
 | | |
@@ -887,7 +902,7 @@ no-op is still explainable — `/auto-resume status` prints what was read and wh
 
 ```bash
 # what a session recorded about how it ended, straight out of the session file
-jq -r 'select(.customType=="auto-resume")
+python3 -c '# same shape as above: read the jsonl, keep customType=="auto-resume"'
        | [.timestamp, .data.op, .data.idle // "", .data.tools // "", .data.lastTool // "", .data.lastToolFailed // ""] | @tsv' \
   ~/.pi/agent/sessions/*/*.jsonl
 ```

@@ -40,10 +40,17 @@
  *
  * Reading the tags back out of a session file:
  *
- *   jq -r 'select(.customType=="tag")
- *          | [.timestamp, .data.scope, .data.op, (.data.tags | join(",")),
- *             .data.target.turnId // "session"] | @tsv' \
+ *   python3 -c 'import json,sys
+ *   for line in open(sys.argv[1]):
+ *       r = json.loads(line)
+ *       if r.get("customType") == "tag":
+ *           d = r.get("data") or {}
+ *           target = (d.get("target") or {}).get("turnId") or "session"
+ *           print(r.get("timestamp"), d.get("scope"), d.get("op"), ",".join(d.get("tags") or []), target, sep="\t")' \
  *     ~/.pi/agent/sessions/<path>/<session>.jsonl
+ *
+ *   python3 and not jq on purpose: jq is absent from the agent images, and a missing binary prints nothing - which
+ *   reads exactly like "no rows".
  *
  * (Written as `<path>/<session>` rather than as a star-slash glob, because a star followed by a slash
  * would close this comment.)
