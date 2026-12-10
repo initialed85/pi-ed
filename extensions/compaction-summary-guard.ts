@@ -439,12 +439,19 @@ export default function (pi: ExtensionAPI) {
 		const quote = (result: CompactionResult, ms: number) => {
 			const usage = result.usage;
 			if (!usage) return;
-			const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
-			if (prompt <= 0) return;
-			const fresh = usage.input + usage.cacheWrite;
-			const cached = (usage.cacheRead / prompt) * 100;
+			// A provider that bills a summary with `cacheRetention: "none"` reports no cache fields at all, and a missing
+			// one used to throw inside the attempt's try/catch - which looks exactly like a failed summarisation and
+			// silently drops the attempt. Missing is zero here, not an error.
+			const input = usage.input ?? 0;
+			const cacheRead = usage.cacheRead ?? 0;
+			const cacheWrite = usage.cacheWrite ?? 0;
+			const output = usage.output ?? 0;
+			const prompt = input + cacheRead + cacheWrite;
+			if (!Number.isFinite(prompt) || prompt <= 0) return;
+			const fresh = input + cacheWrite;
+			const cached = (cacheRead / prompt) * 100;
 			ctx.ui.notify(
-				`Compaction (Pi's summariser): ${prompt.toLocaleString()} prompt (${cached.toFixed(1)}% cached: ${usage.cacheRead.toLocaleString()} reused, ${fresh.toLocaleString()} fresh) | gen ${usage.output.toLocaleString()} tok in ${(ms / 1000).toFixed(1)} s (no decode split: Pi's call is not streamed here)`,
+				`Compaction (Pi's summariser): ${prompt.toLocaleString()} prompt (${cached.toFixed(1)}% cached: ${cacheRead.toLocaleString()} reused, ${fresh.toLocaleString()} fresh) | gen ${output.toLocaleString()} tok in ${(ms / 1000).toFixed(1)} s (no decode split: Pi's call is not streamed here)`,
 				"info",
 			);
 		};
@@ -592,9 +599,9 @@ export default function (pi: ExtensionAPI) {
 			compaction.details = { readFiles: [...preparation.fileOps.read], modifiedFiles: [...preparation.fileOps.edited], reverseCompaction: true };
 
 			const usage = response.usage;
-			const prompt = usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+			const prompt = usage ? (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) : 0;
 			const reused = usage?.cacheRead ?? 0;
-			const fresh = usage ? usage.input + usage.cacheWrite : 0;
+			const fresh = usage ? (usage.input ?? 0) + (usage.cacheWrite ?? 0) : 0;
 			const output = usage?.output ?? 0;
 			const pct = prompt > 0 ? ((reused / prompt) * 100).toFixed(1) : "0.0";
 			// The two rates a caller can act on: prefill is what the reuse avoided, generation is what the summary cost.
