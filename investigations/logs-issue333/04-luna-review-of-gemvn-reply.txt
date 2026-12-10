@@ -1,0 +1,63 @@
+- **Contradiction — the 71 MB control was not the same single-test invocation.**  
+  Draft: “Controls, all three the same single test and the same file (VRAM read just before each run)”  
+  Logs:
+  ```
+  === vram free after stop ===
+  used_MB=71 total_MB=16304
+  === full kernels suite ===
+  kernels exit=101
+  ```
+  The 71 MB observation precedes the full-suite run, whose result was:
+  ```
+  test result: FAILED. 45 passed; 1 failed; 4 ignored; ...
+  ```
+
+- **Unsupported Vulkan VRAM attribution.**  
+  Draft table: “`vulkan | 16234 / 16304 MB (serve up on :8088)`” and “VRAM read just before each run”  
+  Vulkan log:
+  ```
+  [00:55:58] vulkan device 0: AMD Radeon RX 9070 XT (RADV GFX1201)
+  test tensor_scale_applies_to_all_gpu_ops ... ok
+  ```
+  No Vulkan `used_MB` line appears. The explicit 16234 MB reading is labeled:
+  ```
+  === vram before hip control (serve up) ===
+  used_MB=16234 total_MB=16304
+  ```
+
+- **Repository path is not present in the raw logs.**  
+  Draft: “`git rev-parse HEAD 6a05729085d753149ee5d29b3442a7285824479d (/home/edward/src/rs333w)`”  
+  Log:
+  ```
+  === provenance ===
+  6a05729085d753149ee5d29b3442a7285824479d
+  ```
+  The hash is logged, but `/home/edward/src/rs333w` is not.
+
+- **The ROCm file path is not present in the raw logs.**  
+  Draft: “`/opt/rocm/.info/version 7.2.4`”  
+  Log:
+  ```
+  7.2.4
+  ```
+  Only the version value is logged.
+
+- **The download command and URL are not present in the raw logs.**  
+  Draft: “`2740937888 bytes, fetched with curl -sL -o Qwen3.5-4B-Q4_K_M.gguf https://huggingface.co/...`”  
+  Log:
+  ```
+  -rw-r--r-- 1 edward edward 2740937888 Dec 10 00:51 /home/edward/Projects/Home/Strata-data/models/small/Qwen3.5-4B-Q4_K_M.gguf
+  ```
+  The file path and size are logged; the `curl` invocation and URL are not.
+
+- **The assertion count is not shown in the raw logs.**  
+  Draft: “Within those, the comparisons are exact, not tolerance-based — the loop holds 9 `assert_eq!`s (`sed -n '153,300p' tests/kernels.rs | grep -c "assert_eq!"` → 9)”  
+  Logs only show:
+  ```
+  exercising ty=Q4_K ...
+  exercising ty=Q5_K ...
+  exercising ty=Q6_K ...
+  exercising ty=Q8_0 ...
+  test gemvn_matches_gemv ... ok
+  ```
+  No `grep -c` result or individual assertion evidence appears.

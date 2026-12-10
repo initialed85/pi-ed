@@ -1,0 +1,227 @@
+=== head ===
+6a05729085d753149ee5d29b3442a7285824479d
+=== stopping 8088 ===
+used_MB=16251 total_MB=16304
+
+###### A: unmodified test, STRATA_FIXED_EXPERTS=1 ######
+   Compiling rusting_strata v1.8.1 (/home/edward/src/rs333w)
+    Finished `release` profile [optimized + debuginfo] target(s) in 38.83s
+     Running tests/gpu_model.rs (target/release/deps/gpu_model-8186f6228a349aba)
+
+running 1 test
+[02:37:13] reading 18463 MB of Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf into the page cache in the background
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:37:18] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+[02:37:21] dense weights: 30 arena chunks, 1894 MB of them used
+[02:37:21] GPU memory: 2540 MB for weights and state (KV 5 MB for 256 tokens, prefill 82 MB), 8604 of 10240 experts on the GPU in 12933 MB
+hip row 0: argmax 2614 vs 2614, max |dlogit| 0.2449 (range 21.55)
+hip row 1: argmax 314 vs 314, max |dlogit| 0.5512 (range 26.07)
+hip row 2: argmax 279 vs 279, max |dlogit| 0.9586 (range 24.67)
+hip row 3: argmax 369 vs 369, max |dlogit| 0.8528 (range 28.73)
+hip row 4: argmax 11751 vs 11751, max |dlogit| 0.5961 (range 27.23)
+hip row 5: argmax 13 vs 13, max |dlogit| 1.9118 (range 29.62)
+hip row 6: argmax 561 vs 561, max |dlogit| 1.1524 (range 25.49)
+hip row 7: argmax 6511 vs 6511, max |dlogit| 1.2197 (range 27.13)
+hip row 8: argmax 314 vs 314, max |dlogit| 1.1676 (range 29.35)
+hip row 9: argmax 9338 vs 9338, max |dlogit| 1.1500 (range 26.31)
+hip row 10: argmax 2614 vs 2614, max |dlogit| 0.2714 (range 21.55)
+hip row 11: argmax 314 vs 314, max |dlogit| 2.3592 (range 26.07)
+hip row 12: argmax 279 vs 279, max |dlogit| 0.7941 (range 24.67)
+hip row 13: argmax 369 vs 369, max |dlogit| 0.9105 (range 28.73)
+hip row 14: argmax 9338 vs 9338, max |dlogit| 1.1696 (range 26.31)
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:37:21] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip, split false
+[02:37:24] dense weights: 31 arena chunks, 1924 MB of them used
+[02:37:24] GPU memory: 0 MB for weights and state (KV 10 MB for 512 tokens, prefill 85 MB), 8345 of 10496 experts on the GPU in 12581 MB
+short 32 k 1: drafts accepted 13/25
+
+thread 'qwen4_gpu_matches_cpu' (1252160) panicked at tests/gpu_model.rs:493:17:
+assertion `left == right` failed: short 32 k 1
+  left: [271, 760, 3255, 10695, 46626, 11, 264, 3777, 24309, 852, 18144, 314, 15828, 13, 2985, 279, 1438, 314, 1024, 6351, 11, 1292, 44669, 310, 21588, 1024, 22485, 321, 4829, 310, 279, 12515, 11, 40212, 1024, 804, 4499, 13, 1061, 22557, 62861, 279, 12287, 314, 23963, 321, 1761, 494, 9939, 5981, 75278, 5028, 264, 854, 11, 303, 264, 2944, 13362, 4128, 9896, 440, 55350, 34382]
+ right: [271, 760, 3255, 10695, 46626, 11, 264, 3777, 24309, 852, 18144, 314, 15828, 13, 2985, 48681, 494, 1024, 6351, 11, 1292, 44669, 310, 25878, 1024, 4752, 17020, 321, 9297, 4829, 10650, 11, 40212, 1024, 804, 4499, 13, 1061, 22557, 20659, 20730, 314, 638, 12, 10024, 663, 321, 279, 15420, 314, 31924, 18144, 75278, 5028, 264, 854, 11, 303, 264, 55350, 5983, 32469, 22152, 539]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test qwen4_gpu_matches_cpu ... FAILED
+
+failures:
+
+failures:
+    qwen4_gpu_matches_cpu
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 28 filtered out; finished in 13.61s
+
+error: test failed, to rerun pass `--test gpu_model`
+###### A exit=101 ######
+
+###### patching a copy: assert at 493 and 496 become prints ######
+patched
+
+###### B: instrumented test, STRATA_FIXED_EXPERTS=1 ######
+   Compiling rusting_strata v1.8.1 (/home/edward/src/rs333w)
+    Finished `release` profile [optimized + debuginfo] target(s) in 36.70s
+     Running tests/gpu_model.rs (target/release/deps/gpu_model-8186f6228a349aba)
+
+running 1 test
+[02:38:03] reading 18463 MB of Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf into the page cache in the background
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:38:09] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+[02:38:11] dense weights: 30 arena chunks, 1894 MB of them used
+[02:38:11] GPU memory: 2540 MB for weights and state (KV 5 MB for 256 tokens, prefill 82 MB), 8604 of 10240 experts on the GPU in 12933 MB
+hip row 0: argmax 2614 vs 2614, max |dlogit| 0.2449 (range 21.55)
+hip row 1: argmax 314 vs 314, max |dlogit| 0.5512 (range 26.07)
+hip row 2: argmax 279 vs 279, max |dlogit| 0.9586 (range 24.67)
+hip row 3: argmax 369 vs 369, max |dlogit| 0.8528 (range 28.73)
+hip row 4: argmax 11751 vs 11751, max |dlogit| 0.5961 (range 27.23)
+hip row 5: argmax 13 vs 13, max |dlogit| 1.9118 (range 29.62)
+hip row 6: argmax 561 vs 561, max |dlogit| 1.1524 (range 25.49)
+hip row 7: argmax 6511 vs 6511, max |dlogit| 1.2197 (range 27.13)
+hip row 8: argmax 314 vs 314, max |dlogit| 1.1676 (range 29.35)
+hip row 9: argmax 9338 vs 9338, max |dlogit| 1.1500 (range 26.31)
+hip row 10: argmax 2614 vs 2614, max |dlogit| 0.2714 (range 21.55)
+hip row 11: argmax 314 vs 314, max |dlogit| 2.3592 (range 26.07)
+hip row 12: argmax 279 vs 279, max |dlogit| 0.7941 (range 24.67)
+hip row 13: argmax 369 vs 369, max |dlogit| 0.9105 (range 28.73)
+hip row 14: argmax 9338 vs 9338, max |dlogit| 1.1696 (range 26.31)
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:38:12] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip, split false
+[02:38:14] dense weights: 31 arena chunks, 1924 MB of them used
+[02:38:14] GPU memory: 0 MB for weights and state (KV 10 MB for 512 tokens, prefill 85 MB), 8345 of 10496 experts on the GPU in 12581 MB
+short 32 k 1: drafts accepted 13/25
+RESULT split=false short=32 k=1 MISMATCH_AT=15 spec=279 plain=48681 accepted=13/25
+ACCEPT split=false short=32: 13/25 ok(3*ok>=made)
+short 32 k 2: drafts accepted 13/27
+RESULT split=false short=32 k=2 MISMATCH_AT=15 spec=279 plain=48681 accepted=13/27
+short 32 k 3: drafts accepted 13/29
+RESULT split=false short=32 k=3 MISMATCH_AT=15 spec=279 plain=48681 accepted=13/29
+short 1 k 1: drafts accepted 23/34
+RESULT split=false short=1 k=1 MISMATCH_AT=1 spec=623 plain=760 accepted=23/34
+short 1 k 2: drafts accepted 23/40
+RESULT split=false short=1 k=2 MISMATCH_AT=1 spec=623 plain=760 accepted=23/40
+short 1 k 3: drafts accepted 23/46
+RESULT split=false short=1 k=3 MISMATCH_AT=1 spec=623 plain=760 accepted=23/46
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:38:23] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip, split true
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:38:23] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+[02:38:23] device 0 (hip): layers 0..20, host-to-VRAM copy 7843 MB/s
+[02:38:23] note: STRATA_EXPERT_MB=1024 override active (reported free device heap: 14653 MB)
+[02:38:23] dense weights: 15 arena chunks, 949 MB of them used
+[02:38:23] GPU memory: 1194 MB for weights and state (KV 5 MB for 512 tokens, prefill 85 MB), 720 of 5120 experts on the GPU in 1024 MB
+[02:38:23] device 1 (hip): layers 20..40, host-to-VRAM copy 9110 MB/s
+[02:38:23] note: STRATA_EXPERT_MB=1024 override active (reported free device heap: 11937 MB)
+[02:38:23] dense weights: 16 arena chunks, 975 MB of them used
+[02:38:23] GPU memory: 1692 MB for weights and state (KV 5 MB for 512 tokens, prefill 85 MB), 640 of 5376 experts on the GPU in 1017 MB
+short 32 k 1: drafts accepted 17/30
+RESULT split=true short=32 k=1 MISMATCH_AT=23 spec=21588 plain=25878 accepted=17/30
+ACCEPT split=true short=32: 17/30 ok(3*ok>=made)
+short 32 k 2: drafts accepted 17/32
+RESULT split=true short=32 k=2 MISMATCH_AT=23 spec=21588 plain=25878 accepted=17/32
+short 32 k 3: drafts accepted 17/34
+RESULT split=true short=32 k=3 MISMATCH_AT=23 spec=21588 plain=25878 accepted=17/34
+short 1 k 1: drafts accepted 28/36
+RESULT split=true short=1 k=1 MISMATCH_AT=1 spec=623 plain=760 accepted=28/36
+short 1 k 2: drafts accepted 28/42
+RESULT split=true short=1 k=2 MISMATCH_AT=1 spec=623 plain=760 accepted=28/42
+short 1 k 3: drafts accepted 28/48
+RESULT split=true short=1 k=3 MISMATCH_AT=1 spec=623 plain=760 accepted=28/48
+test qwen4_gpu_matches_cpu ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 40.93s
+
+###### B exit=0 ######
+
+###### C: instrumented test, baseline (no STRATA_FIXED_EXPERTS, no STRATA_EXPERT_MB) ######
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.04s
+     Running tests/gpu_model.rs (target/release/deps/gpu_model-8186f6228a349aba)
+
+running 1 test
+[02:38:44] reading 18463 MB of Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf into the page cache in the background
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:38:50] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+[02:38:50] expert profile: /home/edward/.cache/rusting_strata/profile-qwen4exp-40x256-912.f32
+[02:38:52] dense weights: 30 arena chunks, 1894 MB of them used
+[02:38:52] GPU memory: 2540 MB for weights and state (KV 5 MB for 256 tokens, prefill 82 MB), 8604 of 10240 experts on the GPU in 12933 MB
+hip row 0: argmax 2614 vs 2614, max |dlogit| 0.2872 (range 21.55)
+hip row 1: argmax 314 vs 314, max |dlogit| 0.4872 (range 26.07)
+hip row 2: argmax 279 vs 279, max |dlogit| 0.1989 (range 24.67)
+hip row 3: argmax 369 vs 369, max |dlogit| 0.9988 (range 28.73)
+hip row 4: argmax 11751 vs 11751, max |dlogit| 0.8702 (range 27.23)
+hip row 5: argmax 13 vs 13, max |dlogit| 1.2438 (range 29.62)
+hip row 6: argmax 561 vs 561, max |dlogit| 1.0962 (range 25.49)
+hip row 7: argmax 6511 vs 6511, max |dlogit| 1.3797 (range 27.13)
+hip row 8: argmax 314 vs 314, max |dlogit| 1.5613 (range 29.35)
+hip row 9: argmax 9338 vs 9338, max |dlogit| 1.1806 (range 26.31)
+hip row 10: argmax 2614 vs 2614, max |dlogit| 0.2345 (range 21.55)
+hip row 11: argmax 314 vs 314, max |dlogit| 2.2470 (range 26.07)
+hip row 12: argmax 279 vs 279, max |dlogit| 0.2042 (range 24.67)
+hip row 13: argmax 369 vs 369, max |dlogit| 1.0511 (range 28.73)
+hip row 14: argmax 9338 vs 9338, max |dlogit| 1.1696 (range 26.31)
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:38:53] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip, split false
+[02:38:53] expert profile: /home/edward/.cache/rusting_strata/profile-qwen4exp-40x256-912.f32
+[02:38:55] dense weights: 31 arena chunks, 1924 MB of them used
+[02:38:55] GPU memory: 0 MB for weights and state (KV 10 MB for 512 tokens, prefill 85 MB), 8345 of 10496 experts on the GPU in 12581 MB
+short 32 k 1: drafts accepted 24/34
+RESULT split=false short=32 k=1 MISMATCH_AT=1 spec=623 plain=760 accepted=24/34
+ACCEPT split=false short=32: 24/34 ok(3*ok>=made)
+short 32 k 2: drafts accepted 24/40
+RESULT split=false short=32 k=2 MISMATCH_AT=1 spec=623 plain=760 accepted=24/40
+short 32 k 3: drafts accepted 24/46
+RESULT split=false short=32 k=3 MISMATCH_AT=1 spec=623 plain=760 accepted=24/46
+short 1 k 1: drafts accepted 21/34
+RESULT split=false short=1 k=1 MISMATCH_AT=15 spec=279 plain=48681 accepted=21/34
+short 1 k 2: drafts accepted 21/36
+RESULT split=false short=1 k=2 MISMATCH_AT=15 spec=279 plain=48681 accepted=21/36
+short 1 k 3: drafts accepted 21/38
+RESULT split=false short=1 k=3 MISMATCH_AT=15 spec=279 plain=48681 accepted=21/38
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:39:03] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip, split true
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[02:39:03] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+[02:39:03] device 0 (hip): layers 0..20, host-to-VRAM copy 7753 MB/s
+[02:39:03] note: STRATA_EXPERT_MB=1024 override active (reported free device heap: 14653 MB)
+[02:39:03] expert profile: /home/edward/.cache/rusting_strata/profile-qwen4exp-40x256-912.f32
+[02:39:03] dense weights: 15 arena chunks, 949 MB of them used
+[02:39:03] GPU memory: 1194 MB for weights and state (KV 5 MB for 512 tokens, prefill 85 MB), 720 of 5120 experts on the GPU in 1024 MB
+[02:39:03] device 1 (hip): layers 20..40, host-to-VRAM copy 8705 MB/s
+[02:39:03] note: STRATA_EXPERT_MB=1024 override active (reported free device heap: 11937 MB)
+[02:39:03] expert profile: /home/edward/.cache/rusting_strata/profile-qwen4exp-40x256-912.f32
+[02:39:03] dense weights: 16 arena chunks, 975 MB of them used
+[02:39:03] GPU memory: 1692 MB for weights and state (KV 5 MB for 512 tokens, prefill 85 MB), 640 of 5376 experts on the GPU in 1017 MB
+short 32 k 1: drafts accepted 27/35
+RESULT split=true short=32 k=1 MISMATCH_AT=2 spec=279 plain=264 accepted=27/35
+ACCEPT split=true short=32: 27/35 ok(3*ok>=made)
+short 32 k 2: drafts accepted 27/44
+RESULT split=true short=32 k=2 MISMATCH_AT=2 spec=279 plain=264 accepted=27/44
+short 32 k 3: drafts accepted 27/53
+RESULT split=true short=32 k=3 MISMATCH_AT=2 spec=279 plain=264 accepted=27/53
+short 1 k 1: drafts accepted 11/25
+RESULT split=true short=1 k=1 MISMATCH_AT=13 spec=18144 plain=3078 accepted=11/25
+short 1 k 2: drafts accepted 11/27
+RESULT split=true short=1 k=2 MISMATCH_AT=13 spec=18144 plain=3078 accepted=11/27
+short 1 k 3: drafts accepted 11/29
+RESULT split=true short=1 k=3 MISMATCH_AT=13 spec=18144 plain=3078 accepted=11/29
+test qwen4_gpu_matches_cpu ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 40.24s
+
+###### C exit=0 ######
+
+=== restoring the test file ===
+=== restoring 8088 ===
+8088 up after 1s
+8088=200

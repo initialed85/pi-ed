@@ -1,0 +1,155 @@
+===== win-kernels.out =====
+=== model ===
+-rw-r--r-- 1 edward edward 2740937888 Dec 10 00:51 /home/edward/Projects/Home/Strata-data/models/small/Qwen3.5-4B-Q4_K_M.gguf
+=== stopping serve ===
+serve stopped
+8088 while down: 000
+=== vram free after stop ===
+used_MB=71 total_MB=16304
+=== gemvn_matches_gemv ===
+gemvn exit=0
+=== full kernels suite ===
+kernels exit=101
+=== restoring serve ===
+8088 up after 1s
+8088 final: 200
+=== WINDOW DONE ===
+===== k-gemvn.log =====
+   Compiling rusting_strata v1.8.1 (/home/edward/src/rs333w)
+    Finished `release` profile [optimized + debuginfo] target(s) in 23.44s
+     Running tests/kernels.rs (target/release/deps/kernels-66c6a69596d8f16e)
+
+running 1 test
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[00:54:04] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip
+[00:54:04] reading 2613 MB of Qwen3.5-4B-Q4_K_M.gguf into the page cache in the background
+SKIP: default-model checks on /home/edward/Projects/Home/Strata-data/models/small/Qwen3.5-4B-Q4_K_M.gguf
+test gemvn_matches_gemv ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.27s
+
+gemvn exit=0
+===== k-gemvn-instr.log =====
+   Compiling rusting_strata v1.8.1 (/home/edward/src/rs333w)
+    Finished `release` profile [optimized + debuginfo] target(s) in 23.54s
+     Running tests/kernels.rs (target/release/deps/kernels-66c6a69596d8f16e)
+
+running 1 test
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[00:56:46] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+backend hip
+[00:56:46] reading 2613 MB of Qwen3.5-4B-Q4_K_M.gguf into the page cache in the background
+exercising ty=Q4_K name=blk.0.attn_gate.weight rows=4096 cols=2560
+exercising ty=Q5_K name=blk.0.attn_qkv.weight rows=8192 cols=2560
+exercising ty=Q6_K name=blk.0.ffn_down.weight rows=2560 cols=9216
+exercising ty=Q8_0 name=blk.0.ssm_alpha.weight rows=32 cols=2560
+SKIP: default-model checks on /home/edward/Projects/Home/Strata-data/models/small/Qwen3.5-4B-Q4_K_M.gguf
+test gemvn_matches_gemv ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.31s
+
+===== k-vk.log =====
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/kernels.rs (target/release/deps/kernels-66c6a69596d8f16e)
+
+running 1 test
+SKIP: cuda (filtered)
+ATTENTION: default value of option radv_device_coherent_memory overridden by environment.
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+[00:55:58] vulkan device 0: AMD Radeon RX 9070 XT (RADV GFX1201)
+SKIP: hip (filtered)
+test tensor_scale_applies_to_all_gpu_ops ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.20s
+
+===== k-hip3.log =====
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/kernels.rs (target/release/deps/kernels-66c6a69596d8f16e)
+
+running 1 test
+SKIP: cuda (filtered)
+SKIP: vulkan (filtered)
+[00:56:01] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+
+thread 'tensor_scale_applies_to_all_gpu_ops' (1221487) panicked at tests/kernels.rs:2601:17:
+hip F8_E4M3 gemm_dense act=0 scaled: rel err 2.6000028
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tensor_scale_applies_to_all_gpu_ops ... FAILED
+
+failures:
+
+failures:
+    tensor_scale_applies_to_all_gpu_ops
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.22s
+
+error: test failed, to rerun pass `--test kernels`
+===== k-all.log (failure + result lines) =====
+11:test attn_decode_bandwidth ... ignored
+59:test argmax_rows_matches_ops_argmax ... ok
+60:test attn_prefill_extreme_first_key ... ok
+61:test deltanet_gates_match_ssm_gates ... ok
+62:test gemm_expert_throughput ... ignored
+63:test gemm_throughput ... ignored
+64:test gemv_bandwidth ... ignored
+71:test gemv_byte_budget_matches_issue ... ok
+77:test attn_decode_sink_and_window_match_cpu ... ok
+81:test deltanet_chunk_matches_steps ... ok
+88:test attn_prefill_sink_and_window_match_cpu ... ok
+94:test conv_seq_matches_steps ... ok
+98:test attn_prefill_qsa_mask_all_ones_matches_unmasked ... ok
+102:test conv_silu_l2_matches_l2_norm ... ok
+107:test elementwise_ops_match_cpu ... ok
+122:test dequant_and_gemv_match_reference_for_every_type ... ok
+132:test f16_weight_uploads_as_f32 ... ok
+137:test idx_score_matches_cpu ... ok
+144:test hc_fused_kernels_match_unfused_bits ... ok
+148:test ink_kernels_match_reference ... ok
+154:test hc_and_ple_kernels_match_reference ... ok
+158:test ink_pos_kernels_match_fixed_pos ... ok
+165:test gemvq2_silu_matches_gemvq2_then_hc_silu ... ok
+170:test ink_prefill_and_batch_match_decode ... ok
+177:test lora_rows_matches_host ... ok
+183:test gemvn_matches_gemv ... ok
+188:test moe_combine_seq_matches_cpu ... ok
+190:test random_tensor_scales_are_finite ... ok
+200:test moe_mailbox_round_trip ... ok
+204:test moe_gemv_selects_experts ... ok
+208:test moe_combine_ungated_shared_multitoken ... ok
+210:test qsa_chunk_kernels_match_per_row_kernels ... ok
+223:test qsa_selection_orders_tied_blocks ... ok
+227:test rms_norm_q_matches_quant_xq ... ok
+232:test hadamard_matches_matrix_product ... ok
+242:test norm_rope_and_gate_ops_match_cpu ... ok
+250:test router_topk_matches_ops_top_k ... ok
+254:test situ_q_and_softcap_match_reference ... ok
+257:test router_topk_sigmoid_matches_cpu ... ok
+273:test same_x_inside_batch_falls_back_when_x_is_not_quantized ... ok
+275:test ssm_gates_match_across_backends ... ok
+276:test swiglu_q2_matches_two_swiglu_q ... ok
+279:thread 'tensor_scale_applies_to_all_gpu_ops' (1220684) panicked at tests/kernels.rs:2601:17:
+280:hip F8_E4M3 gemm_dense act=0 scaled: rel err 2.6000028
+283:test tensor_scale_applies_to_all_gpu_ops ... FAILED
+284:test topk_rows_matches_host ... ok
+289:test gemm_matches_reference_for_every_type ... ok
+329:test gemv_partial_superblocks_and_q2_0 ... ok
+363:test small_batch_gemm_matches_tile_gemm ... ok
+368:test attn_prefill_matches_decode ... ok
+712:test vulkan_type_matrix ... ok
+713:test int8_gemm_dense_matches_reference ... ok
+720:test result: FAILED. 45 passed; 1 failed; 4 ignored; 0 measured; 0 filtered out; finished in 10.07s
+===== k-all.log lines 275-285 =====
+test ssm_gates_match_across_backends ... ok
+test swiglu_q2_matches_two_swiglu_q ... ok
+attn_decode pos 5 nh 32 nkv 8 hd 128 gq_min 2048: rel err vs CPU 9.13e-8, 0 of 409600 differ from the first backend
+
+thread 'tensor_scale_applies_to_all_gpu_ops' (1220684) panicked at tests/kernels.rs:2601:17:
+hip F8_E4M3 gemm_dense act=0 scaled: rel err 2.6000028
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+Q6_K     blk.0.ffn_down.weight: gemm rel err 1.86e-6
+test tensor_scale_applies_to_all_gpu_ops ... FAILED
+test topk_rows_matches_host ... ok
+attn_prefill_128 nh 32 nkv 8 gq_min 2048: rel err vs decode 6.24e-5

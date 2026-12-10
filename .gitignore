@@ -40,3 +40,4 @@ coverage/
 .pi/cache-warm/
 .pi/stream-loop/
 .pi/truncated-continue/
+scratch

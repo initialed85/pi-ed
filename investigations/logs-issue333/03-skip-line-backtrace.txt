@@ -1,0 +1,3 @@
+CALLER Backtrace [{ fn: "kernels::common::is_default_model", file: "./tests/common/mod.rs", line: 23 }, { fn: "kernels::gemvn_matches_gemv", file: "./tests/kernels.rs", line: 226
+test gemvn_matches_gemv ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.32s

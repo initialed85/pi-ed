@@ -1,0 +1,35 @@
+=== head ===
+71c8bf1d0679d999acfa217f978c1094102a4ab6
+=== stopping serve ===
+wait 1: used_MB=16279
+wait 2: used_MB=16279
+wait 3: used_MB=16279
+wait 4: used_MB=16279
+wait 5: used_MB=16279
+wait 6: used_MB=16279
+wait 7: used_MB=16279
+wait 8: used_MB=16279
+wait 9: used_MB=16279
+wait 10: used_MB=16279
+wait 11: used_MB=16279
+wait 12: used_MB=16279
+wait 13: used_MB=16279
+wait 14: used_MB=16279
+wait 15: used_MB=16279
+wait 16: used_MB=16279
+wait 17: used_MB=16279
+wait 18: used_MB=16279
+wait 19: used_MB=16279
+wait 20: used_MB=16279
+=== full kernels suite on HIP, VRAM free ===
+exit=0
+test result: ok. 46 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 10.65s
+=== single test that failed, alone, VRAM free ===
+test attn_prefill_sink_and_window_match_cpu ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.18s
+=== single test tensor_scale, alone, VRAM free ===
+test tensor_scale_applies_to_all_gpu_ops ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.20s
+=== restoring 8088 ===
+8088 up after 1s
+8088=200

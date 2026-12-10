@@ -1,0 +1,39 @@
+=== provenance ===
+6a05729085d753149ee5d29b3442a7285824479d
+7.2.4
+STRATA_MODEL=/home/edward/Projects/Home/Strata-data/models/small/Qwen3.5-4B-Q4_K_M.gguf
+=== vram before hip control (serve up) ===
+used_MB=16234 total_MB=16304
+1
+=== hip control rerun ===
+thread 'tensor_scale_applies_to_all_gpu_ops' (1222617) panicked at tests/kernels.rs:2601:17:
+hip F8_E4M3 gemm_dense act=0 scaled: rel err 2.6000028
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.23s
+=== source at 2595-2605 ===
+                let want_m: Vec<f32> = base_y.iter().zip(&init).map(|(&v, &y0)| match act {
+                    0 => v,
+                    1 => (y0 / (1.0 + (-y0).exp())) * v,
+                    _ => y0 + v,
+                }).collect();
+                let e = rel_l2(&got_m, &want_m);
+                assert!(e <= 5e-4, "{bk} {} gemm_dense act={act} scaled: rel err {e}", ty.name());
+            }
+        }
+    }
+}
+=== enclosing fn ===
+2513: fn tensor_scale_applies_to_all_gpu_ops() {
+=== is_default_model ===
+}
+
+/// True for the default model, wherever it is stored (`STRATA_MODEL` pointing at a copy with the same file name
+/// counts); tests of its exact shapes and type mix skip those checks on any other.
+pub fn is_default_model(p: &std::path::Path) -> bool {
+    let d = p.file_name().is_some() && p.file_name() == std::path::Path::new(DEFAULT_MODEL).file_name();
+    if !d { eprintln!("SKIP: default-model checks on {}", p.display()); }
+    d
+}
+used_MB=16234 total_MB=16304
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.20s
+=== serve still up? ===
+8088=200

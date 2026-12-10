@@ -1,0 +1,12 @@
+=== 493 ===
+                assert_eq!(spec, plain, "short {short} k {k}");
+=== 496 ===
+                if k == 1 && short > 1 { assert!(3 * ok >= made, "acceptance {ok}/{made}"); }
+=== enclosing fn ===
+449: fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
+=== 451-452 (the loop) ===
+    for (split, (bk, gpu)) in [false, true].into_iter().flat_map(|sp| common::backends().into_iter().map(move |b| (sp, b))) {
+        eprintln!("backend {bk}, split {split}");
+=== git clean? ===
+(end)
+71c8bf1
