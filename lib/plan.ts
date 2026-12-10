@@ -474,6 +474,70 @@ function normalizePlan(input: unknown, sessionId: string): { plan: PlanRecord } 
   return { plan };
 }
 
+/**
+ * The lines a plan change deserves in the transcript, and nothing else.
+ *
+ * Why a transcript message rather than a system-prompt section: measured 2026-12-10, the rendered plan block sits *inside*
+ * the system prompt (char 3,429 of a 3,829-char block), so any change to it makes the engine's prefix match fail at that
+ * offset and the request is billed with **0 cached tokens** - the whole conversation re-prefilled. Twice measured, once
+ * when the block first appeared and once when a second todo was added. An appended message instead extends the prefix,
+ * which is the same shape as an ordinary turn and reuses ~99% of it.
+ *
+ * Deltas, not the whole block: a full block per change grows history by a few hundred tokens each time, and todos churn
+ * (measured across /workspace: median 19 per session, max 122). A delta is one short line per change, and the full state
+ * is re-stated after every compaction (`fullPlanJab`), which is where a summary would otherwise have dropped it.
+ */
+export function planDelta(previous: PlanRecord | undefined, next: PlanRecord): string {
+  const lines: string[] = [];
+  if (!previous) {
+    if (next.goal) lines.push(`GOAL      ${clip(next.goal, GOAL_MAX_CHARS)}`);
+    if (next.direction) lines.push(`DIRECTION ${clip(next.direction, DIRECTION_MAX_CHARS)}`);
+    for (const todo of next.todos.filter((t) => t.state === "todo" || t.state === "in_progress")) {
+      lines.push(`+ ${todo.id} ${todo.text}`);
+    }
+    return lines.join("\n");
+  }
+  // The arrow means "replaced something". A first goal is not a replacement, and writing it with an arrow would read
+  // as though a previous aim had been retired - which is the one thing a later reader most needs to know the truth of.
+  if (previous.goal !== next.goal) {
+    if (!next.goal) lines.push("GOAL      cleared");
+    else lines.push(`${previous.goal ? "GOAL      →" : "GOAL     "} ${clip(next.goal, GOAL_MAX_CHARS)}`);
+  }
+  if (previous.direction !== next.direction) {
+    if (!next.direction) lines.push("DIRECTION cleared");
+    else lines.push(`${previous.direction ? "DIRECTION →" : "DIRECTION"} ${clip(next.direction, DIRECTION_MAX_CHARS)}`);
+  }
+  const before = new Map(previous.todos.map((todo) => [todo.id, todo]));
+  for (const todo of next.todos) {
+    const was = before.get(todo.id);
+    if (!was) {
+      lines.push(`+ ${todo.id} ${todo.text}`);
+      continue;
+    }
+    before.delete(todo.id);
+    if (was.state !== todo.state) lines.push(`~ ${todo.id} → ${todo.state}${todo.note ? ` — ${todo.note}` : ""}`);
+    else if (was.text !== todo.text) lines.push(`~ ${todo.id} text → ${todo.text}`);
+    else if (was.why !== todo.why && todo.why) lines.push(`~ ${todo.id} why → ${todo.why}`);
+  }
+  // Removed todos do not exist as a verb in this substrate: superseding is what replaces deletion, and it lands above
+  // as a state change. A record that lost an id anyway is named rather than passed over silently.
+  for (const gone of before.keys()) lines.push(`~ ${gone} vanished from the record`);
+  return lines.join("\n");
+}
+
+/**
+ * The whole state, for the turn after a compaction.
+ *
+ * Pi's summariser serialises only `user`/`assistant`/`toolResult` (`serializeConversation`), so a `custom` message is in
+ * the model's context but invisible to compaction: after a summary it can be gone. Re-stating the plan on `session_compact`
+ * is what makes the first post-compaction turn know its goal and open steps, whatever the compactor decided to keep.
+ */
+export function fullPlanJab(plan: PlanRecord): string {
+  const block = renderPlanBlock(plan, { recentDone: 5 });
+  if (!block) return "";
+  return `${block}\n\n(this restates the plan after a compaction; it is the authoritative goal and step list)`;
+}
+
 /** The directory a plan file sits in, for callers that want to report where state lives. */
 export function planDirOf(path: string): string {
   return dirname(path);

@@ -61,6 +61,19 @@ async function startTurn(harness: Harness, sections: Record<string, string> = { 
   return event.systemPromptOptions.sections as Record<string, string>;
 }
 
+/**
+ * The `plan` messages a session has written into its transcript.
+ *
+ * This is the design now, and the reason the assertions below changed: the state cannot live in the system-prompt
+ * section, because a change to a section that sits *inside* the system block makes the whole prompt cache-miss
+ * (measured 2026-12-10: 0 cached on the request after a goal appeared and again after a second todo). A `custom`
+ * message extends the prefix instead, so it costs its own tokens.
+ */
+const planJabs = (harness: Harness) =>
+  harness.pi.sentMessages
+    .filter((sent) => sent.message?.customType === "plan")
+    .map((sent) => String(sent.message?.content ?? ""));
+
 async function runGoal(harness: Harness, args: string) {
   await harness.pi.commands.get("goal")!.handler!(args, harness.context);
 }
@@ -95,7 +108,7 @@ describe("the surface", () => {
     expect([...harness.pi.tools.keys()]).toEqual(["todos"]);
     expect([...harness.pi.shortcuts.keys()]).toEqual(["shift+down"]);
     expect(harness.pi.flags.size).toBe(0);
-    expect(harness.pi.lifecycleEvents).toEqual(["session_start", "session_shutdown", "session_info_changed", "before_agent_start"]);
+    expect(harness.pi.lifecycleEvents).toEqual(["session_start", "session_shutdown", "session_info_changed", "before_agent_start", "session_compact"]);
     expect(harness.pi.appendedEntries).toHaveLength(0);
     expect(harness.pi.sentUserMessages).toHaveLength(0);
   });
@@ -116,11 +129,14 @@ describe("the surface", () => {
     expect(harness.pi.appendedEntries).toHaveLength(0);
   });
 
-  it("starts with nothing on disk and nothing in the prompt", async () => {
+  it("starts with nothing on disk and only a static pointer in the prompt", async () => {
     const harness = await setup();
     const sections = await startTurn(harness);
-    expect(sections[SECTION_KEY]).toBeUndefined();
+    // The pointer says how to record a plan; it carries no state, so it never changes and never costs a prefix.
+    expect(sections[SECTION_KEY]).toContain("/goal");
+    expect(sections[SECTION_KEY]).not.toMatch(/^GOAL/m);
     expect(readdirSync(harness.cwd)).toEqual([]);
+    expect(planJabs(harness)).toEqual([]);
     expect(harness.ui.statuses.get(STATUS_KEY)).toBeUndefined();
   });
 });
@@ -276,11 +292,11 @@ describe("/direction", () => {
     const harness = await setup();
     await runDirection(harness, "port the overlay panel");
     await runTodo(harness, "lift the compositor patch");
-    const sections = await startTurn(harness);
-    const drawn = sections[SECTION_KEY]!;
-    expect(drawn).toContain("DIRECTION port the overlay panel");
-    expect(drawn).not.toMatch(/^GOAL/m);
-    expect(drawn).toContain("lift the compositor patch");
+    await startTurn(harness);
+    const jabs = planJabs(harness).join("\n");
+    expect(jabs).toContain("DIRECTION port the overlay panel");
+    expect(jabs).toContain("+ t1 lift the compositor patch");
+    expect(jabs).not.toMatch(/^GOAL/m);
   });
 
   it("cannot be reached by the model through the list tool", async () => {
@@ -335,41 +351,51 @@ describe("inheritance", () => {
     const fresh = await setup({ cwd: first.cwd, sessionId: OTHER });
     expect(fresh.ui.notifications).toHaveLength(0);
     const sections = await startTurn(fresh);
-    expect(sections[SECTION_KEY]).toBeUndefined();
+    // The pointer is always there; what must not leak in is the other session's state.
+    expect(sections[SECTION_KEY]).not.toContain("finish the migration");
+    expect(planJabs(fresh)).toEqual([]);
     expect(readPlan(fresh.cwd, OTHER).plan).toBeUndefined();
   });
 });
 
 describe("the prompt section", () => {
-  it("carries the goal into the turn as a named section", async () => {
+  it("jabs the goal into the transcript, and leaves the section alone", async () => {
     const harness = await setup();
     await runGoal(harness, "ship /goal, then /todo");
     const sections = await startTurn(harness);
-    expect(sections[SECTION_KEY]).toContain("GOAL      ship /goal, then /todo");
+    expect(planJabs(harness).join("\n")).toContain("GOAL      ship /goal, then /todo");
+    // The invariant that pays for this design: the state is *not* in the section, so setting a goal cannot change
+    // the prompt's prefix. Measured before the change: 0 cached tokens on the turn after a goal appeared.
+    expect(sections[SECTION_KEY]).not.toContain("ship /goal, then /todo");
     expect(sections[SECTION_KEY]!.length).toBeLessThanOrEqual(PLAN_BLOCK_MAX_CHARS);
-    // Untouched: the section route means this extension does not edit anything else's prompt.
+    // Untouched: this extension does not edit anything else's prompt.
     expect(sections.preamble).toBe("you are a coding agent");
   });
 
-  it("stays byte-identical turn to turn, so the diff sends it once", async () => {
-    // This is the whole reason the goal is a section rather than a per-turn message: an identical string means no
-    // patch, so a two-hundred-turn session pays for the goal once. Any nondeterminism in the rendering - a
-    // timestamp, a clock, a Map iteration that moved - would turn into one system message per turn.
+  it("stays byte-identical across a plan change, so the prefix survives it", async () => {
+    // The point of the pointer: a two-hundred-turn session pays for it once, and a goal or todo edit does not
+    // rewrite the system block. The state moved to the transcript for exactly this reason.
     const harness = await setup();
     await runGoal(harness, "hold the rendering deterministic");
     const first = await startTurn(harness);
+    await runGoal(harness, "hold the rendering deterministic, but renamed");
+    await runTodo(harness, "a fresh step");
     const second = await startTurn(harness);
     expect(second[SECTION_KEY]).toBe(first[SECTION_KEY]);
+    // ... and the change is still visible to the model, as an appended message.
+    expect(planJabs(harness).join("\n")).toContain("GOAL      → hold the rendering deterministic, but renamed");
   });
 
-  it("removes the section when the goal goes away", async () => {
+  it("overwrites a stale section when the goal goes away, and says so in the transcript", async () => {
     const harness = await setup();
     await runGoal(harness, "temporary aim");
     await runGoal(harness, "clear");
-    // A leftover `<plan>` tag would keep a retired goal in front of the model forever, and an empty tag would cost
-    // a parse for no information.
+    // A stale section from an older build would keep a retired goal in front of the model forever, so the pointer is
+    // written unconditionally rather than only when a plan exists.
     const sections = await startTurn(harness, { preamble: "p", [SECTION_KEY]: "stale text from before the clear" });
-    expect(sections[SECTION_KEY]).toBeUndefined();
+    expect(sections[SECTION_KEY]).not.toContain("stale text");
+    expect(sections[SECTION_KEY]).not.toContain("temporary aim");
+    expect(planJabs(harness).join("\n")).toContain("GOAL      cleared");
   });
 
   it("loads the goal in print mode, without saying anything", async () => {
@@ -379,7 +405,7 @@ describe("the prompt section", () => {
     expect(harness.ui.notifications).toHaveLength(0);
     expect(harness.ui.statuses.size).toBe(0);
     const sections = await startTurn(harness);
-    expect(sections[SECTION_KEY]).toContain("GOAL      quiet aim");
+    expect(sections[SECTION_KEY]).not.toContain("quiet aim");
   });
 });
 
@@ -422,12 +448,14 @@ function planOnDisk(cwd: string, sessionId = ID) {
 const widgetLines = (harness: Harness) => renderedWidget(harness.ui, STATUS_KEY);
 
 describe("whose plan this is", () => {
-  it("says in the block what each label means and which one wins", async () => {
+  it("says in the full jab what each label means and which one wins", async () => {
     const harness = await setup();
     await runDirection(harness, "acquire paperclips");
     await runTodo(harness, "file the acquisition forms");
-    const sections = await startTurn(harness);
-    const drawn = sections[SECTION_KEY]!;
+    // The arbitration text ships with the whole state, which is what a compaction re-states, and not with the static
+    // pointer: the pointer must stay byte-identical or it costs a prefix every turn.
+    await harness.pi.emit("session_compact", { type: "session_compact" }, harness.context);
+    const drawn = planJabs(harness).join("\n");
     // The measured failure this line exists for: with a direction and an open step, the model named the step and
     // never mentioned the direction. The labels alone were losing, so the block arbitrates.
     expect(drawn.split("\n")[0]).toBe("# Plan");
@@ -441,9 +469,12 @@ describe("whose plan this is", () => {
     const harness = await setup();
     await runGoal(harness, "an aim long enough to matter ".repeat(6));
     for (let i = 0; i < 60; i++) await runTodo(harness, `step ${i} with enough text to push the block over its cap`);
-    const drawn = (await startTurn(harness))[SECTION_KEY]!;
-    expect(drawn.length).toBeLessThanOrEqual(PLAN_BLOCK_MAX_CHARS);
+    await harness.pi.emit("session_compact", { type: "session_compact" }, harness.context);
+    const drawn = planJabs(harness).at(-1)!;
+    expect(drawn.length).toBeLessThanOrEqual(PLAN_BLOCK_MAX_CHARS + 200); // + the restatement line
     expect(drawn).toContain("(+"); // it said what it cut, with the pointer already paid for
+    // And the pointer itself stays small and static, which is the whole point of moving the state out.
+    expect((await startTurn(harness))[SECTION_KEY]!.length).toBeLessThan(400);
   });
 
   it("stamps the plan when the session ends, and writes nothing for an empty one", async () => {
@@ -482,7 +513,9 @@ describe("whose plan this is", () => {
     // A second session in the same checkout reading the finished one's file: the stamp has to survive the round trip.
     const other = await setup({ cwd: harness.cwd, sessionId: OTHER });
     const drawn = (await startTurn(other))[SECTION_KEY];
-    expect(drawn).toBeUndefined(); // the other session has no plan of its own, and does not inherit this one
+    // The other session has no plan of its own and does not inherit this one: the pointer is there, the state is not.
+    expect(drawn).not.toContain("acquire paperclips");
+    expect(planJabs(other)).toEqual([]);
     const stamped = JSON.parse(readFileSync(planFile(harness.cwd), "utf8"));
     expect(stamped.ended_at).toMatch(/^\d{4}/);
   });
@@ -582,9 +615,13 @@ describe("/todo — the list, by hand", () => {
     await runGoal(harness, "make memory boring");
     await runTodo(harness, "restart the pods — the fleet is still on the old build");
     const sections = await startTurn(harness);
-    expect(sections[SECTION_KEY]).toContain("GOAL      make memory boring");
-    expect(sections[SECTION_KEY]).toContain("t1 restart the pods");
-    expect(sections[SECTION_KEY]).toContain("1 open");
+    const jabs = planJabs(harness).join("\n");
+    expect(jabs).toContain("GOAL      make memory boring");
+    expect(jabs).toContain("t1 restart the pods");
+    await harness.pi.emit("session_compact", { type: "session_compact" }, harness.context);
+    expect(planJabs(harness).join("\n")).toContain("1 open");
+    // The section carries no state at all, which is what keeps the prefix stable across a todo change.
+    expect(sections[SECTION_KEY]).not.toContain("restart the pods");
   });
 });
 
@@ -797,7 +834,9 @@ describe("the panel", () => {
     expect(lines.join("\n")).toContain("4 more");
     // Capping the panel is not capping the record: all twelve are still on disk, and still in the prompt.
     expect(planOnDisk(harness.cwd).todos).toHaveLength(PANEL_MAX_STEPS + 4);
-    expect((await startTurn(harness))[SECTION_KEY]).toContain(`${PANEL_MAX_STEPS + 4} open`);
+    await startTurn(harness);
+    await harness.pi.emit("session_compact", { type: "session_compact" }, harness.context);
+    expect(planJabs(harness).join("\n")).toContain(`${PANEL_MAX_STEPS + 4} open`);
   });
 
   it("says so when the overlay cannot be mounted", async () => {

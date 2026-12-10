@@ -28,6 +28,8 @@ ap.add_argument("--provider", default="strata")
 ap.add_argument("--model", default="Qwen4-35B-A3B-UD-Q3_K_XL")
 ap.add_argument("--budget", type=float, default=3600, help="wall-clock ceiling for the whole run")
 ap.add_argument("--keep", action="store_true", help="reuse the run directory instead of wiping it")
+ap.add_argument("--probe-plan-tool", action="store_true",
+                help="create and then grow a plan through the todos tool, so the block genuinely renders, and compare")
 ap.add_argument("--probe-plan-change", action="store_true",
                 help="turn, then write a plan file (goal + todo), then turn again: measures what a plan change costs the KV cache")
 ap.add_argument("--compaction-model", default=None,
@@ -109,7 +111,19 @@ def pump_until_settle(ceiling):
 
 
 send({"id": "state", "type": "get_state"})
-if args.probe_plan_change:
+if args.probe_plan_tool:
+    # The block renders from the extension's own record, not from the file: an externally written `.pi/plan/*.json`
+    # is invisible to `before_agent_start` (measured - planAt stayed -1 for four requests). So the plan has to be
+    # created the way a session creates one, through the tool.
+    send_turn("t1", "Use the todos tool to add exactly one step: 'check the cache', with why 'measure one thing'. Then reply DONE.")
+    print(f"[{time.time() - started:7.1f}s] turn 1 settled: {pump_until_settle(started + args.budget) is not None}", flush=True)
+    send_turn("t2", "Reply with the single word OK.")
+    print(f"[{time.time() - started:7.1f}s] turn 2 settled: {pump_until_settle(started + args.budget) is not None}", flush=True)
+    send_turn("t3", "Use the todos tool to add exactly one more step: 'check the cache again'. Then reply DONE.")
+    print(f"[{time.time() - started:7.1f}s] turn 3 settled: {pump_until_settle(started + args.budget) is not None}", flush=True)
+    send_turn("t4", "Reply with the single word OK.")
+    print(f"[{time.time() - started:7.1f}s] turn 4 settled: {pump_until_settle(started + args.budget) is not None}", flush=True)
+elif args.probe_plan_change:
     # The plan is a *system prompt* section, re-rendered from `.pi/plan/<session>.json` on every turn. The question is
     # what changing it costs: a prefix that diverges inside the system block cannot match anything after it, which
     # would mean one new todo re-prefills the whole conversation.

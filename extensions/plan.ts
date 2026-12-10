@@ -46,6 +46,8 @@ import {
   editTodo,
   emptyPlan,
   endPlan,
+  fullPlanJab,
+  planDelta,
   planPath,
   readPlan,
   reopenPlan,
@@ -525,17 +527,36 @@ export default function activate(pi: ExtensionAPI) {
   };
 
   /** Commit a mutation: write it first, only then make it the loaded record. A failed write leaves the old one intact. */
+  /**
+   * Say what changed, in the transcript.
+   *
+   * A `custom` message, not a system section: the section is where the cache dies (see `planDelta`), and this is
+   * appended, so it costs its own tokens and nothing else. `triggerTurn: false` because a plan edit is not a prompt:
+   * the person did not ask for a turn, and a jab that started one would make `/todo done` look like a chat message.
+   */
+  const jab = (ctx: ExtensionContext | ExtensionCommandContext, text: string): void => {
+    if (!text.trim()) return;
+    try {
+      pi.sendMessage({ customType: "plan", content: `# Plan\n${text}`, display: false }, { triggerTurn: false });
+    } catch (error) {
+      // A plan that saved is saved: the transcript note is an aid, and losing it must not fail the mutation.
+      warn(ctx, `plan saved, note not written · ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   const commit = (ctx: ExtensionContext | ExtensionCommandContext, next: Loaded): boolean => {
     if (next.problem) {
       warn(ctx, `not saved · ${next.problem}`);
       return false;
     }
+    const previous = loaded?.problem ? undefined : loaded?.plan;
     const wrote = writePlan(ctx.cwd, next.plan);
     if (!wrote.ok) {
       warn(ctx, `not saved · ${wrote.error}`);
       return false;
     }
     loaded = next;
+    jab(ctx, planDelta(previous, next.plan));
     paint(ctx);
     return true;
   };
@@ -604,12 +625,30 @@ export default function activate(pi: ExtensionAPI) {
 
   pi.on("before_agent_start", (event, ctx) => {
     const record = current(ctx);
-    const block = renderPlanBlock(record.plan);
     const sections = event.systemPromptOptions.sections;
-    // An empty plan deletes the section rather than writing an empty tag: a `<plan></plan>` in every prompt is
-    // noise the model has to parse for no information, and it would also count as a change against the diff.
-    if (block) sections[SECTION_KEY] = block;
-    else delete sections[SECTION_KEY];
+    // A *static* pointer, never the state itself. Measured 2026-12-10: the rendered block sits inside the system
+    // prompt, so every goal or todo change made the request bill 0 cached tokens - the whole conversation re-prefilled
+    // - and todos move most turns. This line never changes within a session, so it costs nothing after the first
+    // request; the state arrives as appended `plan` messages instead (`jab`), which extend the prefix.
+    const path = planPath(ctx.cwd, record.sessionId);
+    if (record.plan.goal || record.plan.direction || record.plan.todos.length) {
+      sections[SECTION_KEY] =
+        `# Plan\nThis session keeps a goal, a direction and a step list. They are written to the transcript as \`plan\` messages as they change; the newest \`plan\` message is authoritative, and a compaction restates the whole state in one.`
+        + (path ? ` The record on disk is ${path}.` : "");
+    } else {
+      sections[SECTION_KEY] =
+        `# Plan\nNo goal or steps are recorded yet. /goal <text> sets the goal, /todo <text> adds a step, and changes are written to the transcript as \`plan\` messages.`
+        + (path ? ` The record on disk is ${path}.` : "");
+    }
+  });
+
+  pi.on("session_compact", (_event, ctx) => {
+    // The state, re-stated after a compaction: Pi's summariser serialises only user/assistant/toolResult, so the
+    // `custom` jabs are in the context but invisible to it and can be lost by the summary. This is the one full jab,
+    // and it is cheap - once per compaction.
+    const record = current(ctx);
+    const block = fullPlanJab(record.plan);
+    if (block) jab(ctx, block);
   });
 
   pi.registerCommand("goal", {

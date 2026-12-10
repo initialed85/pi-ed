@@ -277,13 +277,15 @@ const EXPECTED: Record<string, Surface> = {
     entryRenderers: ["turn-stats"],
   },
   "plan.ts": {
-    // No transcript entries and no messages: the goal is handed to the model as a named prompt *section*, which
-    // Pi diffs against what the model already has and patches only when it changes. So the events needed are the
-    // ones where the record must be (re)read, repainted, or delivered - and not the compaction events, because
-    // the section route means a plan reappears after a compaction on its own.
+    // The state is *not* in the prompt section any more, and this is the measurement behind that: the rendered block
+    // sat inside the system prompt, so every goal or todo change made the next request bill 0 cached tokens - the
+    // whole conversation re-prefilled (measured 2026-12-10, twice). The section is now a static pointer that never
+    // changes, and the state travels as appended `plan` messages, which extend the prefix instead of splitting it.
+    // That is what `session_compact` is for: Pi's summariser serialises only user/assistant/toolResult, so a `custom`
+    // message is invisible to compaction and the plan is re-stated in full on the far side of one.
     // `session_shutdown` is the stamp, not a cleanup: it marks the plan as belonging to a session that is over so
     // the next session to list the directory cannot read a finished one's open steps as live instructions.
-    events: ["session_start", "session_info_changed", "session_shutdown", "before_agent_start"],
+    events: ["session_start", "session_info_changed", "session_shutdown", "before_agent_start", "session_compact"],
     tools: ["todos"],
     // Both aim doors (`/goal`, `/direction`) are human-only, so neither appears as a tool; `/todo` does, because
     // moving a step is what the agent is doing when it works.
