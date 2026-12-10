@@ -212,7 +212,7 @@
  * back to Pi's behaviour.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1220,27 +1220,48 @@ function usageOf(ctx: ExtensionContext): ContextUsage | undefined {
  * Asked twice: once when the quiet timer is armed, so a session that would never compact does not sit with a
  * timer running, and again when it fires, because two minutes is long enough for all of this to change.
  */
-/** A bridge's held-turn flag lives in the shared gate directory, so every app writes the same file name. */
-const HUMAN_PENDING_FILE = "human-pending";
-/** Past this age the flag is assumed stuck and stops refusing: a bug in a bridge must not freeze compaction. */
+/**
+ * The held-turn flag: one file *per writer*, `<prefix><app>`, refreshed on every hold and removed when that writer's
+ * queue empties.
+ *
+ * Per writer because a single shared file has many writers and one remover: whichever bridge drains first unlinks the
+ * flag while another still holds a person's turn, and that holder does not re-touch it until its next queued message
+ * (pi-bot, 2026-12-10 - they asked for this before writing the single-file form, and they were right). One file per
+ * writer makes the removal trivially owned, and the read side is a prefix filter.
+ */
+const HUMAN_PENDING_PREFIX = "human-pending";
+/** Past this age a flag is assumed stuck and stops refusing: a bug in a bridge must not freeze compaction. */
 const HUMAN_PENDING_MAX_MS = 900_000;
 
 /**
- * Whether a bridge is holding a human turn, and how long it has been holding it (`undefined` = no).
+ * Whether any bridge is holding a human turn, and the longest-held one (`undefined` = no).
  *
  * Deliberately a file and not an HTTP probe of one pod: this extension runs in nineteen pods across ten apps, and a
  * fleet-wide scheduler that depends on one application's endpoint would need every future application to grow one.
  */
 function humanTurnPending(dir: string | undefined): string | undefined {
   if (!dir) return undefined;
-  const file = join(dir, HUMAN_PENDING_FILE);
+  let names: string[];
   try {
-    const age = Date.now() - statSync(file).mtimeMs;
-    if (age > HUMAN_PENDING_MAX_MS) return undefined;
-    return `held for ${Math.round(age / 1000)} s`;
+    names = readdirSync(dir);
   } catch {
     return undefined;
   }
+  let oldest: { name: string; ageMs: number } | undefined;
+  for (const name of names) {
+    if (!name.startsWith(HUMAN_PENDING_PREFIX)) continue;
+    let ageMs: number;
+    try {
+      ageMs = Date.now() - statSync(join(dir, name)).mtimeMs;
+    } catch {
+      continue;
+    }
+    // A stale flag is one writer that died, not a person: it must not refuse on its own.
+    if (ageMs > HUMAN_PENDING_MAX_MS) continue;
+    if (!oldest || ageMs > oldest.ageMs) oldest = { name, ageMs };
+  }
+  if (!oldest) return undefined;
+  return `${oldest.name} held for ${Math.round(oldest.ageMs / 1000)} s`;
 }
 
 function blockReason(ctx: ExtensionContext, state: State, cfg: RuntimeConfig, options: { force?: boolean; humanPresent?: boolean } = {}): string | undefined {

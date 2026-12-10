@@ -151,7 +151,7 @@ function settleBoundary(entries: unknown[] = []) {
 
 /** The flag the bridge writes: present means a person is waiting, and the scheduler must not start one in front of them. */
 function humanPendingForTest(dir: string): boolean {
-  return existsSync(path.join(dir, "human-pending"));
+  return existsSync(path.join(dir, "human-pending.pi-bot"));
 }
 
 describe("idle compaction", () => {
@@ -325,14 +325,37 @@ describe("idle compaction", () => {
     const gateDir = mkdtempSync(path.join(tmpdir(), "pi-ed-human-pending-"));
     dirs.push(gateDir);
     process.env.IDLE_COMPACTION_GATE_DIR = gateDir;
-    writeFileSync(path.join(gateDir, "human-pending"), "");
+    // The contract: one file per writer, `<prefix><app>`, so two apps holding a turn do not share one remover.
+    writeFileSync(path.join(gateDir, "human-pending.pi-bot"), "");
     const h = await setup();
     await settle(h);
     vi.advanceTimersByTime(QUIET_MS * 5);
     expect(h.compacts).toHaveLength(0);
     expect(await status(h)).toContain("waiting outside Pi");
     // Removed once the bridge flushes it, the scheduler stops naming it: the flag is a brake, not a stop.
-    unlinkSync(path.join(gateDir, "human-pending"));
+    unlinkSync(path.join(gateDir, "human-pending.pi-bot"));
+    expect(humanPendingForTest(gateDir)).toBe(false);
+    delete process.env.IDLE_COMPACTION_GATE_DIR;
+  });
+
+  it("keeps refusing while a second app still holds its own person's turn", async () => {
+    // The hole a single shared flag has: whichever bridge drains first unlinks the only file while another is still
+    // holding a person's turn. One file per writer makes each removal owned.
+    const gateDir = mkdtempSync(path.join(tmpdir(), "pi-ed-human-pending-two-"));
+    dirs.push(gateDir);
+    process.env.IDLE_COMPACTION_GATE_DIR = gateDir;
+    writeFileSync(path.join(gateDir, "human-pending.pi-bot"), "");
+    writeFileSync(path.join(gateDir, "human-pending.home-ops"), "");
+    const h = await setup();
+    await settle(h);
+    vi.advanceTimersByTime(QUIET_MS * 5);
+    expect(h.compacts).toHaveLength(0);
+    unlinkSync(path.join(gateDir, "human-pending.pi-bot"));
+    const second = await setup();
+    await settle(second);
+    vi.advanceTimersByTime(QUIET_MS * 5);
+    expect(second.compacts, "the other writer's person is still waiting").toHaveLength(0);
+    unlinkSync(path.join(gateDir, "human-pending.home-ops"));
     expect(humanPendingForTest(gateDir)).toBe(false);
     delete process.env.IDLE_COMPACTION_GATE_DIR;
   });
