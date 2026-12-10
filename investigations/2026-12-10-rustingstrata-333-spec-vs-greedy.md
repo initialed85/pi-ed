@@ -228,9 +228,17 @@ the fleet lost one request, which is the cost of the window and was announced to
    - 84 `amdgpu|kfd` lines and the newest is **7 Dec**: `ring gfx_0.0.0 timeout ... Process rustingstrata pid
      3913306`, then `Ring gfx_0.0.0 reset succeeded` / `device wedged, but no recovery needed`. Uptime is since
      28 Nov, so the ring buffer covers 9-10 Dec and shows nothing there - the flake is not a wedged context;
-   - `rocm-smi` is genuinely absent, so `--showpids` stays unavailable; use `pgrep -af 'rustingstrata|gpu_model'` plus
-     `mem_info_vram_{used,total}` at the moment it happens.
-6. **Unrelated, on the box itself**: `dmesg` carries `fs-verity (nvme0n1p2): FILE CORRUPTED!` entries from 8 Dec,
+   - `rocm-smi` **is** installed at `/opt/rocm/bin/rocm-smi` (version 4.0.0 / lib 7.8.0) and needs no sudo, only
+     `PATH=/opt/rocm/bin:$PATH`. My "not installed" was a PATH assumption, corrected 2026-12-10. Sampled every 0.5 s
+     through the failing test: the card reads 15,577 MB used while `--showpids` attributes 238 MB to the test process
+     (`gpu_model-3b208`), so KFD per-process accounting does not see this workload — `mem_info_vram_used` plus
+     `pgrep` remains the usable pair.
+6. **The margin failure is an accounting bug, not a full card.** At the refusal the engine reports `513 MiB of VRAM
+   free`; the card is 17,095,983,104 B total with 15,577 MB used, so ~1,485 MiB is actually free. The allocator's
+   free figure is ~970 MiB pessimistic, which is what turns a 2 MiB request into a hard failure against
+   `--vram-margin 512`. Fixing or overriding that estimate is the cheapest way to get the title item measured; trust
+   sysfs over the message.
+7. **Unrelated, on the box itself**: `dmesg` carries `fs-verity (nvme0n1p2): FILE CORRUPTED!` entries from 8 Dec,
    several at the same `real_hash=sha256:ad7facb2...`. Disk verity on the root partition, worth a look that is not
    this issue.
 
