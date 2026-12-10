@@ -94,7 +94,10 @@ const EXPECTED: Record<string, Surface> = {
     // exists to hit. Verified as a real lifecycle event rather than assumed: typed in
     // dist/core/extensions/types.d.ts (`ContextWithSystemEvent`) and dispatched per LLM call by
     // `emitContext` in dist/core/extensions/runner.js.
-    events: ["session_before_compact", "context_with_system"],
+    // `before_provider_request` is the payload witness: the rendered request (template flags and all) is only
+    // visible there, and a summary that renders a different prompt shares no cached prefix however identical the
+    // messages are. Neither handler returns anything, so both leave the live request exactly as Pi built it.
+    events: ["session_before_compact", "context_with_system", "before_provider_request"],
     tools: [],
     commands: ["reverse-compact"],
     flags: [],

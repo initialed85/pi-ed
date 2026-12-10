@@ -198,7 +198,58 @@ const ANCHOR_CHARS = 200;
  * message appended is byte-identical up to the appended message, which is the whole point — a rebuilt prompt would
  * differ in some per-turn detail and lose the cache it was rebuilt to hit.
  */
-let lastRequest: { messages: ReadonlyArray<unknown>; at: number; model: string } | undefined;
+let lastRequest: { messages: ReadonlyArray<unknown>; at: number; model: string; thinkingLevel?: string } | undefined;
+
+/**
+ * The fields of a provider request body that change the *rendered prompt* rather than the sampling.
+ *
+ * This distinction is the whole cost argument, and it is not visible from the messages: the box renders the
+ * transcript through the model's chat template, and that template takes `enable_thinking` (and a few siblings) as
+ * input. Measured on the box, one conversation, identical messages, only the flag different:
+ *
+ *   continue, enable_thinking true   -> 5,107 of 5,122 tokens reused (99.6%)
+ *   continue, enable_thinking false  -> 0 of 5,122 reused, parked match stopped at token 9
+ *
+ * So a summary request that replays the captured messages but lets the provider's defaults pick the template flags
+ * shares no prefix with the live turn and pays the full prefill it exists to avoid. Pi decides the flag from the
+ * session's thinking level (`chat_template_kwargs.enable_thinking = !!reasoningEffort`), so it is captured here and
+ * passed back on the summary request.
+ */
+const RENDER_FIELDS = ["chat_template_kwargs", "chat_template_args", "reasoning_effort", "reasoning", "thinking", "thinking_budget", "thinking_token_budget"] as const;
+
+/** The render-affecting fields of a provider request body, plus the tool count (tools are rendered into the system
+ * block, so a different set is a different prompt). */
+function renderFlags(payload: unknown): Record<string, unknown> {
+	const flags: Record<string, unknown> = {};
+	if (!payload || typeof payload !== "object") return flags;
+	const body = payload as Record<string, unknown>;
+	for (const field of RENDER_FIELDS) if (body[field] !== undefined) flags[field] = body[field];
+	if (Array.isArray(body.tools)) flags.tools = body.tools.length;
+	return flags;
+}
+
+/** Whether the flags say the live prompt was rendered with thinking on. `undefined` when the provider's body carries
+ * no such signal, which is a fact about the provider rather than a failure.
+ *
+ * Only the live turn's payload can be read this way: `before_provider_request` is dispatched by the agent
+ * (`agent.onPayload` in dist/core/sdk.js), so a request an extension makes straight through the model registry - the
+ * summary - never passes through it. Hence the assertion below compares the live turn's own flag with the level the
+ * summary is sent at, rather than comparing two payloads. */
+function thinkingFlag(flags: Record<string, unknown>): boolean | undefined {
+	const kwargs = flags.chat_template_kwargs as { enable_thinking?: unknown } | undefined;
+	if (typeof kwargs?.enable_thinking === "boolean") return kwargs.enable_thinking;
+	const args = flags.chat_template_args as { enable_thinking?: unknown } | undefined;
+	if (typeof args?.enable_thinking === "boolean") return args.enable_thinking;
+	const thinking = flags.thinking as { type?: unknown } | undefined;
+	if (typeof thinking?.type === "string") return thinking.type === "enabled";
+	const reasoning = flags.reasoning as { enabled?: unknown } | undefined;
+	if (typeof reasoning?.enabled === "boolean") return reasoning.enabled;
+	if (typeof flags.reasoning_effort === "string") return !["none", "off"].includes(flags.reasoning_effort);
+	return undefined;
+}
+
+/** The live turn's request body, as last sent: the only observable form of the prompt the engine holds. */
+let lastLiveRender: Record<string, unknown> | undefined;
 /** `"on"` survives every later compaction in this process; `once` is consumed by the next one. Both start off. */
 let reverseMode: "off" | "on" = "off";
 let reverseOnce = false;
@@ -308,7 +359,21 @@ export default function (pi: ExtensionAPI) {
 	// A witness, not an editor: returning nothing leaves the request exactly as Pi built it, which is what makes the
 	// capture worth having (a handler that rewrote the request would capture its own rewrite).
 	pi.on("context_with_system", (event, ctx) => {
-		lastRequest = { messages: event.messages, at: Date.now(), model: `${ctx.model?.provider ?? "?"}/${ctx.model?.id ?? "?"}` };
+		lastRequest = {
+			messages: event.messages,
+			at: Date.now(),
+			model: `${ctx.model?.provider ?? "?"}/${ctx.model?.id ?? "?"}`,
+			// The level the live turn is being sent at: the provider turns it into the template flags that are part
+			// of the prompt, so the summary has to be sent at the same one.
+			thinkingLevel: ctx.thinkingLevel,
+		};
+	});
+
+	// The payload witness, at the last point before the bytes leave: the template flags that turn the same messages
+	// into a different prompt are computed inside the provider, so they are visible nowhere else. A handler that
+	// returned a payload would rewrite the live request, so this one returns nothing.
+	pi.on("before_provider_request", (event) => {
+		lastLiveRender = renderFlags(event.payload);
 	});
 
 	pi.registerCommand("reverse-compact", {
@@ -542,6 +607,8 @@ export default function (pi: ExtensionAPI) {
 			});
 			const tail = (await convertToLlm(since.flatMap((entry) => sessionEntryToContextMessages(entry)))) as unknown[];
 			const sent = [...captured.messages, ...tail];
+			// The level this request is sent at: the live turn's own, captured beside the messages.
+			const level: string | undefined = captured.thinkingLevel ?? ctx.thinkingLevel;
 			// Searched without the instruction, which quotes the anchor itself: a hit there would prove nothing about what the
 			// model can see. `anchorInCapture` is the only part of this that is about cost, so it goes in the row and nowhere
 			// else - Ed's home-ops session hit the old version of this check with a team-room pulse the cut had kept and the
@@ -564,6 +631,13 @@ export default function (pi: ExtensionAPI) {
 			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never }, {
 				maxTokens: SUMMARY_OUTPUT_TOKENS,
 				signal,
+				// The live turn's own thinking level. The provider renders the transcript through the chat template from
+				// it (`chat_template_kwargs.enable_thinking = !!reasoningEffort`), so a summary sent at a different level
+				// is a different prompt with no cached prefix, however identical the messages are. `ctx.thinkingLevel`
+				// is the value now; the captured one is what the live turn was actually sent at. `off` is sent as
+				// nothing, exactly as the agent does it (`reasoning: thinkingLevel === "off" ? undefined : level`,
+				// dist/core/agent.js), because a provider that maps levels to effort may not know the word "off".
+				reasoning: (level === undefined || level === "off" ? undefined : level) as never,
 				// The SDK passes this callback for its own calls; our request bypasses the agent, so it has to ask for the
 				// raw chunks itself to see the box's `timings`.
 				onProviderStreamEvent: (chunk: unknown) => readTimings(chunk, timings),
@@ -625,7 +699,15 @@ export default function (pi: ExtensionAPI) {
 				`${(wallMs / 1000).toFixed(1)} s total`,
 				...(queueMs !== undefined && queueMs > 100 ? [`${(queueMs / 1000).toFixed(1)} s of it waiting for the slot`] : []),
 			];
-			ctx.ui.notify(`Reverse compaction: ${line.join(" | ")} — ${compaction.summary.length.toLocaleString()}-char summary`, reused < prompt * 0.5 ? "warning" : "info");
+			// The same messages render differently at a different thinking level, and that difference is invisible in the
+			// messages. So the live turn's own flag is compared with the level this request is sent at, and a disagreement
+			// is named: it is the whole explanation for a zero-reuse row.
+			const liveThinking = lastLiveRender === undefined ? undefined : thinkingFlag(lastLiveRender);
+			const renderMatch = liveThinking === undefined || level === undefined ? undefined : liveThinking === (level !== "off");
+			ctx.ui.notify(
+				`Reverse compaction: ${line.join(" | ")} — ${compaction.summary.length.toLocaleString()}-char summary${renderMatch === false ? ` (sent at thinking ${level}, but the live turn was sent with thinking ${liveThinking}: the same messages at a different level are a different prompt)` : ""}`,
+				reused < prompt * 0.5 ? "warning" : "info",
+			);
 			// One row per compaction, under the fleet's own convention (.pi/<feature>/log.jsonl), because whether the
 			// request stayed a prefix is a fact about the request and not about the summary it produced.
 			logRow(ctx.cwd, {
@@ -642,6 +724,12 @@ export default function (pi: ExtensionAPI) {
 				decodeTokPerSec: Math.round(decode),
 				capturedAt: new Date(captured.at).toISOString(),
 				capturedMessages: captured.messages.length,
+				thinkingLevel: level,
+				// Whether the level this request was sent at agrees with the thinking flag the live turn's body carried.
+				// `false` is the whole explanation for a 0% reuse row, and it is a fact about the request, so it is logged
+				// beside the number rather than left to be re-derived from a log on another machine.
+				renderMatch,
+				liveRender: lastLiveRender,
 				appended: tail.length,
 				anchorInCapture,
 				projectionIsPrefix,

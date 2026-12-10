@@ -567,6 +567,10 @@ export function createContext(options: ContextOptions = {}): ContextRecord {
               }
             );
           },
+          // The real stream is async-iterable: a caller that reads the provider's own chunks (a summary request that
+          // wants the box's `timings`) iterates it before calling `result()`. The double yields nothing, so such a
+          // caller falls back to `result()` exactly as it does against a provider that sends no extra events.
+          async *[Symbol.asyncIterator]() {},
         };
       },
       complete: async (model: any, payload: any, opts: any) => {

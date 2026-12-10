@@ -918,3 +918,62 @@ describe("a retraction reaching the rest of the list it was stated in", () => {
     expect(pair.deadLabels).toEqual(["138k"]);
   });
 });
+
+// The reverse path has one cost-sensitive contract that the messages cannot express: the summary request has to be
+// sent at the thinking level the live turn was sent at, because the provider renders the transcript through the chat
+// template from it (`chat_template_kwargs.enable_thinking = !!reasoningEffort`). Measured on the box, one
+// conversation, identical messages, only that flag different: 99.6% reuse against 0% with the parked match stopping
+// at token 9. So the level is asserted here rather than discovered in a production row.
+describe("reverse compaction request", () => {
+  const CAPTURE = [
+    { role: "system", content: [{ type: "text", text: "you are the session" }] },
+    { role: "user", content: [{ type: "text", text: "keep me: the table of contents" }] },
+  ];
+  const BRANCH = [
+    {
+      id: "entry-7",
+      type: "message",
+      timestamp: "2026-11-30T10:00:00Z",
+      message: { role: "user", content: [{ type: "text", text: "keep me: the table of contents" }] },
+    },
+  ];
+  const LIVE_KWARGS = { chat_template_kwargs: { enable_thinking: true, preserve_thinking: true }, tools: [{}] };
+
+  async function runReverse(options: { thinkingLevel?: string; livePayload?: unknown } = {}) {
+    const pi = await load();
+    const { context, ui, streams } = createContext({
+      model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 },
+      streamResult: {
+        provider: "sushi",
+        model: "qwen3.8-flash-next",
+        stopReason: "stop",
+        content: [{ type: "text", text: GOOD }],
+        usage: { input: 5000, cacheRead: 4900, cacheWrite: 0, output: 200 },
+      },
+    });
+    context.thinkingLevel = options.thinkingLevel;
+    await pi.emit("context_with_system", { type: "context_with_system", messages: CAPTURE }, context);
+    if (options.livePayload) {
+      await pi.emit("before_provider_request", { type: "before_provider_request", payload: options.livePayload }, context);
+    }
+    await pi.commands.get("reverse-compact")!.handler!("on", context);
+    const [result] = await pi.emit("session_before_compact", makeEvent({ branchEntries: BRANCH }), context);
+    return { ui, streams, result };
+  }
+
+  it("sends the summary at the live turn's thinking level", async () => {
+    const { streams, result, ui } = await runReverse({ thinkingLevel: "high", livePayload: LIVE_KWARGS });
+    expect(result.compaction.summary).toContain(GOOD);
+    expect(result.compaction.details).toMatchObject({ reverseCompaction: true });
+    expect(streams[0]!.options).toMatchObject({ reasoning: "high" });
+    expect(ui.notifications.map((n) => n.message).join("\n")).not.toContain("sent at thinking");
+  });
+
+  it("says so when the level it sends disagrees with the flag the live turn carried", async () => {
+    const { streams, ui } = await runReverse({ thinkingLevel: "off", livePayload: LIVE_KWARGS });
+    // `off` is sent as nothing, exactly as the agent does it: a level the provider cannot map back is worse than an
+    // absent one, and Pi's own call at `off` omits the field too.
+    expect(streams[0]!.options.reasoning).toBeUndefined();
+    expect(ui.notifications.map((n) => n.message).join("\n")).toContain("the live turn was sent with thinking true");
+  });
+});
