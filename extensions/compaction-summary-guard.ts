@@ -500,6 +500,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { preparation, branchEntries, customInstructions, reason, signal } = event;
 		const model = ctx.model;
+		// The handler's own clock. Pi's and the idle scheduler's numbers say how long a compaction took; only this one
+		// says how much of it was ours, and the gap between the two is Pi core - which is where the fleet's slower-than-
+		// expected compactions have to be pinned down, because the provider's share is already logged by the box (pi-bot
+		// 2026-12-10: 40 s on the box inside a 120 s compaction, 79 s with nothing on the wire at all).
+		const handlerStarted = Date.now();
 		if (!model || signal.aborted) return;
 
 		// Carry the newest previous compaction's file lists into this one (sets, so
@@ -614,10 +619,23 @@ export default function (pi: ExtensionAPI) {
 			);
 		};
 
+		/** Requests made by the ladder, and the wall time they held, so `handlerMs` can be split into ours-vs-provider. */
+		let requestMs = 0;
+		let attempts = 0;
+		/** One row per non-reverse compaction: the phases nobody could see before, on the file the fleet already reads. */
+		const logLadder = (how: string, result?: CompactionResult) =>
+			logRow(ctx.cwd, { kind: "ladder", reason, how, attempts, requestMs, handlerMs: Date.now() - handlerStarted, summaryChars: result?.summary.length });
+
 		const summarize = (extra: string | undefined): Promise<CompactionResult> => {
 			const instructions = [customInstructions, LENGTH_BUDGET, RETRACTION_RULE, extra, retractionNote, validationFix].filter(Boolean).join("\n\n");
 			// "off" here only affects the summarization call; the session keeps its thinking level.
-			return compact(prepared, model, auth.apiKey, headers, instructions, signal, "off", undefined, auth.env, RETRY_POLICY);
+			attempts += 1;
+			const startedRequest = Date.now();
+			try {
+				return compact(prepared, model, auth.apiKey, headers, instructions, signal, "off", undefined, auth.env, RETRY_POLICY);
+			} finally {
+				requestMs += Date.now() - startedRequest;
+			}
 		};
 
 		/**
@@ -890,12 +908,14 @@ export default function (pi: ExtensionAPI) {
 					}
 					acceptUncited(uncited);
 					quote(result, Date.now() - attemptStarted);
+					logLadder("accepted", result);
 					return guarded(result);
 				}
 				if (over.tokens <= SUMMARY_TARGET_TOKENS * SOFT_OVERLIMIT_RATIO) {
 					ctx.ui.notify(`Compaction summary guard: ${over.reason}; accepted rather than spending two more summarisation calls`, "info");
 					acceptUncited(uncited);
 					quote(result, Date.now() - attemptStarted);
+					logLadder("soft-accept", result);
 					return guarded(result);
 				}
 				lastFailure = over.reason;
@@ -922,12 +942,14 @@ export default function (pi: ExtensionAPI) {
 				const oversized = best.summary.length > SUMMARY_MAX_CHARS * TRIM_OVERLIMIT_RATIO;
 				acceptUncited(findUncitedNumbers(best.summary, retractions));
 				const compaction = guarded(oversized ? trimToBudget(best) : best).compaction;
+				logLadder("best-available", compaction);
 				ctx.ui.notify(
 					`Compaction summary guard: ${lastFailure}; using the ${Math.ceil(best.summary.length / 4)}-token summary${oversized ? " trimmed to budget" : ""} rather than default compaction`,
 					"warning",
 				);
 				return { compaction };
 			}
+			logLadder("fallback");
 			ctx.ui.notify(
 				`Compaction summary guard: ${lastFailure}; falling back to default compaction`,
 				"warning",

@@ -110,6 +110,9 @@ async function run(
   const pi = await load();
   const { context, ui } = createContext({
     model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 },
+    // A cwd of its own: every ladder run now writes a phase row, and a shared `/work` would leave rows behind for
+    // the next file to read.
+    cwd: mkdtempSync(path.join(tmpdir(), "pi-ed-ladder-")),
     ...options,
   });
   const [result] = await pi.emit("session_before_compact", event, context);
@@ -1182,5 +1185,21 @@ describe("mode persistence", () => {
     const first = await fresh(cwd);
     await first.pi.commands.get("reverse-compact")!.handler!("now", first.context);
     expect(existsSync(path.join(cwd, ".pi", "reverse-compaction", "mode"))).toBe(false);
+  });
+});
+
+// What a compaction costs is only answerable where the cost is written down. The provider's share is logged by the box;
+// Pi core's share is the gap between those and this row, and before it existed the gap was invisible (pi-bot
+// 2026-12-10: 40 s on the box inside a 120 s compaction, 79 s with nothing on the wire at all).
+describe("ladder timing", () => {
+  it("writes the phases of an ordinary compaction", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "pi-ed-ladder-row-"));
+    mockCompact.mockResolvedValue(makeCompaction(GOOD));
+    const { result } = await run(makeEvent({}), { cwd });
+    expect(result.compaction.summary).toContain(GOOD);
+    const row = JSON.parse(readFileSync(path.join(cwd, ".pi", "reverse-compaction", "log.jsonl"), "utf8").trim().split("\n").pop()!);
+    expect(row).toMatchObject({ kind: "ladder", how: "accepted", attempts: 1 });
+    expect(typeof row.requestMs).toBe("number");
+    expect(row.handlerMs).toBeGreaterThanOrEqual(row.requestMs);
   });
 });
