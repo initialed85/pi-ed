@@ -18,6 +18,12 @@ const MAX_OUTPUT = 12000;
 const LIST_COMMAND_CHARS = 120;
 /** Jobs the list names. Older ones stay on disk and are reachable by `show`, which is what keeps the aggregate bounded. */
 const LIST_MAX_JOBS = 25;
+/**
+ * Finished job records kept on disk. Rooter, 2026-12-10: 174 records from one session, most of them one-line greps,
+ * which is what made a single `list` cost twice the context window. Finished jobs are a log, not state, so the oldest
+ * are pruned; a running job is never touched.
+ */
+const KEEP_FINISHED_JOBS = 40;
 const MAX_COMMAND = 4000;
 type JobState = "running" | "succeeded" | "failed" | "cancelled";
 type Job = { id: string; command: string; state: JobState; started_at: string; finished_at?: string; exit_code?: number | null; signal?: string; output?: string };
@@ -33,6 +39,26 @@ function load(cwd: string, sid: string): Job[] {
   catch { return []; }
 }
 function sid(ctx: any): string { return ctx.sessionManager.getSessionId(); }
+/**
+ * Drop the oldest finished job records, keeping every running one and the newest `KEEP_FINISHED_JOBS` of the rest.
+ *
+ * Bound on the *directory*, not just on the list: the list was capped first, but 174 records of 14 KB is still 2 MB of
+ * disk per session and every future `show` walks them. Deletes only, never rewrites, so a torn record cannot take a
+ * live one with it; a file that disappears between listing and unlinking is someone else's prune and is ignored.
+ */
+function prune(cwd: string, sidValue: string): number {
+  let removed = 0;
+  try {
+    const jobs = load(cwd, sidValue);
+    const finished = jobs
+      .filter((job) => job.state !== "running")
+      .sort((a, b) => String(b.finished_at ?? b.started_at).localeCompare(String(a.finished_at ?? a.started_at)));
+    for (const job of finished.slice(KEEP_FINISHED_JOBS)) {
+      try { unlinkSync(file(cwd, sidValue, job.id)); removed += 1; } catch { /* already gone */ }
+    }
+  } catch { /* an unreadable directory is not a reason to fail a session start */ }
+  return removed;
+}
 function wake(api: ExtensionAPI, job: Job) {
   const result = `Background job ${job.id} ${job.state}: ${job.command}\n${job.output || "(no output)"}`;
   api.sendUserMessage(`[background job complete]\n${result}`, { deliverAs: "followUp" });
@@ -54,7 +80,12 @@ function paint(ctx: any) {
 
 export default function activate(api: ExtensionAPI): void {
   api.registerShortcut("shift+left", { description: "Expand or collapse background jobs", handler: async (ctx) => { expanded = !expanded; paint(ctx); } });
-  api.on("session_start", (_event, ctx) => paint(ctx));
+  api.on("session_start", (_event, ctx) => {
+    // One prune per session, before anything is painted: the widget counts what survives, and a list that is bounded
+    // but reads a directory of hundreds of records is only half-fixed.
+    prune(ctx.cwd, sid(ctx));
+    paint(ctx);
+  });
   api.registerTool({
     name: "background",
     label: "background",

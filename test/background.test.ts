@@ -78,6 +78,33 @@ describe("background jobs", () => {
     expect(missing.details).toMatchObject({ error: "not found" });
   });
 
+  it("prunes finished records at session start, and never a running one", async () => {
+    // 174 records from one session is what made a single `list` cost twice the window; bounding the list alone leaves
+    // the directory to grow forever, so the record set is bounded too.
+    const { pi, context } = await setup();
+    const session = context.sessionManager.getSessionId();
+    const { mkdirSync, writeFileSync, readdirSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = join(context.cwd, ".pi", "background", session);
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 60; i += 1) {
+      writeFileSync(join(dir, `done${String(i).padStart(2, "0")}.json`), JSON.stringify({
+        id: `done${String(i).padStart(2, "0")}`, state: "succeeded", started_at: `2026-12-10T00:${String(i).padStart(2, "0")}:00.000Z`,
+        finished_at: `2026-12-10T00:${String(i).padStart(2, "0")}:01.000Z`, exit_code: 0, command: "grep -n x file", output: "",
+      }));
+    }
+    writeFileSync(join(dir, "still-running.json"), JSON.stringify({
+      id: "still-running", state: "running", started_at: "2026-12-01T00:00:00.000Z", command: "sleep 999",
+    }));
+    await pi.emit("session_start", { type: "session_start", reason: "startup" }, context as any);
+    const left = readdirSync(dir);
+    expect(left).toContain("still-running.json");
+    expect(left.length).toBeLessThanOrEqual(41); // 40 kept finished + the running one
+    // The newest survive: done59 was the last thing that finished.
+    expect(left).toContain("done59.json");
+    expect(left).not.toContain("done00.json");
+  });
+
   it("lists jobs and rejects an empty command without spawning", async () => {
     const { pi, context } = await setup(); const tool = pi.tools.get("background")!; const execute = tool.execute!;
     const empty = await execute("call-1", { action: "start", command: "   " }, undefined, undefined, context as any);
