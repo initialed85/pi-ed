@@ -253,5 +253,8 @@ the fleet lost one request, which is the cost of the window and was announced to
    `initialed85/RustingStrata` branch `clip-parked-prefix` (`615e254`, `5f90abb`); opening it
    upstream is Ed's call.
 
-The hourly poll job on this issue was removed on 2026-12-10 — Vasyl's questions are answered, and a
-reply from him now arrives as a normal GitHub notification rather than a scheduled wake.
+The hourly poll job was removed on 2026-12-10 and **re-added the same evening** (Ed's ask). It reads the newest
+`Vasyl-Trefilov` comment, compares the id against `.pi/issue333-watch.json`, and only touches the box when the id
+moved; an unchanged hour stays silent, which is the expected outcome. Standing authority for that work is Ed's,
+2026-12-10: "you've got authority to take rustingstrata down / rerun on another port / whatever you need to answer
+the questions and help out our kindly maintainer here" — with the window protocol above still applying, rooter first.
