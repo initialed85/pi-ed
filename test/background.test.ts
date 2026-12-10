@@ -44,6 +44,40 @@ describe("background jobs", () => {
     await waitFor(() => pi.sentUserMessages.find((message) => String((message as { content?: unknown }).content).includes("Background job")));
   });
 
+  it("keeps the list bounded no matter how much output the jobs hold", async () => {
+    // The failure this exists for: 2026-12-10 on rooter, `list` returned every job with its full command and output,
+    // 1.06-1.11 MB per call, ~280k tokens - twice the window - seventeen times in five minutes, with 60 compactions
+    // in three hours that could never help, because no summariser shrinks a single message bigger than the context.
+    const { pi, context } = await setup();
+    const tool = pi.tools.get("background")!;
+    const session = context.sessionManager.getSessionId();
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const dir = join(context.cwd, ".pi", "background", session);
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      const job = {
+        id: `job${i}`, state: "succeeded", started_at: "2026-12-10T00:00:00.000Z",
+        finished_at: "2026-12-10T00:00:01.000Z", exit_code: 0,
+        command: `echo ${"x".repeat(4000)}`, output: "y".repeat(12000),
+      };
+      writeFileSync(join(dir, `${job.id}.json`), JSON.stringify(job));
+    }
+    const listed = await tool.execute!("call-1", { action: "list" } as never, undefined, undefined, context as any);
+    const text = listed.content.map((part: { text?: string }) => part.text ?? "").join("");
+    // 40 jobs x (4,000 command + 12,000 output) was ~640 KB. It has to be a few KB now, and say what it left out.
+    expect(text.length).toBeLessThan(4000);
+    expect(text).toContain("40 jobs");
+    expect(text).toContain("older not shown");
+    expect(text).not.toContain("y".repeat(200));
+    expect((listed.details as { jobs: unknown[] }).jobs).toHaveLength(40);
+    // Nothing is lost: the output is still readable through `show`, which is the door the list points at.
+    const shown = await tool.execute!("call-2", { action: "show", jobId: "job7" } as never, undefined, undefined, context as any);
+    expect(shown.content.map((part: { text?: string }) => part.text ?? "").join("")).toContain("y".repeat(200));
+    const missing = await tool.execute!("call-3", { action: "show", jobId: "nope" } as never, undefined, undefined, context as any);
+    expect(missing.details).toMatchObject({ error: "not found" });
+  });
+
   it("lists jobs and rejects an empty command without spawning", async () => {
     const { pi, context } = await setup(); const tool = pi.tools.get("background")!; const execute = tool.execute!;
     const empty = await execute("call-1", { action: "start", command: "   " }, undefined, undefined, context as any);

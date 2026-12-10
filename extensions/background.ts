@@ -14,6 +14,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const ROOT = ".pi/background";
 const MAX_OUTPUT = 12000;
+/** Characters of a job's command the list shows. One line, clipped: the list is an index, not a transcript. */
+const LIST_COMMAND_CHARS = 120;
+/** Jobs the list names. Older ones stay on disk and are reachable by `show`, which is what keeps the aggregate bounded. */
+const LIST_MAX_JOBS = 25;
 const MAX_COMMAND = 4000;
 type JobState = "running" | "succeeded" | "failed" | "cancelled";
 type Job = { id: string; command: string; state: JobState; started_at: string; finished_at?: string; exit_code?: number | null; signal?: string; output?: string };
@@ -56,14 +60,55 @@ export default function activate(api: ExtensionAPI): void {
     label: "background",
     description: "Start, inspect, or cancel a durable background shell job. Start returns immediately; completion wakes the session with capped output.",
     parameters: Type.Object({
-      action: Type.Union([Type.Literal("start"), Type.Literal("list"), Type.Literal("cancel")]),
+      action: Type.Union([Type.Literal("start"), Type.Literal("list"), Type.Literal("show"), Type.Literal("cancel")]),
       command: Type.Optional(Type.String({ description: "Shell command for start" })),
-      jobId: Type.Optional(Type.String({ description: "Job id for cancel" })),
+      jobId: Type.Optional(Type.String({ description: "Job id for show or cancel" })),
     }),
     annotations: { readOnlyHint: false, idempotentHint: false },
     async execute(_callId, params, _signal, _update, ctx) {
       const session = sid(ctx);
-      if (params.action === "list") { const jobs = load(ctx.cwd, session); paint(ctx); return { content: [{ type: "text", text: JSON.stringify(jobs, null, 2) }], details: { jobs } }; }
+      // A list is an index, not a transcript.
+      //
+      // It used to return `JSON.stringify(jobs)`, full command and full output per job, and the aggregate is unbounded:
+      // each record carries up to MAX_COMMAND + MAX_OUTPUT (4,000 + 12,000 chars), so sixty finished jobs is ~1 MB. On
+      // rooter, 2026-12-10, that produced seventeen tool results of 1.06-1.11 MB in five minutes - ~280k tokens each,
+      // twice a 131,072-token window - and 60 compactions in three hours, because no compactor can shrink a single
+      // message that is already bigger than the context it has to fit in. The agent then asked for the list again,
+      // because compaction had dropped the answer.
+      //
+      // So: id, state, exit, and one clipped line of the command. The output stays on disk and `show` returns it, which
+      // means nothing is lost - only not carried in the context of every turn that wants to know what is running.
+      if (params.action === "list") {
+        const jobs = load(ctx.cwd, session);
+        paint(ctx);
+        const running = jobs.filter((job) => job.state === "running").length;
+        const lines = jobs.map((job) => {
+          const command = job.command.replace(/\s+/g, " ").trim();
+          const clipped = command.length > LIST_COMMAND_CHARS ? `${command.slice(0, LIST_COMMAND_CHARS)}…` : command;
+          const exit = job.exit_code === undefined || job.exit_code === null ? "" : ` exit ${job.exit_code}`;
+          return `${job.id} ${job.state}${exit} · ${clipped}`;
+        });
+        const shown = lines.slice(-LIST_MAX_JOBS);
+        const omitted = lines.length - shown.length;
+        const text = [
+          `${jobs.length} job${jobs.length === 1 ? "" : "s"} (${running} running)`,
+          ...(omitted > 0 ? [`(${omitted} older not shown; they are still on disk and \`show\` reads any id)`] : []),
+          ...shown,
+        ].join("\n");
+        // `details.jobs` keeps the ids and commands for a caller that wants them, without the outputs.
+        const summary = jobs.map(({ id, state, started_at, finished_at, exit_code, signal, command }) => ({
+          id, state, started_at, finished_at, exit_code, signal,
+          command: command.slice(0, LIST_COMMAND_CHARS),
+        }));
+        return { content: [{ type: "text", text }], details: { jobs: summary } };
+      }
+      if (params.action === "show") {
+        // The door the list points at. Same cap as the record itself, so this cannot become the new 1 MB result.
+        const id = String(params.jobId ?? "");
+        const job = load(ctx.cwd, session).find((candidate) => candidate.id === id);
+        if (!job) return { content: [{ type: "text", text: `No background job ${id}.` }], details: { error: "not found" } };
+        return { content: [{ type: "text", text: `${job.state}${job.exit_code === undefined || job.exit_code === null ? "" : ` exit ${job.exit_code}`} · ${job.command}\n${job.output || "(no output)"}` }], details: { job } };
+      }
       if (params.action === "cancel") {
         const id = String(params.jobId ?? ""); const child = children.get(id);
         if (!child) return { content: [{ type: "text", text: `No running background job ${id}.` }], details: { error: "not running" } };
