@@ -96,6 +96,7 @@ import {
   type RhythmEntry,
   type WarmConfig,
 } from "../lib/cache-warm.ts";
+import { compactionExperimentsEnabled, standDownLine } from "../lib/compaction-experiments.ts";
 
 const CONFIG_FILE = "cache-warm.json";
 const LOG_FILE = join(".pi", "cache-warm", "log.jsonl");
@@ -393,6 +394,15 @@ interface PostCompactionState {
 let postCompaction: PostCompactionState | undefined;
 
 export default function extension(pi: ExtensionAPI): void {
+  if (!compactionExperimentsEnabled()) {
+    // The same switch as the summariser and the scheduler, because this is the third member of the same experiment:
+    // it exists to answer "is the prefix after a compaction worth warming", it overrides Pi's own warming decision,
+    // and it hooks `session_before_compact`. A pod measuring a different compactor must not have it deciding spends
+    // in the background. `CACHE_WARM_MODE=observe` already made it send nothing, but "inert by configuration" is a
+    // weaker guarantee than "not loaded", and the difference is exactly what a benchmark needs.
+    process.stderr.write(`${standDownLine("cache-warm-policy")}\n`);
+    return;
+  }
   /** When this session was last approved to warm, or `undefined`. Closure state, not module state: a warm decision
    *  belongs to one session, and two sessions sharing a process must not label each other's requests. */
   let warmApprovedAt: number | undefined;

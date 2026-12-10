@@ -1,0 +1,6 @@
+{
+  "packages": ["/workspace/pi-ed/hack/bench/vendor/pi-ed"],
+  "cacheWarming": "idle",
+  "compaction": { "enabled": true },
+  "hideThinkingBlock": true
+}

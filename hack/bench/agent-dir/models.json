@@ -1,0 +1,98 @@
+{
+  "providers": {
+    "strata": {
+      "baseUrl": "http://192.168.11.128:8088/v1",
+      "api": "openai-completions",
+      "apiKey": "Password1",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": true
+      },
+      "models": [
+        {
+          "id": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "xhigh"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "input": [
+            "text",
+            "image"
+          ]
+        }
+      ]
+    },
+    "rooter": {
+      "baseUrl": "https://rooter.dev.initialed85.cc/v1",
+      "api": "openai-completions",
+      "apiKey": "sk-rooter-194cd6eca2e4346d9f034f2330caf3493362273ba0921a1f",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": true,
+        "sendSessionAffinityHeaders": true,
+        "sessionAffinityFormat": "openai"
+      },
+      "models": [
+        {
+          "id": "auto",
+          "name": "Rooter (balances both GPU boxes)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "xhigh"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "promptCache": {
+            "short": 1800
+          },
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        {
+          "id": "mtplx-inkling-2-mini-optimized-quality-fp16",
+          "name": "sushi",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "xhigh"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "input": [
+            "text",
+            "image"
+          ]
+        },
+        {
+          "id": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002",
+          "name": "strata",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "xhigh"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 32768,
+          "input": [
+            "text",
+            "image"
+          ]
+        }
+      ]
+    }
+  }
+}

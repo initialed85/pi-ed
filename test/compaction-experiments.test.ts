@@ -8,6 +8,7 @@ import { COMPACTION_EXPERIMENTS_ENV, compactionExperimentsEnabled } from "../lib
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GUARD = path.join(ROOT, "extensions/compaction-summary-guard.ts");
 const IDLE = path.join(ROOT, "extensions/idle-compaction.ts");
+const WARM = path.join(ROOT, "extensions/cache-warm-policy.ts");
 
 /** The value the suite runs under, restored after each case: the switch is read from `process.env` at load. */
 const SUITE_VALUE = process.env[COMPACTION_EXPERIMENTS_ENV];
@@ -51,6 +52,7 @@ describe("compaction experiments switch", () => {
     for (const [module, name] of [
       [GUARD, "compaction-summary-guard"],
       [IDLE, "idle-compaction"],
+      [WARM, "cache-warm-policy"],
     ] as const) {
       const { pi, said } = await loadWith(module, undefined);
       // Not "registers no compaction hook": no hook of any kind, no command, no tool. `session_before_compact`
@@ -71,5 +73,9 @@ describe("compaction experiments switch", () => {
     const idle = await loadWith(IDLE, "1");
     expect(idle.pi.lifecycleEvents).toContain("session_before_compact");
     expect(idle.said).toBe("");
+
+    const warm = await loadWith(WARM, "1");
+    expect(warm.pi.lifecycleEvents).toContain("session_before_compact");
+    expect(warm.said).toBe("");
   });
 });
