@@ -267,6 +267,13 @@ function thinkingFlag(flags: Record<string, unknown>): boolean | undefined {
 
 /** The live turn's request body, as last sent: the only observable form of the prompt the engine holds. */
 let lastLiveRender: Record<string, unknown> | undefined;
+
+/**
+ * The last request's rendered payload: `messages` as the provider serialises them (system text included) and the tool
+ * declarations beside it. This is the form that can be re-sent as a cache-matching prefix; the AgentMessage
+ * transcript cannot be, because its system entry holds sections rather than text.
+ */
+let lastPayload: { messages: ReadonlyArray<unknown>; tools: unknown; at: number } | undefined;
 /**
  * The switches. `"on"` survives every later compaction; `once` is consumed by the next one.
  *
@@ -448,6 +455,14 @@ export default function (pi: ExtensionAPI) {
 	// returned a payload would rewrite the live request, so this one returns nothing.
 	pi.on("before_provider_request", (event) => {
 		lastLiveRender = renderFlags(event.payload);
+		// The rendered request, not the transcript it came from. `context_with_system` hands over AgentMessages whose
+		// system message carries *sections* (preamble, tools text, rules, docs, project context) and no content: the
+		// provider assembles that text, so a summary request built from those messages sends no system block at all.
+		// Measured on a real 114,943-token branch (2026-12-10, Case 0): prompt 27,314, reused 0, `cache_begin:
+		// matched 9` - the match died at token 9, before the first message, because the live prompt begins with a
+		// system block this request never carried. The payload is the only place the rendered form exists.
+		const payload = event.payload as { messages?: unknown; tools?: unknown } | undefined;
+		lastPayload = payload && Array.isArray(payload.messages) ? { messages: payload.messages, tools: payload.tools, at: Date.now() } : undefined;
 	});
 
 	pi.registerCommand("reverse-compact", {
@@ -740,24 +755,32 @@ export default function (pi: ExtensionAPI) {
 			// model can see. `anchorInCapture` is the only part of this that is about cost, so it goes in the row and nowhere
 			// else - Ed's home-ops session hit the old version of this check with a team-room pulse the cut had kept and the
 			// captured request had never carried, and it fell back for no reason.
+			// Which prefix to send: the rendered payload when it is at least as new as the transcript capture (it is the
+			// last request, so its tokens are the ones parked), otherwise the transcript as before. `PI_ED_REVERSE_PREFIX`
+			// exists to measure the difference rather than argue it: `payload` sends the rendered messages alone,
+			// `payload+tools` sends the tool declarations too, and `transcript` is the old behaviour. A prefix that is not
+			// byte-identical to the live one buys nothing, so this is a knob to test, not a preference.
+			const prefixMode = (process.env.PI_ED_REVERSE_PREFIX ?? "payload").trim().toLowerCase();
+			const payloadUsable = prefixMode !== "transcript" && lastPayload !== undefined && lastPayload.at >= captured.at;
+			const prefix = payloadUsable ? (lastPayload!.messages as unknown[]) : sent;
+			const prefixLabel = payloadUsable ? (prefixMode === "payload+tools" ? "payload+tools" : "payload") : "transcript";
 			const anchorInCapture = containsText(captured.messages, anchor);
-			if (!containsText(sent, anchor)) {
+			if (!containsText(prefix, anchor)) {
 				// `anchorInCapture` belongs on this row: it says whether the miss is the appended tail (a kept entry the
 				// last request never carried) or the capture itself, and those are different bugs.
 				skip("capture-behind", { anchor: anchor.slice(0, 60), anchorInCapture, capturedMessages: captured.messages.length, tail: tail.length, anchorSkippedEntries: anchorFrom - (keptIndex >= 0 ? keptIndex : 0) });
 				ctx.ui.notify("Reverse compaction: the cut point is not in what this session can send, falling back to default compaction", "warning");
 				return;
 			}
-			const messages = [
-				...sent,
-				{ role: "user" as const, content: [{ type: "text" as const, text: reverseInstruction({ anchor, previousSummary: preparation.previousSummary, customInstructions }) }], timestamp: Date.now() },
-			];
+			const instruction = { role: "user" as const, content: [{ type: "text" as const, text: reverseInstruction({ anchor, previousSummary: preparation.previousSummary, customInstructions }) }], timestamp: Date.now() };
+			const messages = [...prefix, instruction];
+			const tools = payloadUsable && prefixMode === "payload+tools" ? (lastPayload!.tools as never) : undefined;
 			// Streamed rather than completed so the request reports the split Ed asks of every other call: ttft is where
 			// prefill ends, and without it a single wall time cannot say whether the seconds went to the 227 fresh tokens
 			// or to writing the summary. The first content event is the marker, not the first text one: a reasoning model
 			// emits thinking first, and charging that to prefill would make a cached request look like a slow prefill.
 			const timings: BoxTimings = {};
-			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never }, {
+			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never, ...(tools === undefined ? {} : { tools }) }, {
 				maxTokens: SUMMARY_OUTPUT_TOKENS,
 				// The live turn's own session. Without it a router in front of the box cannot tell which conversation this
 				// belongs to: pi-ai attaches `x-session-id` (and a `prompt_cache_key`) from `options.sessionId` only
@@ -869,6 +892,8 @@ export default function (pi: ExtensionAPI) {
 				// beside the number rather than left to be re-derived from a log on another machine.
 				renderMatch,
 				liveRender: lastLiveRender,
+				prefix: prefixLabel,
+				prefixMessages: prefix.length,
 				appended: tail.length,
 				anchorInCapture,
 				tokensBefore: preparation.tokensBefore,
