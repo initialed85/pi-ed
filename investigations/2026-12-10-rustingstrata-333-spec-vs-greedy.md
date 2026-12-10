@@ -220,10 +220,19 @@ the fleet lost one request, which is the cost of the window and was announced to
    deterministic, twice. 8364/10496 experts resident in 12,610 MB plus 2,642 MB weights. With `STRATA_EXPERT_MB=8192`
    it reaches the comparison: `hip: max |dlogit| 0.24092847` (24x the 1e-2 bound) at 5430/10496 resident. The issue
    title's ~60x was a different residency, so the two numbers are not the same configuration.
-5. **The init flake stays unmeasured, and now for a stated reason**: no sudo on that account, so `dmesg` says
-   "needs privileges", `journalctl -k` says "-- No entries --", and `rocm-smi` is not installed. Capture
-   `pgrep -af 'rustingstrata|gpu_model'` + `/sys/class/drm/card1/device/mem_info_vram_*` + the serve log tail at the
-   time, not after.
+5. **The init flake left no kernel trace, and the account has sudo** (corrected 2026-12-10 after Ed pointed it out;
+   my first version said "no sudo", which was simply wrong - I had never tried `sudo -n true`):
+   - zero OOM kills on this box ever (`sudo dmesg -T | grep -ciE 'out of memory|oom-kill'` = 0, before and after a
+     fresh reproduction), so `out of memory: ... would cut into the 512 MiB --vram-margin` is the engine's own VRAM
+     accounting, not the host;
+   - 84 `amdgpu|kfd` lines and the newest is **7 Dec**: `ring gfx_0.0.0 timeout ... Process rustingstrata pid
+     3913306`, then `Ring gfx_0.0.0 reset succeeded` / `device wedged, but no recovery needed`. Uptime is since
+     28 Nov, so the ring buffer covers 9-10 Dec and shows nothing there - the flake is not a wedged context;
+   - `rocm-smi` is genuinely absent, so `--showpids` stays unavailable; use `pgrep -af 'rustingstrata|gpu_model'` plus
+     `mem_info_vram_{used,total}` at the moment it happens.
+6. **Unrelated, on the box itself**: `dmesg` carries `fs-verity (nvme0n1p2): FILE CORRUPTED!` entries from 8 Dec,
+   several at the same `real_hash=sha256:ad7facb2...`. Disk verity on the root partition, worth a look that is not
+   this issue.
 
 ## What is still open
 
