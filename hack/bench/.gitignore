@@ -1,3 +1,4 @@
 vendor/
 runs/
 MANIFEST
+agent-dir/sessions/

@@ -28,6 +28,8 @@ ap.add_argument("--provider", default="strata")
 ap.add_argument("--model", default="Qwen4-35B-A3B-UD-Q3_K_XL")
 ap.add_argument("--budget", type=float, default=3600, help="wall-clock ceiling for the whole run")
 ap.add_argument("--keep", action="store_true", help="reuse the run directory instead of wiping it")
+ap.add_argument("--probe-plan-change", action="store_true",
+                help="turn, then write a plan file (goal + todo), then turn again: measures what a plan change costs the KV cache")
 ap.add_argument("--compaction-model", default=None,
                 help="arm B: route Pi's own compaction at provider/model via pi-compaction-model")
 args = ap.parse_args()
@@ -80,8 +82,75 @@ def record(line):
     log.flush()
 
 
+def send_turn(turn_id, text):
+    send({"id": turn_id, "type": "prompt", "message": text})
+
+
+def pump_until_settle(ceiling):
+    """Read records until a settle, returning the settle time. Everything read is logged."""
+    while time.time() < ceiling:
+        line = proc.stdout.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        record(line)
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("type")
+        if kind in ("compaction_start", "compaction_end", "error", "retry"):
+            print(f"[{time.time() - started:7.1f}s] {kind} {event.get('reason') or ''}", flush=True)
+        if kind == "agent_settled":
+            return time.time()
+    return None
+
+
 send({"id": "state", "type": "get_state"})
-send({"id": "turn", "type": "prompt", "message": prompt})
+if args.probe_plan_change:
+    # The plan is a *system prompt* section, re-rendered from `.pi/plan/<session>.json` on every turn. The question is
+    # what changing it costs: a prefix that diverges inside the system block cannot match anything after it, which
+    # would mean one new todo re-prefills the whole conversation.
+    send_turn("turn1", "List the files in this directory with one line about each, then reply DONE.")
+    first = pump_until_settle(started + args.budget)
+    print(f"[{time.time() - started:7.1f}s] turn 1 settled: {first is not None}", flush=True)
+    # Same session id Pi reported, so the plan file the extension reads is the one this session renders.
+    session_id = None
+    for line in open(os.path.join(run_dir, "records.jsonl")):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("id") == "state":
+            session_id = event["data"].get("sessionId")
+    plan_dir = os.path.join(workspace, ".pi", "plan")
+    os.makedirs(plan_dir, exist_ok=True)
+    plan = {
+        "v": 1,
+        "session_id": session_id,
+        "updated_at": "2026-12-10T00:00:00.000Z",
+        "goal": "prove the harness runs a turn",
+        # `at` is required per todo (normalizePlan drops anything without it), so a hand-written plan has to look
+        # like the extension's own output.
+        "todos": [
+            {"id": "t1", "text": "read the workspace", "state": "done", "at": "2026-12-10T00:00:00.000Z",
+             "done_at": "2026-12-10T00:00:00.000Z"},
+            {"id": "t2", "text": "report the file list", "state": "in_progress", "at": "2026-12-10T00:00:00.000Z"},
+            {"id": "t3", "text": "confirm the cache survived the plan write", "state": "todo", "at": "2026-12-10T00:00:00.000Z"},
+            {"id": "t4", "text": "measure what a todo change costs in fresh tokens", "state": "todo", "at": "2026-12-10T00:00:00.000Z"},
+            {"id": "t5", "text": "record the finding in the bench results", "state": "todo", "at": "2026-12-10T00:00:00.000Z"},
+        ],
+        "goal_at": "2026-12-10T00:00:00.000Z",
+    }
+    json.dump(plan, open(os.path.join(plan_dir, f"{session_id}.json"), "w"), indent=2)
+    print(f"[{time.time() - started:7.1f}s] wrote plan for {session_id}", flush=True)
+    send_turn("turn2", "Reply with the single word OK.")
+    pump_until_settle(started + args.budget)
+    print(f"[{time.time() - started:7.1f}s] turn 2 settled", flush=True)
+else:
+    send_turn("turn", prompt)
 
 deadline = started + args.budget
 settled_at = None
