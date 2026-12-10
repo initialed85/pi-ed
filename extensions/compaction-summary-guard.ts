@@ -64,6 +64,15 @@ const SUMMARY_MAX_CHARS = SUMMARY_TARGET_TOKENS * 4;
 /** How many extra summarisation calls a sourcing failure may buy. A size failure outranks it. */
 const MAX_VALIDATION_RETRIES = 1;
 const RETRY_POLICY = { enabled: true, maxRetries: 2, baseDelayMs: 2000, maxAgentDelayMs: 15000 };
+/**
+ * How long one reverse attempt may hold the compaction before it gives up and lets the ordinary ladder run.
+ *
+ * Generous on purpose: a cold 100k prefill on this fleet's boxes runs at roughly 1,500 tok/s and a summary is up to
+ * 8,192 output tokens, so 240 s covers a bad case with room. It exists because a request that never comes back holds
+ * Pi's compaction lock with nothing left to time it out - pi-bot sat in "Compacting context..." for minutes on
+ * 2026-12-10 on a request its own box never received.
+ */
+const REVERSE_TIMEOUT_MS = 240_000;
 
 const LENGTH_BUDGET = `Length budget (hard requirement): keep the whole summary under ${SUMMARY_TARGET_TOKENS} tokens (~${SUMMARY_MAX_CHARS} characters), and never let it grow just because the conversation or a previous summary is long. If a <previous-summary> is present, rewrite and compress it together with the new messages instead of appending to it: keep only the newest value of any superseded fact, drop completed work whose result no longer matters, merge duplicate bullets, and cut prose that is not needed to continue the task. Prefer short bullets holding exact paths, commands, symbols, and error strings. Do not restate the conversation.`;
 
@@ -704,9 +713,9 @@ export default function (pi: ExtensionAPI) {
 			// put the instruction on the end. That is a continuation by construction: nothing is spliced, the tail the
 			// instruction points at stays in context, and the request reuses the whole parked state instead of the part of it
 			// that happens to match.
-			const appended = (await convertToLlm(ctx.sessionManager.buildSessionProjection().messages as never)) as unknown[];
-			const captureTail = captured.messages.slice(1) as unknown[];
-			const projectionIsPrefix = captureTail.length <= appended.length && captureTail.every((m, i) => JSON.stringify(m) === JSON.stringify(appended[i]));
+			// Nothing here rebuilds the *whole* session. It used to: `buildSessionProjection()` plus `convertToLlm()` over every
+			// entry, only to compute `projectionIsPrefix` - a diagnostic that was `false` on every row ever written, while a
+			// 21,545-entry, 52 MB session (pi-bot, 2026-12-10) made this path pay for the entire file before a byte went out.
 			// The capture is the literal prefix, because it *is* the last request: rebuilding it from the session projection
 			// produced 242 messages that did not match the request byte for byte (measured: 1,004 of 53,835 tokens reused,
 			// a full cold prefill - worse than the compaction it replaces). So only the entries the session has appended
@@ -743,7 +752,17 @@ export default function (pi: ExtensionAPI) {
 			const timings: BoxTimings = {};
 			const stream = ctx.modelRegistry.streamSimple(model, { messages: messages as never }, {
 				maxTokens: SUMMARY_OUTPUT_TOKENS,
-				signal,
+				// The live turn's own session. Without it a router in front of the box cannot tell which conversation this
+				// belongs to: pi-ai attaches `x-session-id` (and a `prompt_cache_key`) from `options.sessionId` only
+				// (`pi-ai: openai-completions.js` - `if (sessionId && compat.sendSessionAffinityHeaders)`), so an
+				// unaffinitied summary is the one request in the fleet that can be routed to a different box - which costs
+				// the cache it exists to hit, and can park it behind a backend that never answers it.
+				sessionId: ctx.sessionManager.getSessionId(),
+				// Bounded. A compaction request that never comes back holds the session's compaction lock, and the
+				// fallback ladder - the thing that actually gets a summary - runs only after this stream settles. The bound
+				// is generous enough for a cold 100k prefill plus a 8k-token summary, and short enough that the shared gate
+				// does not spend the whole deadline waiting (pi-bot, 2026-12-10: minutes on a request the box never saw).
+				signal: typeof AbortSignal.any === "function" ? AbortSignal.any([signal, AbortSignal.timeout(REVERSE_TIMEOUT_MS)]) : signal,
 				// The live turn's own thinking level. The provider renders the transcript through the chat template from
 				// it (`chat_template_kwargs.enable_thinking = !!reasoningEffort`), so a summary sent at a different level
 				// is a different prompt with no cached prefix, however identical the messages are. `ctx.thinkingLevel`
@@ -845,7 +864,6 @@ export default function (pi: ExtensionAPI) {
 				liveRender: lastLiveRender,
 				appended: tail.length,
 				anchorInCapture,
-				projectionIsPrefix,
 				tokensBefore: preparation.tokensBefore,
 				summaryChars: compaction.summary.length,
 			});

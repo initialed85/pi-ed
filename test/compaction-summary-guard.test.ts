@@ -946,7 +946,7 @@ describe("reverse compaction request", () => {
 
   async function runReverse(options: { thinkingLevel?: string; livePayload?: unknown } = {}) {
     const pi = await load();
-    const { context, ui, streams } = createContext({
+    const { context, ui, streams, calls } = createContext({
       // A cwd of its own: `/reverse-compact on` is remembered in the project now, and a shared `/work` here would
       // leave "on" on disk for every later test in the file to inherit.
       cwd: mkdtempSync(path.join(tmpdir(), "pi-ed-reverse-")),
@@ -966,7 +966,7 @@ describe("reverse compaction request", () => {
     }
     await pi.commands.get("reverse-compact")!.handler!("on", context);
     const [result] = await pi.emit("session_before_compact", makeEvent({ branchEntries: BRANCH }), context);
-    return { ui, streams, result };
+    return { ui, streams, result, calls };
   }
 
   it("sends the summary at the live turn's thinking level", async () => {
@@ -983,6 +983,18 @@ describe("reverse compaction request", () => {
     // absent one, and Pi's own call at `off` omits the field too.
     expect(streams[0]!.options.reasoning).toBeUndefined();
     expect(ui.notifications.map((n) => n.message).join("\n")).toContain("the live turn was sent with thinking true");
+  });
+
+  // Two properties a router in front of the box sees before the box does anything, and that no message diff can show:
+  // the request carries the live turn's session identity, and it can give up. pi-bot sat in "Compacting context..."
+  // for minutes on 2026-12-10 on a request its own box never received at all.
+  it("carries the live session's identity, and is bounded", async () => {
+    const { streams, calls } = await runReverse({ thinkingLevel: "high" });
+    expect(streams[0]!.options.sessionId).toBe("11111111-1111-1111-1111-111111111111");
+    expect(streams[0]!.options.signal).toBeDefined();
+    // The whole-session conversion is gone: it existed only to compute `projectionIsPrefix`, which was false on every
+    // row ever written, and on a 21,545-entry session it made the reverse path pay for the entire file first.
+    expect(calls.some((call) => call.name === "sessionManager.buildSessionProjection")).toBe(false);
   });
 });
 
