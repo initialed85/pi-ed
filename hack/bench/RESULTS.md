@@ -25,3 +25,18 @@ Two things this settles and one it does not:
 Arm A (`--compaction-model` unset) and arm B (`--compaction-model sentiment/unsloth/gemma-4-E4B-it-GGUF:IQ4_XS`) are
 one flag apart; `pi-compaction-model` is installed in `agent-dir/`, so arm A is Pi's own compaction by the same code
 path.
+
+## Plan changes used to cost the whole prefix (fixed in 6e704ac)
+
+The plan block (goal, direction, todos) rendered inside the system prompt at char 3,429 of a 3,829-char block, so any
+change made the engine's prefix match fail there and the request billed **0 cached tokens** - the whole conversation
+re-prefilled. Probe: `--probe-plan-tool`, which creates the plan through the `todos` tool (an externally written
+`.pi/plan/*.json` is invisible to `before_agent_start`, so the first version of this probe measured nothing - `planAt`
+stayed -1 for four requests).
+
+| | requests with 0 cached |
+| --- | --- |
+| dynamic section (before) | 2 - the request after the goal appeared (3,639 tok) and after a second todo (3,854 tok) |
+| static pointer + `plan` jabs (after) | 1 - the session's own cold start (3,533 tok); goal and todo changes then reused 98.5-99.8% |
+
+`systemChars` is constant at 3,857 across all six requests of the after-run, which is the invariant that matters.

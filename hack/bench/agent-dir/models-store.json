@@ -3058,7 +3058,7 @@
         ],
         "cost": {
           "input": 0.89,
-          "output": 1.578,
+          "output": 1.5069,
           "cacheRead": 0.2,
           "cacheWrite": 0
         },
@@ -19250,6 +19250,6 @@
         }
       }
     ],
-    "checkedAt": 1796893300605
+    "checkedAt": 1796894355750
   }
 }
