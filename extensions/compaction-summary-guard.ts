@@ -911,6 +911,8 @@ export default function (pi: ExtensionAPI) {
 		// Opt-in and off by default: this is the only place the mechanism can run, and every path below it is the
 		// ordinary one. A one-shot request is spent whether or not it could be honoured, so a capture that has
 		// fallen behind does not silently switch the mechanism on for the rest of the session.
+		// TEMP diagnostic (Case 0): which way the gate went, and on what evidence.
+		logRow(ctx.cwd, { reason, gate: { mode: reverseModeFor(ctx.cwd), reverseOnce, hasCapture: lastRequest !== undefined, hasPayload: lastPayload !== undefined, cwd: ctx.cwd, triggerSeen: existsSync(join(ctx.cwd, triggerPath)) } });
 		if (reverseModeFor(ctx.cwd) === "on" || reverseOnce) {
 			reverseOnce = false;
 			try {
