@@ -954,9 +954,9 @@
           "text"
         ],
         "cost": {
-          "input": 0.1294,
+          "input": 0.2985,
           "output": 4.4,
-          "cacheRead": 0.13,
+          "cacheRead": 0.3,
           "cacheWrite": 0
         },
         "contextWindow": 1048576,
@@ -2906,9 +2906,9 @@
           "text"
         ],
         "cost": {
-          "input": 0.06986,
-          "output": 0.13972,
-          "cacheRead": 0.013972,
+          "input": 0.07,
+          "output": 0.14,
+          "cacheRead": 0.014,
           "cacheWrite": 0
         },
         "contextWindow": 1048576,
@@ -3057,9 +3057,9 @@
           "text"
         ],
         "cost": {
-          "input": 0.40222,
-          "output": 0.80444,
-          "cacheRead": 0.03332,
+          "input": 0.89,
+          "output": 1.578,
+          "cacheRead": 0.2,
           "cacheWrite": 0
         },
         "contextWindow": 1048576,
@@ -3092,9 +3092,9 @@
           "text"
         ],
         "cost": {
-          "input": 0.1294,
+          "input": 0.2985,
           "output": 4.4,
-          "cacheRead": 0.13,
+          "cacheRead": 0.3,
           "cacheWrite": 0
         },
         "contextWindow": 1048576,
@@ -3128,13 +3128,13 @@
           "image"
         ],
         "cost": {
-          "input": 0.0498,
-          "output": 0.1992,
-          "cacheRead": 0.000996,
+          "input": 0.05,
+          "output": 0.48,
+          "cacheRead": 0.018,
           "cacheWrite": 0
         },
         "contextWindow": 1048576,
-        "maxTokens": 393216,
+        "maxTokens": 943718,
         "compat": {
           "thinkingFormat": "openrouter",
           "supportsStrictMode": true,
@@ -14611,13 +14611,13 @@
           "text"
         ],
         "cost": {
-          "input": 0.9394,
-          "output": 2.9524,
-          "cacheRead": 0.17446,
+          "input": 0.94,
+          "output": 2.95,
+          "cacheRead": 0.141,
           "cacheWrite": 0
         },
         "contextWindow": 202752,
-        "maxTokens": 131072,
+        "maxTokens": 65535,
         "compat": {
           "thinkingFormat": "openrouter",
           "supportsStrictMode": true,
@@ -19250,6 +19250,6 @@
         }
       }
     ],
-    "checkedAt": 1796889629469
+    "checkedAt": 1796893300605
   }
 }

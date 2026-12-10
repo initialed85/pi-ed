@@ -631,15 +631,12 @@ export default function activate(pi: ExtensionAPI) {
     // - and todos move most turns. This line never changes within a session, so it costs nothing after the first
     // request; the state arrives as appended `plan` messages instead (`jab`), which extend the prefix.
     const path = planPath(ctx.cwd, record.sessionId);
-    if (record.plan.goal || record.plan.direction || record.plan.todos.length) {
-      sections[SECTION_KEY] =
-        `# Plan\nThis session keeps a goal, a direction and a step list. They are written to the transcript as \`plan\` messages as they change; the newest \`plan\` message is authoritative, and a compaction restates the whole state in one.`
-        + (path ? ` The record on disk is ${path}.` : "");
-    } else {
-      sections[SECTION_KEY] =
-        `# Plan\nNo goal or steps are recorded yet. /goal <text> sets the goal, /todo <text> adds a step, and changes are written to the transcript as \`plan\` messages.`
-        + (path ? ` The record on disk is ${path}.` : "");
-    }
+    // One string, whatever the record holds: a pointer that changes when the first goal is set costs that turn's
+    // whole prefix, which is the exact failure this design exists to remove (measured: 3,678 tokens billed at 0
+    // cached on the first plan, before the two variants were collapsed into this one).
+    sections[SECTION_KEY] =
+      "# Plan\nThis session keeps a goal, a direction and a step list. /goal <text> sets the goal, /direction <text> sets the route, /todo <text> adds a step. Changes are written to the transcript as `plan` messages; the newest `plan` message is authoritative, and a compaction restates the whole state in one."
+      + (path ? ` The record on disk is ${path}.` : "");
   });
 
   pi.on("session_compact", (_event, ctx) => {

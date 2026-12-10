@@ -474,7 +474,7 @@ describe("whose plan this is", () => {
     expect(drawn.length).toBeLessThanOrEqual(PLAN_BLOCK_MAX_CHARS + 200); // + the restatement line
     expect(drawn).toContain("(+"); // it said what it cut, with the pointer already paid for
     // And the pointer itself stays small and static, which is the whole point of moving the state out.
-    expect((await startTurn(harness))[SECTION_KEY]!.length).toBeLessThan(400);
+    expect((await startTurn(harness))[SECTION_KEY]!.length).toBeLessThan(600);
   });
 
   it("stamps the plan when the session ends, and writes nothing for an empty one", async () => {
