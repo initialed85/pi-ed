@@ -236,6 +236,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { idleCompactionInstructions } from "../lib/compaction.ts";
+import { compactionExperimentsEnabled, standDownLine } from "../lib/compaction-experiments.ts";
 import { latestHumanActivity, latestRequestCatalyst, type Catalyst } from "../lib/cache-warm.ts";
 import { planPath, readPlan, renderPlanBlock } from "../lib/plan.ts";
 
@@ -1381,6 +1382,12 @@ function pinnedPlan(ctx: ExtensionContext): string | undefined {
 /* ------------------------------------------------------------------ extension */
 
 export default function (pi: ExtensionAPI) {
+  if (!compactionExperimentsEnabled()) {
+    // Nothing is scheduled, so nothing is armed, gated, or written: the extension's log stays untouched and its
+    // state file is not created, which is what makes "was this pod even trying" answerable from the switch alone.
+    process.stderr.write(`${standDownLine("idle-compaction")}\n`);
+    return;
+  }
   const state: State = {
     cfg: { ...DEFAULT_CONFIG, problems: [] },
     forcedOff: false,

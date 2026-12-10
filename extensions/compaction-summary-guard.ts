@@ -54,6 +54,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeF
 import { join } from "node:path";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
+import { compactionExperimentsEnabled, standDownLine } from "../lib/compaction-experiments.ts";
 import { RETRACTED_HEADING, RETRACTION_RULE, applyRetractions, citeOffenders, collectRetractions, findUncitedNumbers, type WindowMessage } from "../lib/retractions.ts";
 
 /** Ceiling for one summarization response (Pi clamps this to model.maxTokens too). */
@@ -423,6 +424,12 @@ function containsText(messages: readonly unknown[], needle: string): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
+	if (!compactionExperimentsEnabled()) {
+		// No hooks at all: `session_before_compact` here replaces Pi's own summary, and on a pod that runs a
+		// third-party compactor that is either a fight for the same hook or a summary nobody asked for.
+		process.stderr.write(`${standDownLine("compaction-summary-guard")}\n`);
+		return;
+	}
 	// A witness, not an editor: returning nothing leaves the request exactly as Pi built it, which is what makes the
 	// capture worth having (a handler that rewrote the request would capture its own rewrite).
 	pi.on("context_with_system", (event, ctx) => {

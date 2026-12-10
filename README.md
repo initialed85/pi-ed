@@ -105,6 +105,17 @@ above a threshold, with a minimum length so short confirmations never match each
 | --- | --- |
 | Knobs | `HISTORY_LIMIT` (32), `MAX_CYCLE_LENGTH` (4), `TEXT_SIMILARITY_THRESHOLD` (0.84), `MIN_TEXT_WORDS` (16), `FAILURE_MARKER` (the regex that decides what counts as a failure) |
 
+### Compaction experiments are off unless asked for
+
+Both extensions below are experiments, and an experiment that cannot be switched off is a liability: a pod running
+another compactor (`pi-vcc` takes over `/compact` *and* automatic compactions) would be fought for the same
+`session_before_compact` hook, or made to pay for a summary nobody asked for.
+
+`PI_ED_COMPACTION_EXPERIMENTS=1` turns `compaction-summary-guard.ts` and `idle-compaction.ts` on. Unset, they
+register no hooks, no commands and no tools at all, and each writes one line to stderr saying it stood down — so
+"this pod did not compact" has an answer that is not "the log was empty". `IDLE_COMPACTION_OFF` is a narrower
+statement (this scheduler does not fire) and does not imply this one.
+
 ### `compaction-summary-guard.ts` — auto-compaction stops failing on the token cap
 
 The failure this fixes: `Auto-compaction failed: Summarization failed: generation hit the token cap and

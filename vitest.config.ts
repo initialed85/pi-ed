@@ -2,6 +2,11 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    // pi-ed's compaction experiments are off unless this is set, and most of this suite is those experiments (the
+    // summariser, the scheduler, the gate). Set here rather than exported from each file so a test that forgets to
+    // arrange it fails on its own assertion instead of on a stand-down that looks like a broken feature. The switch
+    // itself is proven from the other direction in `test/compaction-experiments.test.ts`.
+    env: { PI_ED_COMPACTION_EXPERIMENTS: "1" },
     include: ["test/**/*.test.ts"],
     environment: "node",
     // The extensions are singletons with module-level state (loop-guard's history, autopilot's arm
