@@ -93,6 +93,23 @@
           ]
         }
       ]
+    },
+    "sentiment": {
+      "baseUrl": "https://image-classifier.dev.initialed85.cc/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "models": [
+        {
+          "id": "unsloth/gemma-4-E4B-it-GGUF:IQ4_XS",
+          "reasoning": false,
+          "contextWindow": 52428,
+          "maxTokens": 8192,
+          "input": [
+            "text"
+          ],
+          "note": "Pi budgets compaction output as min(0.8*reserveTokens, model.maxTokens); 2048 was not enough for Pi's structured format and the run fell back with 'generation hit the token cap'."
+        }
+      ]
     }
   }
 }

@@ -28,6 +28,8 @@ ap.add_argument("--provider", default="strata")
 ap.add_argument("--model", default="Qwen4-35B-A3B-UD-Q3_K_XL")
 ap.add_argument("--budget", type=float, default=3600, help="wall-clock ceiling for the whole run")
 ap.add_argument("--keep", action="store_true", help="reuse the run directory instead of wiping it")
+ap.add_argument("--compaction-model", default=None,
+                help="arm B: route Pi's own compaction at provider/model via pi-compaction-model")
 args = ap.parse_args()
 
 run_dir = os.path.abspath(args.run)
@@ -49,6 +51,17 @@ env["PI_CODING_AGENT_DIR"] = AGENT_DIR
 # The switch stays off: this bench measures Pi's own compaction (and later another compactor), never pi-ed's.
 env.pop("PI_ED_COMPACTION_EXPERIMENTS", None)
 env["CACHE_WARM_MODE"] = "observe"
+
+# Arms are one setting apart. `pi-compaction-model` calls Pi's own compact() with the configured model, so the
+# algorithm, format, cut point and file tracking stay Pi's and only the summariser moves - which is the comparison.
+settings_path = os.path.join(AGENT_DIR, "settings.json")
+settings = json.load(open(settings_path))
+settings["compactionModel"] = (
+    {"model": args.compaction_model, "thinkingLevel": "off", "reasons": ["manual", "threshold", "overflow"]}
+    if args.compaction_model
+    else False
+)
+json.dump(settings, open(settings_path, "w"), indent=2)
 
 argv = ["pi", "--mode", "rpc", "--provider", args.provider, "--model", args.model]
 log = open(os.path.join(run_dir, "records.jsonl"), "w")

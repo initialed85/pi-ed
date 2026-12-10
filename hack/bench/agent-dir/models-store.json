@@ -3057,9 +3057,9 @@
           "text"
         ],
         "cost": {
-          "input": 0.43264,
-          "output": 0.86528,
-          "cacheRead": 0.03584,
+          "input": 0.42264,
+          "output": 1.5356,
+          "cacheRead": 0.23,
           "cacheWrite": 0
         },
         "contextWindow": 1048576,
@@ -11849,7 +11849,7 @@
         ],
         "cost": {
           "input": 0.18,
-          "output": 1.725,
+          "output": 1.5,
           "cacheRead": 0.018,
           "cacheWrite": 0
         },
@@ -12482,7 +12482,7 @@
         ],
         "cost": {
           "input": 0.034,
-          "output": 1.44,
+          "output": 1.25,
           "cacheRead": 0.01632,
           "cacheWrite": 0
         },
@@ -18674,7 +18674,7 @@
         ],
         "cost": {
           "input": 0.18,
-          "output": 1.725,
+          "output": 1.5,
           "cacheRead": 0.018,
           "cacheWrite": 0
         },
@@ -18755,7 +18755,7 @@
         ],
         "cost": {
           "input": 0.034,
-          "output": 1.44,
+          "output": 1.25,
           "cacheRead": 0.01632,
           "cacheWrite": 0
         },
@@ -19250,6 +19250,6 @@
         }
       }
     ],
-    "checkedAt": 1796885192839
+    "checkedAt": 1796886074983
   }
 }

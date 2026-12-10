@@ -1,6 +1,12 @@
 {
-  "packages": ["/workspace/pi-ed/hack/bench/vendor/pi-ed"],
+  "packages": [
+    "/workspace/pi-ed/hack/bench/vendor/pi-ed",
+    "npm:pi-compaction-model"
+  ],
   "cacheWarming": "idle",
-  "compaction": { "enabled": true },
-  "hideThinkingBlock": true
+  "compaction": {
+    "enabled": true
+  },
+  "hideThinkingBlock": true,
+  "compactionModel": false
 }
