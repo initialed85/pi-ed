@@ -1042,3 +1042,78 @@ describe("trigger file", () => {
     expect(rows(cwd)[0]).toMatchObject({ reason: "manual", skipped: "trigger-no-capture" });
   });
 });
+
+// The anchor is looked up in what the messages *say*, not in what they serialise to. The two are not the same
+// string: `messageText` collapses whitespace while `JSON.stringify` escapes it, so an anchor from a multi-line
+// tool result could never be found in the request it was copied out of - which is what home-ops' `capture-behind`
+// rows were reporting on 2026-12-10 (anchor from a schedule_jobs result, capture 27 s old, one message appended).
+describe("anchor lookup", () => {
+  const TOOL_OUTPUT = [
+    "job added: id sched-1",
+    "prompt: \"/reverse-compact now\"",
+    "\tat 2026-12-10T03:22:34Z",
+    "note: reversed the docstring's \"quotes\"",
+  ].join("\n");
+
+  async function runWithToolResult(options: { captureHasIt: boolean }) {
+    const module = await import("@earendil-works/pi-coding-agent");
+    vi.resetModules();
+    const mod = await import(MODULE);
+    const pi = createFakePi();
+    mod.default(pi as any);
+
+    const entry = {
+      id: "entry-7",
+      type: "message",
+      timestamp: "2026-12-10T03:28:00Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "call-1",
+        toolName: "schedule_jobs",
+        content: [{ type: "text", text: TOOL_OUTPUT }],
+      },
+    };
+    // The capture is built by Pi's own conversion, so the only difference under test is the *comparison*, not a
+    // hand-written message shape that might accidentally agree with the anchor.
+    const converted = await (module as any).sessionEntryToContextMessages(entry);
+    const capture = options.captureHasIt
+      ? converted
+      : [{ role: "user", content: [{ type: "text", text: "something else entirely" }] }];
+
+    const { context, ui, streams } = createContext({
+      cwd: mkdtempSync(path.join(tmpdir(), "pi-ed-anchor-")),
+      branch: [entry],
+      projectionMessages: converted,
+      model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 },
+      streamResult: {
+        provider: "sushi",
+        model: "qwen3.8-flash-next",
+        stopReason: "stop",
+        content: [{ type: "text", text: GOOD }],
+        usage: { input: 5000, cacheRead: 4900, cacheWrite: 0, output: 200 },
+      },
+    });
+    await pi.emit("context_with_system", { type: "context_with_system", messages: capture }, context);
+    await pi.commands.get("reverse-compact")!.handler!("on", context);
+    // `makePreparation` already cuts at entry-7, which is the tool result above.
+    const event = makeEvent({ branchEntries: [entry] });
+    const [result] = await pi.emit("session_before_compact", event, context);
+    return { result, ui, streams, capture };
+  }
+
+  it("finds a multi-line tool result that is in the capture", async () => {
+    const { ui, streams, capture } = await runWithToolResult({ captureHasIt: true });
+    // The old comparison, kept here as the reason this test exists.
+    const anchor = TOOL_OUTPUT.replace(/\s+/g, " ").trim().slice(0, 200);
+    expect(JSON.stringify(capture).includes(anchor)).toBe(false);
+    // The new one: the reverse path runs instead of falling back.
+    expect(streams).toHaveLength(1);
+    expect(ui.notifications.map((n) => n.message).join("\n")).not.toContain("cut point is not in what this session can send");
+  });
+
+  it("still skips when the captured request really does not carry the cut", async () => {
+    const { ui, streams } = await runWithToolResult({ captureHasIt: false });
+    expect(streams).toHaveLength(0);
+    expect(ui.notifications.map((n) => n.message).join("\n")).toContain("cut point is not in what this session can send");
+  });
+});

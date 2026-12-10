@@ -1,0 +1,3 @@
+{"at":"2026-12-09T11:13:41.284Z","reason":"manual","skipped":"no-anchor"}
+{"at":"2026-12-09T11:15:25.240Z","reason":"manual","skipped":"no-anchor"}
+{"at":"2026-12-10T02:23:15.088Z","reason":"manual","skipped":"capture-behind","anchor":"[10:19:06] prefill: 1286.0 tok/s, 67054 tok [10:19:08] prefi","capturedMessages":121,"tail":1,"anchorSkippedEntries":2}

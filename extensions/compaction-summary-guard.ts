@@ -359,6 +359,21 @@ function messageText(message: unknown): string {
 		.trim();
 }
 
+/**
+ * Whether these messages say `needle` (which `messageText` has already collapsed).
+ *
+ * A search of `JSON.stringify(messages)` cannot answer it. The anchor is collapsed - every run of whitespace
+ * becomes one space - while the serialised request escapes its own newlines to `\n`, so an anchor taken from
+ * *any* multi-line text is never a substring of the request's JSON even when the entry is sitting in it, and
+ * that includes every tool result. That is the whole of `capture-behind`'s recent history: home-ops on
+ * 2026-12-10 skipped with an anchor from a schedule_jobs result, capture 27 s old with one message appended
+ * since, and their two earlier rows only passed because both anchors were single-paragraph prose. Comparing in
+ * the collapsed-text domain is what makes the check mean what its comment claims.
+ */
+function containsText(messages: readonly unknown[], needle: string): boolean {
+	return messages.some((message) => messageText(message).includes(needle));
+}
+
 export default function (pi: ExtensionAPI) {
 	// A witness, not an editor: returning nothing leaves the request exactly as Pi built it, which is what makes the
 	// capture worth having (a handler that rewrote the request would capture its own rewrite).
@@ -652,9 +667,11 @@ export default function (pi: ExtensionAPI) {
 			// model can see. `anchorInCapture` is the only part of this that is about cost, so it goes in the row and nowhere
 			// else - Ed's home-ops session hit the old version of this check with a team-room pulse the cut had kept and the
 			// captured request had never carried, and it fell back for no reason.
-			const anchorInCapture = JSON.stringify(captured.messages).includes(anchor);
-			if (!JSON.stringify(sent).includes(anchor)) {
-				skip("capture-behind", { anchor: anchor.slice(0, 60), capturedMessages: captured.messages.length, tail: tail.length, anchorSkippedEntries: anchorFrom - (keptIndex >= 0 ? keptIndex : 0) });
+			const anchorInCapture = containsText(captured.messages, anchor);
+			if (!containsText(sent, anchor)) {
+				// `anchorInCapture` belongs on this row: it says whether the miss is the appended tail (a kept entry the
+				// last request never carried) or the capture itself, and those are different bugs.
+				skip("capture-behind", { anchor: anchor.slice(0, 60), anchorInCapture, capturedMessages: captured.messages.length, tail: tail.length, anchorSkippedEntries: anchorFrom - (keptIndex >= 0 ? keptIndex : 0) });
 				ctx.ui.notify("Reverse compaction: the cut point is not in what this session can send, falling back to default compaction", "warning");
 				return;
 			}
