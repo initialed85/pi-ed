@@ -41,3 +41,5 @@ coverage/
 .pi/stream-loop/
 .pi/truncated-continue/
 scratch
+# The hourly watcher's cursor: runtime state about a GitHub thread, not a record worth versioning.
+.pi/issue333-watch.json
