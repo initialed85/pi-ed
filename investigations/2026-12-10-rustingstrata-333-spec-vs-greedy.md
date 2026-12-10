@@ -197,6 +197,34 @@ the coverage guard is waived — the 4B run is a narrower test than the default-
 - Instrumented copies must be labelled as such in the write-up, and reverted (`git status` clean)
   before you report anything else from that tree.
 
+## Round three (2026-12-10 12:24-12:30Z, serve stopped with Ed's authority, rooter told)
+
+Reply posted: <https://github.com/RustingStudio/RustingStrata/issues/333#issuecomment-7586075530>. Window 6 minutes
+(12:24 stop, 12:30 `8088 up after 2s`, `/v1/models` 200); the serve was mid-prefill (27,763 tok) when it went down, so
+the fleet lost one request, which is the cost of the window and was announced to rooter first.
+
+1. **`STRATA_HIP_WMMA=0` does not fix it.** Still `assert_eq!` at `tests/gpu_model.rs:493`, `short 1 k 1`, `backend hip,
+   split false`, first mismatch at index 25 (`6725` vs `80550`), against index 15 (`2985` vs `48681`) in the same test
+   with the matrix cores on, immediately before. Prefill 109.10 s vs 29.73 s, consistent with `docs/HIP.md` (737 vs
+   1684 tok/s). So Vasyl's matrix-core hypothesis is out.
+2. **Attention and small-batch GEMM are clean on HIP**: `attn_prefill_matches_decode` ok (3.38e-5 … 8.15e-5),
+   `small_batch_gemm_matches_tile_gemm` ok, `moe_combine_ungated_shared_multitoken` ok.
+3. **`moe_combine_seq_matches_cpu` fails, and it looks like the test rather than the engine**: HIP `shared true` passes
+   its own tolerance (rel err vs CPU 4.45e-8 against 1e-6) and then fails the *bit-equality* cross-backend check at
+   `tests/kernels.rs:1034` in 60 of 1500 elements, while `shared false` differs in 0. Asked Vasyl whether bit equality
+   is meant to hold there. It is also order-dependent: the first backend was `vulkan [shared true]` today, and the
+   earlier full-suite run on this same commit was `46 passed; 0 failed; 4 ignored`, so neither count means anything
+   without the backend order in the log.
+4. **The title item cannot run at default residency**: `hipMalloc`-equivalent margin failure at
+   `tests/gpu_model.rs:289` - "2 MiB requested with 513 MiB of VRAM free would cut into the 512 MiB --vram-margin" -
+   deterministic, twice. 8364/10496 experts resident in 12,610 MB plus 2,642 MB weights. With `STRATA_EXPERT_MB=8192`
+   it reaches the comparison: `hip: max |dlogit| 0.24092847` (24x the 1e-2 bound) at 5430/10496 resident. The issue
+   title's ~60x was a different residency, so the two numbers are not the same configuration.
+5. **The init flake stays unmeasured, and now for a stated reason**: no sudo on that account, so `dmesg` says
+   "needs privileges", `journalctl -k` says "-- No entries --", and `rocm-smi` is not installed. Capture
+   `pgrep -af 'rustingstrata|gpu_model'` + `/sys/class/drm/card1/device/mem_info_vram_*` + the serve log tail at the
+   time, not after.
+
 ## What is still open
 
 1. The `hipModuleLoadData` / `hipMalloc` init flake above (unexplained, awaited Vasyl's read).
