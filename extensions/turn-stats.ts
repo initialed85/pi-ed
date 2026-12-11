@@ -101,6 +101,34 @@ const ENTRY_TYPE = "turn-stats";
  */
 const MAX_MODEL_WIDTH = 40;
 
+/**
+ * Which token rates are worth printing at all.
+ *
+ * A rate is a division, and a division is only as honest as its denominator. Two of them were not, and both
+ * rendered: a completion burst Pi parsed inside a few milliseconds, divided by that window, printed
+ * **127,615 tok/s** in a session footer (rooter traced it back to this file, 2026-12-11), and reading sushi's
+ * `timings.prompt_n` as the evaluated work put 166,000 tok/s prefills in the telemetry store before that. One
+ * had a denominator that could not measure anything, the other the wrong numerator.
+ *
+ * So a locally computed rate needs a window long enough to be a measurement, and any rate - computed here or
+ * published by a runner - has to be inside what a box can do. The ceilings are far above the fleet (strata
+ * decodes ~110 tok/s and prefills ~2,178; sushi 217) because their job is to catch arithmetic that has gone
+ * wrong, not to police a faster machine that shows up later.
+ *
+ * Implausible is *suppressed*, not clamped: a clamped 2,000 tok/s is still a number nobody measured, and the
+ * honest rendering for a call whose tokens cannot be timed is the token count and the window, which the
+ * expanded line shows anyway.
+ */
+const MAX_DECODE_TOK_S = 2_000;
+const MAX_PREFILL_TOK_S = 50_000;
+/** A window shorter than this is a burst the client parsed, not a generation it watched. */
+const MIN_RATE_WINDOW_MS = 50;
+
+function plausibleRate(value: number | undefined, ceiling: number): number | undefined {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return undefined;
+  return value <= ceiling ? value : undefined;
+}
+
 /** The numbers that outlive this session. Stored raw; the formatter is allowed to change. */
 interface TurnStatsData {
   finishedAt: number;
@@ -235,7 +263,12 @@ export default function turnStats(pi: ExtensionAPI): void {
   }
 
   function decodeRateOfCall(call: CallStats): { rate: number; measured: boolean } | undefined {
-    if (call.decodeTokensPerSecond !== undefined) return { rate: call.decodeTokensPerSecond, measured: false };
+    // A runner's own rate is preferred, but it is not exempt from arithmetic: rooter's header and llama.cpp's
+    // `predicted_per_second` are both divisions somebody else made, and both can be wrong in the same way.
+    if (call.decodeTokensPerSecond !== undefined) {
+      const published = plausibleRate(call.decodeTokensPerSecond, MAX_DECODE_TOK_S);
+      if (published !== undefined) return { rate: published, measured: false };
+    }
     const tokens = call.completionTokens;
     if (tokens === undefined) return undefined;
     // A held body has no arrival window to measure, and dividing its tokens by the time the proxy
@@ -244,9 +277,11 @@ export default function turnStats(pi: ExtensionAPI): void {
     if (call.firstStreamEventAt === undefined || call.lastStreamEventAt === undefined) return undefined;
     const anchor = call.firstContentEventAt ?? call.firstStreamEventAt;
     const seconds = (call.lastStreamEventAt - anchor) / 1000;
-    // One token, or a burst Pi parsed in the same millisecond, has no measurable window.
-    if (seconds <= 0 || tokens < 2) return undefined;
-    return { rate: tokens / seconds, measured: true };
+    // One token has no window, and a burst Pi parsed inside a few milliseconds has a window too short to divide
+    // by: 200 tokens "in 1.6ms" is 127,615 tok/s and is not a speed the box ever ran at.
+    if (seconds <= 0 || tokens < 2 || seconds * 1000 < MIN_RATE_WINDOW_MS) return undefined;
+    const measured = plausibleRate(tokens / seconds, MAX_DECODE_TOK_S);
+    return measured === undefined ? undefined : { rate: measured, measured: true };
   }
 
   /**
@@ -298,7 +333,7 @@ export default function turnStats(pi: ExtensionAPI): void {
         decodeRate = (decodeRate ?? 0) + rate.rate;
         decodeMeasured ||= rate.measured;
       }
-      if (call.prefillTokensPerSecond !== undefined) prefillRate = call.prefillTokensPerSecond;
+      if (call.prefillTokensPerSecond !== undefined) prefillRate = plausibleRate(call.prefillTokensPerSecond, MAX_PREFILL_TOK_S);
       // Rooter's rate is the fallback for a held body, where the header exists and the counts arrive
       // as a single derived figure instead of two numbers this code can see.
       if (call.cacheHitRate !== undefined) cacheHitPercent = call.cacheHitRate * 100;
@@ -329,8 +364,11 @@ export default function turnStats(pi: ExtensionAPI): void {
     // Summing rates is wrong the moment a row covers more than one call, so show the aggregate that
     // is actually defensible: total tokens over total time.
     if (list.length > 1 && hasTokens && durationMs > 0) {
-      decodeRate = tokens / (durationMs / 1000);
-      decodeMeasured = true;
+      // Same bound as a single call: the denominator is the turn's own span, and a turn cannot decode faster
+      // than the box it ran on. `decodeMeasured` follows the rate, not the intent: a suppressed rate is not a
+      // measured one, and the renderer keys off `hasDecode`.
+      decodeRate = plausibleRate(tokens / (durationMs / 1000), MAX_DECODE_TOK_S);
+      decodeMeasured = decodeRate !== undefined;
     }
 
     const last = list[list.length - 1];

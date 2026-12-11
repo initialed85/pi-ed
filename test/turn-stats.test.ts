@@ -533,4 +533,76 @@ describe("turn-stats", () => {
     expect(expanded).toContain("pre 2.71s @ 274 tok/s");
     expect(expanded).toContain("gen 10.9s @ 42.8 tok/s");
   });
+
+  it("refuses to divide a token burst by a window too short to have measured it", async () => {
+    // rooter traced a footer reading "127615 tok/s" to this file, not to itself (2026-12-11): a completion Pi
+    // parsed inside a couple of milliseconds, divided by that window. 200 tokens in 1.6ms is 125,000 tok/s and
+    // no box here decodes above ~400, so the denominator - not the token count - is the thing that is wrong.
+    const entries = await drive(pi, {
+      headers: streamHeaders(),
+      streamEvents: [
+        { data: { choices: [{ delta: { content: "here" } }] }, advanceMs: 1 },
+        { data: { choices: [{ delta: { content: " and here" } }] }, advanceMs: 1 },
+      ],
+      headersToMessageEndMs: 30,
+      assistant: { model: "auto", output: 200 },
+    });
+    const text = one(pi, entries, 200, false);
+    expect(text).not.toContain("tok/s");
+    // The row still says what happened, which is what makes suppressing the rate the honest option.
+    expect(one(pi, entries, 200, true)).toContain("out 200");
+  });
+
+  it("suppresses a rate a runner published that no box could have produced", async () => {
+    // A runner's own number is somebody else's division and is not exempt from arithmetic. 127615 is the figure
+    // that was actually rendered; it is refused rather than clamped, because a clamped 2,000 tok/s is still a
+    // number nobody measured.
+    const text = one(pi, await drive(pi, { headers: rooterHeaders({ "x-rooter-decode-tok-s": "127615" }) }));
+    expect(text).not.toContain("tok/s");
+
+    // The same call with a rate the hardware can do keeps it, so the bound is not simply "never show a rate".
+    pi.appendedEntries.length = 0;
+    const plausible = one(pi, await drive(pi, { headers: rooterHeaders({ "x-rooter-decode-tok-s": "48.2" }) }));
+    expect(plausible).toContain("48.2 tok/s");
+  });
+
+  it("bounds the aggregate, which divides the turn's tokens by the turn's own span", async () => {
+    // Two calls in one turn is the one path that computes its own rate by division at fold time, and it is a
+    // division this file performs, so it is one this file has to judge. 2,400 tokens over ~44ms is 54,000 tok/s;
+    // the same tokens over a real span keep a rate, which is the control that stops this being a test of "never".
+    const real = Date.now;
+    const turnWithTwoCalls = async (perCallMs: number): Promise<string> => {
+      let now = 1_000_000;
+      Date.now = () => now;
+      pi.appendedEntries.length = 0;
+      const session = createContext();
+      await pi.emit("session_start", { type: "session_start" }, session.context);
+      await pi.emit("turn_start", { type: "turn_start", turnIndex: 0, timestamp: now }, session.context);
+      for (const output of [1200, 1200]) {
+        await pi.emit("before_provider_request", { type: "before_provider_request", payload: {} }, session.context);
+        now += 1;
+        await pi.emit(
+          "after_provider_response",
+          { type: "after_provider_response", status: 200, headers: streamHeaders() },
+          session.context,
+        );
+        now += perCallMs;
+        await pi.emit("message_end", { type: "message_end", message: { role: "assistant", model: "auto", usage: { output } } }, session.context);
+        now += 1;
+      }
+      const message = { role: "assistant", model: "auto", usage: { output: 1200 } };
+      await pi.emit(
+        "turn_end",
+        { type: "turn_end", turnIndex: 0, message, toolResults: [], messageEntryId: "m1", toolResultEntryIds: [] },
+        session.context,
+      );
+      return one(pi, pi.appendedEntries.filter((entry) => entry.type === ENTRY_TYPE), 200);
+    };
+    try {
+      expect(await turnWithTwoCalls(20)).not.toContain("tok/s");
+      expect(await turnWithTwoCalls(6000)).toContain("tok/s");
+    } finally {
+      Date.now = real;
+    }
+  });
 });
