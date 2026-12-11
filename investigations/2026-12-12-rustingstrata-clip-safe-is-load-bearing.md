@@ -27,6 +27,29 @@ reuse step. So the difference is attributable to the clip decision alone.
 Raw evidence: `logs-strata-clip-soundness/armA1{,-server}` + `.json`, `armA2.json`, `armB{,-server}` + `.json`.
 Driver: `clip-sound2.sh` + `clip-probe2.py`.
 
+### Why every arm clears `--prompt-cache` (a first run got this wrong)
+
+An earlier version of this driver did **not** clear the cache directory, and it printed a confident
+`VERDICT: clipping CHANGED THE OUTPUT — the guard is right to refuse it`. Its own data did not
+support that, for two independent reasons.
+
+First, the arms were not like-for-like: arm A's first request ran `cached=0` (cold) where arm B's
+ran `cached=2613`, because a restart does not make the cache cold.
+
+Second, and decisively — **arm B never clipped at all.** Its reuse lines were `2613 of keep 2613`
+and `1295 of keep 1295`: exact matches, where the parked state's length equals the kept length and
+no truncation is involved. A run in which the code path under test never executes cannot support a
+conclusion about that code path, however confident its verdict line.
+
+`--prompt-cache /tmp/strata-inst-pc` is a *file on disk* that outlives the process. Deleting it
+between arms is what makes a cold start real; without that, "the outputs differ" proves nothing about
+clipping. Run 2 fixes this and adds the A2 control — and in run 2 arm B's reuse is
+`2738 of keep 5454`, a genuine partial match, which is what makes its different output evidence.
+
+Provenance note: run 1's `armB.json`/`armB.log` were later overwritten, because both drivers wrote
+the same `/tmp/armB.*` filenames; run 1's numbers above are quoted from the captured driver output.
+Run 1's arm A artifacts survive as `run1-armA*`. Rename per-run outputs if you re-run this.
+
 Note the outputs are both *plausible* — arm A says "a random word list", arm B says "a random word
 list from a fixed vocabulary". Nothing crashes and no error is raised. That is exactly the failure
 mode that makes this worth a guard: **a cache-hit test would pass while the model was wrong.**

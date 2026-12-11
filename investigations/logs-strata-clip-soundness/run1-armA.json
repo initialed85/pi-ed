@@ -1,0 +1,32 @@
+[
+ {
+  "step": "1-park",
+  "prompt_chars": 9484,
+  "text": "The last word of the text is **jigsaw**.The last word is \"jigsaw\".",
+  "sha": "e5107227f3744456",
+  "chars": 66,
+  "secs": 7.68,
+  "cached": 0,
+  "ptok": 2617
+ },
+ {
+  "step": "2-diverge",
+  "prompt_chars": 4772,
+  "text": "The user wants the first word of the text. The text begins with \"umber gimlet manganese...\" \u2014 the first word is \"umber\".\n\nWait, the text starts with \"umber\" (the prompt shows \"umber gimlet manganese quaternion",
+  "sha": "ce7f6fb4784dc412",
+  "chars": 209,
+  "secs": 1.29,
+  "cached": 13,
+  "ptok": 1299
+ },
+ {
+  "step": "3-repeat",
+  "prompt_chars": 4772,
+  "text": "The user wants the first word of the text. The text begins with \"umber gimlet manganese quaternion...\" \u2014 the first word is \"umber\".\n\nWait, the prompt starts with \"umber gimlet...\" \u2014 yes, the first word is",
+  "sha": "21ab18122d12fdb6",
+  "chars": 204,
+  "secs": 0.6,
+  "cached": 1295,
+  "ptok": 1299
+ }
+]
