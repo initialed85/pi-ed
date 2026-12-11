@@ -11,6 +11,7 @@ with no data behind it is just a second assertion.
 |---|---|
 | `noise-floor.sh` + `noise-1..6.json` | **the decisive run.** Six replicates, identical noclipped config, cold `--prompt-cache` each time: 6 distinct `P-target` outputs. This is what killed the A/B verdict. |
 | `why-nondeterministic.sh` + `g1..g3.json` | server restarted greedy (`--temp 0 --top-k 1 --min-p 0 --presence-penalty 0`); still varies, so the cause is not per-request temperature being ignored. |
+| `mtp-variance.sh` + `nomtp-1..4.json` | `--mtp 0` (speculative decoding off) with greedy: still 4/4 distinct. MTP is not the cause either. |
 | `clip-sound2.sh` + `armA1/armA2/armB.json` | the original 3-arm A/B. Arm B differs, but see above — that difference is within noise. Kept for the cache-path evidence (`reused 13` vs `reused 2738` of `keep 5454`), which *is* valid. |
 | `clip-probe2.py` | sends the identical W-then-P sequence, records output sha + usage per request. |
 | `armA1-server.txt` / `armB-server.txt` | server logs proving arm B took the clipped path rather than re-prefilling. |

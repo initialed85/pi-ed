@@ -1,0 +1,20 @@
+[
+ {
+  "step": "W-park",
+  "text": "The user asks: \"In exactly five words: what kind of text is this?\" The text is a long list of random words (color names, birds, plants, etc.) followed by fruit names. It's essentially a random word list",
+  "chars": 202,
+  "sha": "8790f88d96209226",
+  "secs": 5.32,
+  "ptok": 2766,
+  "cached": 0
+ },
+ {
+  "step": "P-target",
+  "text": "The user asks: \"In exactly five words: what kind of text is this?\" The text is a random word list \u2014 a sequence of unrelated words. Answer in exactly five words.\n\nSomething like: \"Random word list, no meaning",
+  "chars": 207,
+  "sha": "902c962caec4c278",
+  "secs": 2.41,
+  "ptok": 5458,
+  "cached": 13
+ }
+]

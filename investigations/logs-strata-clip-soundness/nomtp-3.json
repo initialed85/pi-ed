@@ -1,0 +1,20 @@
+[
+ {
+  "step": "W-park",
+  "text": "The user asks: \"In exactly five words: what kind of text is this?\" The text is a long list of random words (mostly nature/animal/abstract nouns) followed by a fruit list. It's essentially random word salad /",
+  "chars": 207,
+  "sha": "7e65f8a148d57f02",
+  "secs": 5.31,
+  "ptok": 2766,
+  "cached": 0
+ },
+ {
+  "step": "P-target",
+  "text": "The user asks: \"In exactly five words: what kind of text is this?\" The text is a long random sequence of words like \"umber gimlet manganese quaternion...\" \u2014 looks like a random word list, possibly a word cloud / random",
+  "chars": 218,
+  "sha": "bf3b3a5db2ce5f04",
+  "secs": 2.41,
+  "ptok": 5458,
+  "cached": 13
+ }
+]

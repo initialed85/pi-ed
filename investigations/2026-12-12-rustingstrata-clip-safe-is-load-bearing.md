@@ -151,10 +151,19 @@ Two lessons, both about the shape of the error rather than the arithmetic:
   my own evidence files, one column over from the row I was quoting. Reading only the row that
   supported the conclusion is how a wrong verdict survives review.
 
-Unresolved: *why* temp 0 does not reproduce here. A server-level `--temp 0 --top-k 1` run is in
-progress to separate "the server ignores per-request temperature" from "something else varies"
-(expert-cache eviction order, MTP draft acceptance). Also unavailable over HTTP regardless: `/v1/score`
-does not exist and `logprobs:true` returns null, so teacher-forced logits was never an option.
+Unresolved: *why* temp 0 does not reproduce here. Two candidates were eliminated by direct test:
+
+- **Not** per-request temperature being ignored — a server started `--temp 0 --top-k 1 --min-p 0
+  --presence-penalty 0` still varied across runs (`g1..g3.json`).
+- **Not** MTP speculative decoding — `--mtp 0` with greedy still gave 4 distinct outputs
+  (`nomtp-*.json`).
+
+That leaves something in the expert-cache / MoE residency path (this box runs `STRATA_KV_GROW_MOE=1`
+with CPU-offloaded experts), which is consistent with the CPU thrash and varying expert-hit rates
+seen throughout this investigation. Not proven; it is the remaining suspect.
+
+Also unavailable over HTTP regardless: `/v1/score` does not exist and `logprobs:true` returns null,
+so teacher-forced logits was never an option.
 
 Until that is settled there is **no** working instrument for clip-restore soundness on this
 deployment, and t5 stays unimplemented.
