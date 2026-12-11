@@ -2,19 +2,31 @@
 
 Companion to `../../2026-12-12-rustingstrata-clip-safe-is-load-bearing.md`.
 
+**Read this first: the A/B here does NOT prove what it was run to prove.** The clip arm's differing
+output is indistinguishable from ordinary run-to-run variance — `noise-*.json` shows six replicates
+of the *identical* config producing six distinct outputs. The files are kept because a retraction
+with no data behind it is just a second assertion.
+
 | file | what it is |
 |---|---|
-| `clip-sound2.sh` | driver: 3 arms, each a restart with `--prompt-cache` cleared first |
-| `clip-probe2.py` | sends the identical W-then-P sequence, records output sha + usage per request |
-| `run1-*` | the **confounded** first attempt, kept as a worked example of what it looks like when an A/B proves nothing. Its arm B never clipped (`2613 of keep 2613`, an exact match) yet printed a confident verdict. Do not rerun it: it does not clear `--prompt-cache`, and it overwrites `armB.*`. |
-| `armA1.json` / `armA2.json` | control arms, guard as shipped: outputs IDENTICAL (sha `0ff494130fae21d1`) |
-| `armB.json` | `STRATA_FORCE_CLIP=1`: output DIFFERS (sha `32362522183db607`) |
-| `armA1-server.txt` / `armB-server.txt` | server logs; both arms show `reused 13` vs `reused 2738` of `keep 5454` |
+| `noise-floor.sh` + `noise-1..6.json` | **the decisive run.** Six replicates, identical noclipped config, cold `--prompt-cache` each time: 6 distinct `P-target` outputs. This is what killed the A/B verdict. |
+| `why-nondeterministic.sh` + `g1..g3.json` | server restarted greedy (`--temp 0 --top-k 1 --min-p 0 --presence-penalty 0`); still varies, so the cause is not per-request temperature being ignored. |
+| `clip-sound2.sh` + `armA1/armA2/armB.json` | the original 3-arm A/B. Arm B differs, but see above — that difference is within noise. Kept for the cache-path evidence (`reused 13` vs `reused 2738` of `keep 5454`), which *is* valid. |
+| `clip-probe2.py` | sends the identical W-then-P sequence, records output sha + usage per request. |
+| `armA1-server.txt` / `armB-server.txt` | server logs proving arm B took the clipped path rather than re-prefilling. |
+| `run1-*` | an earlier **confounded** attempt, kept as a worked example. Its arm B never clipped (`2613 of keep 2613`, an exact match) yet printed a confident verdict. Do not rerun: it does not clear `--prompt-cache`, and it overwrites `armB.*`. |
 
 Logs are `.txt` not `.log` because `.gitignore:4` excludes `*.log`; the prior
 `logs-issue333/` directory uses the same convention.
 
-The two control arms agreeing is what makes the arm-B difference mean something: without a
-reproducing control, "the outputs differ" could be ordinary run-to-run variance.
+All scripts read the API key from `$STRATA_API_KEY` rather than hardcoding it. Resolve it on the
+target box (`sed -n "s/.*--api-key \([^ ]*\).*/\1/p" /tmp/restart8088b.sh`) so it never transits
+the operator's shell.
 
-All scripts read the API key from `$STRATA_API_KEY` rather than hardcoding it.
+## The methodological rule this bought
+
+Before believing any A/B difference on this box, measure the number of distinct outputs under a
+**null** config — two arms that differ by nothing but luck. One reproducing pair is not
+determinism. The counterexample to the original verdict was sitting one column over from the row
+being quoted (`W-park` vs `P-target` in the same evidence files); reading only the row that
+supported the conclusion is how a wrong verdict survives review.

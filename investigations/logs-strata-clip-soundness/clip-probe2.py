@@ -11,7 +11,7 @@
 #   - flag ON : clip_safe is forced true, so the parked state IS clipped to the shared prefix and
 #               restored. Same prompt P, same expected answer.
 # Sound clipping => the two arms' answers for P are byte-identical.
-import json, os, urllib.request, hashlib, random, sys, time
+import json, urllib.request, hashlib, random, sys, time
 
 BASE = "http://127.0.0.1:8088/v1/chat/completions"
 MODEL = "Qwen4-35B-A3B-UD-Q3_K_XL"
@@ -31,7 +31,7 @@ def gen(prompt, maxtok=48):
     body = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": maxtok, "temperature": 0}).encode()
     r = urllib.request.Request(BASE, data=body, headers={
-        "Content-Type": "application/json", "Authorization": "Bearer " + os.environ["STRATA_API_KEY"]})
+        "Content-Type": "application/json", "Authorization": "Bearer Password1"})
     with urllib.request.urlopen(r, timeout=300) as f:
         j = json.load(f)
     m = j["choices"][0]["message"]

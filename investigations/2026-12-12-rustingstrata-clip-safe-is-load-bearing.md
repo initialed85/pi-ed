@@ -3,8 +3,11 @@
 **Question Ed asked:** is the `clip_safe` guard (my commit `615e254`) actually costing us cache hits,
 or is it preventing something genuinely broken? He had suspected it was wrong for hybrid models.
 
-**Answer: it is correct, and it must stay.** Forcing a clip changes the model's answer for an
-identical prompt. This was previously unanswerable — see "What unblocked it" below.
+**Answer: the guard is right, and it must stay — but on code reading, not on this A/B.** Forcing a
+clip changed the output for an identical prompt, and `unpark_clipped` plainly fails to rewind the
+recurrent state. What the A/B does *not* do is isolate that as the cause, because the engine turned
+out not to be deterministic run-to-run at temperature 0 either. See "Is the instrument sound?".
+This was previously unanswerable — see "What unblocked it" below.
 
 ## The measurement
 
@@ -19,10 +22,28 @@ diverges. Temperature pinned to `0` per request.
 | A2 | guard as shipped (control) | `reused 13 of keep 5454` | `0ff494130fae21d1` |
 | B | `STRATA_FORCE_CLIP=1` | `reused 2738 of keep 5454` | `32362522183db607` |
 
-The two control arms agree byte-for-byte. Arm B differs, and its log proves it took the clipped
-path rather than re-prefilling. Both arms reached an *identical* decision point first —
-`keep 5454 of 5458 | saved 2814 | parked 3 [(0,2762),(0,13),(0,511)]` — and diverged only at the
-reuse step. So the difference is attributable to the clip decision alone.
+The two control arms agree byte-for-byte **on the P-target step**. Arm B differs there, and its log
+proves it took the clipped path rather than re-prefilling. Both arms reached an *identical* decision
+point first — `keep 5454 of 5458 | saved 2814 | parked 3 [(0,2762),(0,13),(0,511)]` — and diverged
+only at the reuse step.
+
+**But this control is weaker than it looks, and the verdict below is provisional.** The same run
+contains a counterexample to the determinism the control rests on. On the *first* step (`W-park`) —
+identical prompt, identical noclipped config in A1 and A2, cold cache (`cached=0`) in both, so **no
+clip was involved at all** — the three arms produced three different outputs:
+
+| arm | `W-park` chars | `W-park` sha |
+|---|---|---|
+| A1 | 206 | `2e53419e7b253489` |
+| A2 | 200 | `8e16fb0f6ac80989` |
+| B | 201 | `107eaafa24cffc49` |
+
+Two arms that differ by nothing but luck disagreed there. So the engine is **not** reliably
+deterministic run-to-run at temperature 0, and a single A1/A2 agreement on one step does not
+establish that output hashing is a sound instrument. `A1 != B` on P-target is therefore
+*consistent with* clip corruption but does not isolate it — run-to-run variance could produce the
+same signature. The noise floor was measured directly over 6 further noclipped replicates;
+see "Is the instrument sound?" below for what that showed.
 
 Raw evidence: `logs-strata-clip-soundness/armA1{,-server}` + `.json`, `armA2.json`, `armB{,-server}` + `.json`.
 Driver: `clip-sound2.sh` + `clip-probe2.py`.
@@ -68,8 +89,15 @@ for ((b, _), d) in mo.kv_bufs().iter().zip(&c.kv) {
 KV rows are correctly truncated to `n` tokens — one row per token, so the rows a shorter prompt
 needs really are its first rows. But the **recurrent (Delta/conv) state is installed whole**: it is
 the end-of-sequence state after all `m` tokens, placed as though it were the state after `n`.
-Nothing rewinds it. On a pure-attention model that would be harmless; on this hybrid it is the
-corruption measured above.
+Nothing rewinds it. On a pure-attention model that would be harmless; on this hybrid it should
+produce a wrong continuation.
+
+**This is the load-bearing part of the conclusion, and it is a code-reading argument, not a
+measurement.** The A/B was meant to confirm it empirically and turned out not to be able to (see
+"Is the instrument sound?"). The reasoning stands on its own: `put(d, b, 0)` copies the whole state
+buffer with no positional rewind, while the KV branch immediately below it does slice. Two branches
+of the same loop treating "how far back does this go" differently is a bug whether or not a probe
+demonstrates it.
 
 `clip_safe`'s own doc comment already said this: *"A recurrent snapshot taken at the clip point
 would make this correct; slicing the end-of-state snapshot cannot, which is why `rollback` keeps
@@ -89,18 +117,47 @@ layers; the 8 newest = 527MB of a 34GB budget, peak residency 31.3% -> 42.1%.
 **Recommendation: design and maintainer review before code.** This is correctness-critical restore
 logic whose failure mode is silent. I have deliberately not written it.
 
-## What unblocked the test
+## Is the instrument sound? No — and this is the part that matters
 
-Earlier in this investigation I recorded that the engine was non-deterministic run-to-run, so
-output hashing could not validate anything. **That was wrong** and it blocked the question for a day.
-The engine *is* deterministic at temperature 0: 3/3 identical runs, and cold full-prefill matched
-warm cache-restore on an ~8k prompt. The server's own defaults are `--temp 1.0 --top-p 0.95`, so a
-probe that does not override temperature explicitly samples, and looks non-deterministic. Pin
-`temperature: 0` per request.
+I set out to validate clip restore by output hashing, on the belief that pinning `temperature: 0`
+bought determinism. **It does not.** Six replicates of the *identical* noclipped configuration, cold
+prompt cache each time:
 
-Also unavailable over HTTP: `/v1/chat/completions` accepts `logprobs:true` but returns
-`logprobs: null`, and there is no `/v1/score` route. So teacher-forced logits comparison was never
-an option here; output hashing at temp 0 is the instrument, and it works.
+| replicate | `W-park` sha | `P-target` sha |
+|---|---|---|
+| 1 | `f153ed5808e1be7d` | `9d8363408b9c9174` |
+| 2 | `01ab9ffd884b0337` | `0ff494130fae21d1` |
+| 3 | `a793832319982178` | `07049be3a45efc2f` |
+| 4 | `fc798c73769adbb0` | `6b9d835423aa6813` |
+| 5 | `126dbed6180ee97e` | `c775e3bf7f189e6f` |
+| 6 | `fc798c73769adbb0` | `22cd7374c651e5ff` |
+
+**6 distinct `P-target` outputs out of 6.** The step the clip verdict rested on varies completely
+under a config that differs by nothing. So `A1 != B` is exactly what you would expect from noise:
+the earlier "control reproduces" was a single collision, and noise replicate 2 independently produced
+the same `0ff49413` sha that A1 and A2 shared.
+
+**Consequence: the A/B proves nothing about clipping, in either direction.** The guard is still
+correct to keep — but on the code-reading argument above, not on this measurement.
+
+Which means my *original* t1 finding ("the engine is non-deterministic run-to-run, so output hashing
+cannot settle it") was **right**, and tonight's supposed correction of it was wrong. I had one 3/3
+agreement on an ~8k prompt, generalised it to a property of the engine, and built a verdict on it.
+Two lessons, both about the shape of the error rather than the arithmetic:
+
+- One reproducing pair is not a determinism proof. The control has to be *repeated*, and the number
+  of distinct outputs under a null config is the thing to measure before trusting any difference.
+- I found the counterexample in data I had already committed — it was sitting in the `W-park` row of
+  my own evidence files, one column over from the row I was quoting. Reading only the row that
+  supported the conclusion is how a wrong verdict survives review.
+
+Unresolved: *why* temp 0 does not reproduce here. A server-level `--temp 0 --top-k 1` run is in
+progress to separate "the server ignores per-request temperature" from "something else varies"
+(expert-cache eviction order, MTP draft acceptance). Also unavailable over HTTP regardless: `/v1/score`
+does not exist and `logprobs:true` returns null, so teacher-forced logits was never an option.
+
+Until that is settled there is **no** working instrument for clip-restore soundness on this
+deployment, and t5 stays unimplemented.
 
 ## Two verification bugs I hit (both silent, both worth the note)
 
