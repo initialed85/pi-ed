@@ -155,6 +155,11 @@ Unresolved: *why* temp 0 does not reproduce here. Two candidates were eliminated
 
 - **Not** per-request temperature being ignored — a server started `--temp 0 --top-k 1 --min-p 0
   --presence-penalty 0` still varied across runs (`g1..g3.json`).
+- **Not** a cold-start artefact either. In that same run, probe 2 hit the *same server process* as
+  probe 1 (no restart between them) and `W-park` reproduced (`301c74ae` twice) while `P-target`
+  still differed — `e38db224` vs `143dd0d3`, both at `cached=13`. So the variance is per-request,
+  not merely per-process: **holding one warm session open does not buy determinism**, which rules
+  out the obvious "keep a connection and compare" instrument design.
 - **Not** MTP speculative decoding — `--mtp 0` with greedy still gave 4 distinct outputs
   (`nomtp-*.json`).
 
