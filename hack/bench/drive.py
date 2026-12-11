@@ -20,6 +20,44 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AGENT_DIR = os.path.join(HERE, "agent-dir")
+MODELS_TEMPLATE = os.path.join(AGENT_DIR, "models.json.template")
+USER_MODELS = os.path.join(os.path.expanduser("~"), ".pi", "agent", "models.json")
+
+
+def materialise_models(agent_dir):
+    """Write the bench's models.json, taking the live rooter key from outside the repository.
+
+    `agent-dir/models.json` used to be committed, and it carried a real rooter API key: a 58-character `sk-rooter`
+    credential sat in `hack/bench/agent-dir/models.json` from 32cde45 until this was caught (rooter, 2026-12-11).
+    It has to be readable by name for `git check-ignore` to be a real guard and for a `git grep` of the tree to be
+    able to answer "is a key in the repo" with "no".
+
+    Resolution order, and no fallback past it: ROOTER_API_KEY in the environment, else `providers.rooter.apiKey`
+    from the user's own `~/.pi/agent/models.json`. A run with neither is refused with the reason rather than
+    started into a 401 twenty seconds later: `strata` (a llama.cpp `--api-key` on the LAN) and `sentiment` (no key)
+    do not need rooter at all, so this is only fatal when a run actually routes through rooter.
+    """
+    template = json.load(open(MODELS_TEMPLATE))
+    providers = template.get("providers") or {}
+    provider = providers.get("rooter")
+    if provider is not None:
+        key = os.environ.get("ROOTER_API_KEY", "").strip()
+        if not key and os.path.exists(USER_MODELS):
+            try:
+                key = str(((json.load(open(USER_MODELS)).get("providers") or {}).get("rooter") or {}).get("apiKey") or "")
+            except json.JSONDecodeError:
+                key = ""
+        if key:
+            provider["apiKey"] = key
+        else:
+            # Not an error on its own: the bench's own runs go straight at `strata` over the LAN, and a box with no
+            # rooter key must still be able to measure that. The provider is dropped rather than written blank, so
+            # a `--provider rooter` run fails on "no such provider" instead of on a 401 halfway through a task.
+            providers.pop("rooter")
+    path = os.path.join(agent_dir, "models.json")
+    json.dump(template, open(path, "w"), indent=2)
+    open(path, "a").write("\n")
+    return path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--task", required=True)
@@ -48,6 +86,13 @@ if os.path.isdir(task_workspace) and not os.path.isdir(os.path.join(run_dir, "se
 
 prompt_path = os.path.join(os.path.abspath(args.task), "prompt.md")
 prompt = open(prompt_path).read()
+
+materialise_models(AGENT_DIR)
+if args.provider == "rooter" and "rooter" not in (json.load(open(os.path.join(AGENT_DIR, "models.json"))).get("providers") or {}):
+    sys.exit(
+        "no rooter key: set ROOTER_API_KEY or keep providers.rooter.apiKey in ~/.pi/agent/models.json. "
+        "The bench no longer carries one in the repository."
+    )
 
 env = dict(os.environ)
 env["PATH"] = "/root/.nvm/versions/node/v26.14.0/bin:" + env.get("PATH", "")

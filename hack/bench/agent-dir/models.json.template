@@ -30,7 +30,7 @@
     "rooter": {
       "baseUrl": "https://rooter.dev.initialed85.cc/v1",
       "api": "openai-completions",
-      "apiKey": "sk-rooter-194cd6eca2e4346d9f034f2330caf3493362273ba0921a1f",
+      "apiKey": "",
       "compat": {
         "supportsDeveloperRole": false,
         "supportsReasoningEffort": true,
