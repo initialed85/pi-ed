@@ -624,8 +624,13 @@ that ever recomputed 10,000-51,000 tokens — every one of those was a single ca
 silence, which is precisely the shape a warm must not pay for. The fleet's whole cold-prefill spend in that window
 was 30 calls, 934,953 tokens and 1,568 seconds of box time; arming everything at a 2,000-second cadence would have
 added 15 refreshes costing ~1 second if the prefixes were resident and ~1,425 seconds if they were not. The
-prefixes were resident: rooter measures `restoreTokS` at 1.81M tok/s on strata against `coldPrefillTokS` 2,178,
-a 830x gap that is the whole argument for why Pi sessions do not need help staying hot.
+prefixes were resident: a warm call on strata put back ~14,800 cached tokens in ~100 ms (rooter's
+`restoreCachedTok` / `restoreTtftMs`), against 2,178 tok/s of cold prefill — the whole argument for why Pi sessions
+do not need help staying hot. The `restoreTokS` this paragraph used to quote (1.81M tok/s against 2,178, an "830x
+gap") was retired on 2026-12-11 (rooter `760db98`): it was `cached_tokens / (ttft - wait)` and ttft is fixed
+overhead that does not grow with the prefix, so it measured cache size rather than throughput. No runner on the fleet
+measures a duration for work it skipped, so no honest restore *rate* exists — the box publishes the two measurements
+instead, and a warm is priced as latency per fire (100 ms, not the seconds the retired figure implied).
 
 The same run corrected the rates this code used. Sushi was assumed at 460-470 tok/s cold from pi-ed's own probes and
 measures **236.7 tok/s** at the router, which prices a 42,000-token cold refresh at 178 seconds rather than 91.

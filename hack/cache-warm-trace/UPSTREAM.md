@@ -644,7 +644,13 @@ cacheWrite signal this route will ever have.
 A `cost` block written for `rooter/auto` is therefore not a measurement. It is a chosen warm threshold wearing a
 price tag. The cost that does exist is time: sushi `coldPrefillTokS 217` against `restoreTokS 704,519` (77
 samples), strata `restoreTokS 1,301,233` with no cold sample at all, so a 96,192-token warm is about **443 seconds
-of cold prefill** on sushi. Whether that is worth spending is decided by *when a prefix comes back*, not by prompt
+of cold prefill** on sushi.
+
+> **Retracted for the restore half (2026-12-11, rooter `760db98`).** `restoreTokS` was `cached_tokens / (ttft - wait)`
+> and ttft is fixed overhead, so it grew with cache size instead of measuring throughput; the 443 seconds above is a
+> *cold* re-prefill figure and stands, but the warm side is a latency, not a rate: a warm call on strata restores
+> ~14,800 cached tokens in ~100 ms. The field is gone from `GET /rooter/backends`, replaced by `restoreCachedTok`,
+> `restoreTtftMs` and `restoreSamples`. Whether that is worth spending is decided by *when a prefix comes back*, not by prompt
 size, and that is the half we can measure: of 1,396 large-prefix returns, **1,383 came back within 22 minutes
 (mean 0.97 minutes)**, 2 in 22-52.8 (both compaction-mutated), 0 in 52.8-59.4, 11 past that. A warm scheduled at
 0.9x TTL only helps a return that arrives after the entry would have gone cold, so the population it can serve on

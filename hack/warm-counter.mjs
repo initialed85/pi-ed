@@ -29,9 +29,17 @@
  *     seconds, priced at the box's *restore* rate (the prefix was still resident, so the refresh is a reload)
  *     and at its *cold prefill* rate (the prefix had gone, so the refresh is a full re-prefill).
  *
- * Both rates come from rooter live (`GET /rooter/backends`: `coldPrefillTokS`, `restoreTokS`, with sample
- * counts), because the hand-copied figures an earlier draft used were wrong in the flattering direction: sushi
- * was assumed at 460 tok/s cold and measures 236.7 tok/s today.
+ * The cold bound comes from rooter live (`GET /rooter/backends`: `coldPrefillTokS`, present only once the box has
+ * cold samples), because the hand-copied figures an earlier draft used were wrong in the flattering direction:
+ * sushi was assumed at 460 tok/s cold and measures 236.7 tok/s today.
+ *
+ * The restore bound is NOT a rate any more. rooter 760db98 (2026-12-11) retired `restoreTokS`, because a restore is
+ * a measurement rather than a throughput: it was `cached_tokens / (ttft - wait)`, and ttft is fixed overhead that
+ * does not grow with the prefix, so the figure grew with cache size instead of measuring a rate (its last published
+ * values were 909,778 on sushi and 308,037 on strata, against ~2,000 tok/s of real prefill). What the box publishes
+ * now is `restoreCachedTok` (EWMA of cached tokens on a warm call), `restoreTtftMs` (EWMA of ttft - wait) and
+ * `restoreSamples`. So the restore bound is priced as *latency per fire*: `restoreTtftMs` already is the time a
+ * warm call spent restoring, and multiplying it by the number of fires needs no division at all.
  *
  * Two things the window is not, stated rather than discovered by the next reader:
  *
@@ -108,7 +116,10 @@ function ratesFrom(backends) {
     out[b.name] = {
       coldTokS: typeof b.coldPrefillTokS === "number" ? b.coldPrefillTokS : undefined,
       coldSamples: b.coldSamples ?? 0,
-      restoreTokS: typeof b.restoreTokS === "number" ? b.restoreTokS : undefined,
+      // The three measured fields that replaced `restoreTokS` (rooter 760db98). Absent until the box has warm
+      // samples, which is the honest answer: no warm call means nothing was measured.
+      restoreCachedTok: typeof b.restoreCachedTok === "number" ? b.restoreCachedTok : undefined,
+      restoreTtftMs: typeof b.restoreTtftMs === "number" ? b.restoreTtftMs : undefined,
       restoreSamples: b.restoreSamples ?? 0,
       requests: b.requests ?? 0,
     };
@@ -140,6 +151,9 @@ function pricedModels(cataloguePath) {
 }
 
 const seconds = (value) => `${Math.round(value)}s`;
+// A restore is now measured in tens of milliseconds (rooter 760db98), so a column that rounds to whole seconds
+// prints "0s" for the one figure that made the argument for a warm: below a second, say it in milliseconds.
+const duration = (value) => (value >= 1 ? seconds(value) : `${Math.round(value * 1000)}ms`);
 const med = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
   if (!sorted.length) return 0;
@@ -256,11 +270,13 @@ for (const [key, list] of byKey) {
     detail: decision.detail,
     fires,
     // A refresh is a reload when the prefix is still resident and a re-prefill when it is not. Both bounds are
-    // shown because which one you get is the whole question, and rooter reports both rates separately.
-    warmRestoreSec: rate.restoreTokS ? (fires * promptMed) / rate.restoreTokS : undefined,
+    // shown because which one you get is the whole question. The cold bound divides by a real rate; the restore
+    // bound does not, because the box measures the warm call's restore window itself (see the header).
+    warmRestoreSec: typeof rate.restoreTtftMs === "number" ? (fires * rate.restoreTtftMs) / 1000 : undefined,
     warmColdSec: rate.coldTokS ? (fires * promptMed) / rate.coldTokS : undefined,
     coldTokS: rate.coldTokS,
-    restoreTokS: rate.restoreTokS,
+    restoreTtftMs: rate.restoreTtftMs,
+    restoreCachedTok: rate.restoreCachedTok,
   });
 }
 
@@ -282,7 +298,11 @@ if (json) {
   console.log("catalyst rule assumed clear (a rooter row names no catalyst), and the arrival rate here counts generations, not human turns: these warmable counts are an upper bound on what the gate would arm");
   console.log(`re-arm cadence priced: every ${reArmSec}s`);
   for (const [name, rate] of Object.entries(rates)) {
-    console.log(`  ${name}: cold prefill ${rate.coldTokS} tok/s over ${rate.coldSamples} samples, restore ${Math.round(rate.restoreTokS)} tok/s over ${rate.restoreSamples} samples, ${rate.requests} proxied calls`);
+    console.log(
+      `  ${name}: cold prefill ${rate.coldTokS ?? "unmeasured"} tok/s over ${rate.coldSamples} samples, ` +
+        `restore ${rate.restoreCachedTok ?? "?"} cached tok in ${rate.restoreTtftMs ?? "?"} ms over ${rate.restoreSamples} samples, ` +
+        `${rate.requests} proxied calls`,
+    );
   }
   console.log("");
   // Every Pi session is printed whatever its rank, because Pi sessions are the population a warm could ever be
@@ -291,7 +311,7 @@ if (json) {
   console.log("key              kind  calls aborts  medComputed  maxComputed  medPrompt  lastHit  span   idle  calls/h  verdict  warm fires  warm cost (restore|cold)");
   for (const session of shown) {
     const hit = session.lastCacheHit === undefined ? "-" : `${Math.round(session.lastCacheHit * 100)}%`;
-    const cost = session.warmRestoreSec === undefined && session.warmColdSec === undefined ? "-" : `${seconds(session.warmRestoreSec ?? 0)}|${seconds(session.warmColdSec ?? 0)}`;
+    const cost = session.warmRestoreSec === undefined && session.warmColdSec === undefined ? "-" : `${duration(session.warmRestoreSec ?? 0)}|${duration(session.warmColdSec ?? 0)}`;
     console.log(
       `${session.key.padEnd(16)} ${(session.piSession ? "pi" : "other").padEnd(5)} ${String(session.calls).padStart(5)} ${String(session.aborts).padStart(6)} ` +
         `${String(session.medianComputed).padStart(11)} ${String(session.maxComputed).padStart(11)} ${String(session.medianPrompt).padStart(10)} ${hit.padStart(7)} ` +

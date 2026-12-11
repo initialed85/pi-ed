@@ -474,7 +474,8 @@ function readConfig(ctx: ExtensionContext): RuntimeConfig {
  *     idle sessions are that: 45k needs ~132 s on the slow box, yet it consumed the whole 240 s.
  *
  * `GET /rooter/backends` answers the question at arm time: per box `busy`, `concurrency`, `healthy`, `slotsFree`
- * (`concurrency`, `busy`, `healthy`, `slotsFree`, `inflight`, `coldPrefillTokS`, `restoreTokS`, `totalWait` are all
+ * (`concurrency`, `busy`, `healthy`, `slotsFree`, `inflight`, `coldPrefillTokS`, `restoreCachedTok`, `restoreTtftMs`,
+ * `totalWait` are all
  * there), 803-1187 bytes, 49-199 ms measured from a pod over the public front door and the in-cluster service both,
  * using the key this session already holds for its provider. It is a go/no-go, not a reservation: a peer can take the
  * slot between the read and the request, and the boxes themselves (`live.queued`, `sushi:num_requests_waiting`) are
