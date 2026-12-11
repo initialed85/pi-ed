@@ -64,8 +64,12 @@ for f in sorted(glob.glob('/tmp/noise-*.json')):
 if not rows:
     print("  no replicates collected"); raise SystemExit
 print("  n=%d replicates, identical config (noclip), cold cache each time"%len(rows))
-for step,idx,name in [(0,'W-park','first request'),(1,'P-target','the prompt under test')]:
-    shas=[r[idx] for r in rows]
+# rows are (label, W_sha, P_sha, chars, cached): index 1 = W-park, 2 = P-target.
+# This block originally unpacked (step, idx, name) as (0,'W-park',...) and then did r[idx],
+# indexing a TUPLE with the string 'W-park' -> TypeError. Data collection was fine; only the
+# summary died, which is the worst place for it because that summary is the verdict.
+for col,name in ((1,'W-park'),(2,'P-target')):
+    shas=[r[col] for r in rows]
     c=collections.Counter(shas)
     top,ct=c.most_common(1)[0]
     print("  %-9s: %d distinct outputs, most common %s x%d of %d -> %s"%(
