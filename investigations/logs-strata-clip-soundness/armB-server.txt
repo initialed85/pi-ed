@@ -1,0 +1,43 @@
+[01:29:40] listening on http://0.0.0.0:8088/ (models folder: /home/edward/.local/share/rusting_strata/models)
+[01:29:40] loading /home/edward/.local/share/rusting_strata/models/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf
+[01:29:40] reading 18463 MB of Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf into the page cache in the background
+[01:29:40] RustingStrata v1.8.2 is out (this is 1.8.1): run `rustingstrata update` to install it
+[01:29:40] hip: AMD Radeon RX 9070 XT (gfx1201, wave32, 65536 B shared memory a block)
+[01:29:40] calibration: /home/edward/.cache/rusting_strata/strata-Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002-hip.json
+[01:29:41] expert profile: /home/edward/.cache/rusting_strata/profile-qwen4exp-40x256-912.f32
+[01:29:43] dense weights: 31 arena chunks, 1924 MB of them used
+[01:29:43] GPU memory: 3522 MB for weights and state (KV 500 MB for 131072 tokens, prefill 611 MB), 8222 of 10496 experts on the GPU in 12395 MB
+[01:29:43] expert traffic: 13.5 MB per layer active set (top-8), 494.5 MB per token over 41 MoE layers
+[01:29:43] settings: ctx 131072, kv turbo3, chunk 2048 (flag), mtp 2 (flag), short 32 (calibration), threads 6 (default), cache-ram 32768 MB
+[01:29:43] cache_begin: keep 511 of 512 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 0 []
+[01:29:43] park: nothing to park (0 saved ids, windowed false)
+[01:29:43] reset: slot 0 drops 0 saved ids and its stash
+[01:29:43] cache_begin: reused 0 of keep 511
+[01:29:44] park: 1 states, 69978576 of 34359738368 B, 0 evicted
+[01:29:44] reset: slot 0 drops 511 saved ids and its stash
+[01:29:44] warm-up: 512 tokens in 0.5 s
+[01:29:44] chat template: Qwen4 { effort: None }
+[01:29:44] loaded Qwen4-35B-A3B-UD-Q3_K_XL
+[01:29:44] request: POST /v1/chat/completions key=admin model=Qwen4-35B-A3B-UD-Q3_K_XL prompt=2766 tok stream=false tools=0
+[01:29:44] sampling: temp=0 top_k=20 top_p=0.95 min_p=0.01 presence=1.5 frequency=0 repeat=1/64 dry=0/1.75/2
+[01:29:44] cache_begin: keep 2762 of 2766 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 1 [(0, 511)]
+[01:29:44] cache_begin: parked (owner, len, matched, fits) [(0, 511, 0, true)]
+[01:29:44] park: nothing to park (0 saved ids, windowed false)
+[01:29:44] reset: slot 0 drops 0 saved ids and its stash
+[01:29:44] cache_begin: reused 0 of keep 2762
+[01:29:44] park: 2 states, 137128512 of 34359738368 B, 0 evicted
+[01:29:45] park: 3 states, 219892768 of 34359738368 B, 0 evicted
+[01:29:45] prompt cache: 0 of 2766 tokens reused, history 2762
+[01:29:46] reply cache: kept 2814 tokens (48 of reply)
+[01:29:46] done: key=admin model=Qwen4-35B-A3B-UD-Q3_K_XL prompt=2766 tok (0 cached) -> 48 tok in 0.62 s, decode 77.5 tok/s, prefill 2178.5 tok/s, expert hit rate 98.8%, MTP drafts accepted 24/33 (72.7%), finish=length
+[01:29:46] request: POST /v1/chat/completions key=admin model=Qwen4-35B-A3B-UD-Q3_K_XL prompt=5458 tok stream=false tools=0
+[01:29:46] sampling: temp=0 top_k=20 top_p=0.95 min_p=0.01 presence=1.5 frequency=0 repeat=1/64 dry=0/1.75/2
+[01:29:46] cache_begin: keep 5454 of 5458 windowed false | saved 2814 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 3 [(0, 2762), (0, 13), (0, 511)]
+[01:29:46] cache_begin: parked (owner, len, matched, fits) [(0, 2762, 2738, true), (0, 13, 13, true), (0, 511, 0, true)]
+[01:29:46] park: 3 states, 220188128 of 34359738368 B, 0 evicted
+[01:29:46] park: 4 states, 302952384 of 34359738368 B, 0 evicted
+[01:29:46] cache_begin: reused 2738 of keep 5454
+[01:29:47] park: 5 states, 401007200 of 34359738368 B, 0 evicted
+[01:29:47] prompt cache: 2738 of 5458 tokens reused, history 5454
+[01:29:48] reply cache: kept 5506 tokens (48 of reply)
+[01:29:48] done: key=admin model=Qwen4-35B-A3B-UD-Q3_K_XL prompt=5458 tok (2738 cached) -> 48 tok in 0.87 s, decode 55.1 tok/s, prefill 1910.5 tok/s, expert hit rate 99.1%, MTP drafts accepted 24/33 (72.7%), finish=length
