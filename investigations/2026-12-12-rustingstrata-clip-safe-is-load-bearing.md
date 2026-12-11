@@ -197,6 +197,25 @@ means something. Also confirmed independently: 0 `FORCE_CLIP` matches in `src/`,
 than every `.rs`, and `readlink /proc/<pid>/exe` equal to the built artifact — so the process
 serving traffic *is* the clean binary.
 
+**A cleaner positive control turned up afterwards**, in the log of `rebuild-clean2.sh` (the valid
+build; preserved here). It used the *unanchored* detector on both sides of a real rebuild — which
+took 2m30s and printed genuine cargo output, so `build_exit=0` was earned, not inherited from
+`tail`:
+
+```
+binary FORCE_CLIP hits (expect 1 before rebuild): 1     <- detector reports a POSITIVE
+...
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 30s
+build_exit=0
+binary FORCE_CLIP hits: 0                              <- and a real NEGATIVE after
+clean: artifact matches source
+artifact mtime: 2026-12-12 01:35:05
+```
+
+Same detector, 1 then 0 — so the `0` is evidence rather than a missed detection. And that mtime is
+the same file `verify-artifact.sh` found the live process executing, which ties the clean build to
+what is actually serving traffic now.
+
 The generalisable rule: a negative result from a detector is only evidence once you have seen that
 detector report a positive. Both bugs here were the same mistake — trusting a check whose failure
 mode had not been characterised.
