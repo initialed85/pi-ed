@@ -772,9 +772,14 @@ rather than slid an hour sideways into the user's morning.
 machine or on several nodes:
 
 1. **Ownership.** A job carries an `owner` session-name pattern (`home-ops`, `home-*`). A session that does
-   not match never fires it and never claims anything for it. `SCHEDULE_REQUIRE_OWNER=1` (or
-   `defaults.requireOwner`) turns "any Pi in this directory may run it" into a refusal, so a shared repo
-   cannot end up with a prompt that every agent will run.
+   not match never fires it and never claims anything for it. A job created by a **named** session is owned by
+   that name without being asked, because `.pi/schedule` is one folder shared by every session in the checkout
+   (two panes of `/workspace/pi-ed` on 2026-12-10) and "who wrote it" is the only identity the folder cannot
+   supply; `--owner '*'` is the opt-out that means any session, and `defaults.owner` still wins over the name.
+   A name that looks *generated* rather than chosen is not used as an owner (Ed, 2026-12-11: generated =
+   random = unnamed) — a job owned by a name that can never come back would look protected, never fire, and
+   say nothing about why. `SCHEDULE_REQUIRE_OWNER=1` (or `defaults.requireOwner`) turns "any Pi in this
+   directory may run it" into a refusal, so a shared repo cannot end up with a prompt that every agent will run.
 2. **A file lease per occurrence.** `.pi/schedule/locks/<job>/<occurrence>.lock` is created with `O_CREAT|O_EXCL`:
    one winner by construction, everyone else sees `EEXIST` and stands down. This is mutual exclusion for
    every Pi that shares the filesystem, not a cooperative protocol.
@@ -853,7 +858,7 @@ for line in open(".pi/schedule/events.jsonl"):
 | Tool | `schedule_jobs` — `list · show · add · pause · resume · remove · run · next`; `add` writes local jobs only, and accepts the per-job flags below as parameters (`deliverAs`, `catchup`, `repo`, `announce`, `owner`, `note`, `tz`, `skipIfBusy`) so the tool is not a subset of the CLI |
 | Flags | `--schedules-off` · `--schedule-name <name>` · `--schedule-tz <IANA>` · `--schedule-tick <ms>` |
 | Env | `SCHEDULE_OFF` · `SCHEDULE_NAME` · `SCHEDULE_TZ` · `SCHEDULE_TICK_MS` · `SCHEDULE_REQUIRE_OWNER` · `SCHEDULE_STATE_DIR` · `PI_TEAM_ROOM_STATE` · `NODE_NAME` |
-| Per job | `--tz` · `--owner <pattern>` · `--note <text>` · `--id <name>` · `--deliver followUp\|steer\|nextTurn` · `--catchup <dur>\|none\|always` · `--skip-if-busy` · `--quiet` · `--repo <path>` |
+| Per job | `--tz` · `--owner <pattern>` (defaults to this session's name; `*` = any session) · `--note <text>` · `--id <name>` · `--deliver followUp\|steer\|nextTurn` · `--catchup <dur>\|none\|always` · `--skip-if-busy` · `--quiet` · `--repo <path>` |
 | Round trip | `list`/`show` render a cron schedule as `cron 0 10 * * * <tz>`, and `add` accepts that string back verbatim — a leading `cron` keyword is tolerated, because an agent copies what it was shown and should not be told its own output is unreadable |
 
 The invariant, because it was violated for a long time and is easy to re-violate: **every per-job flag must be

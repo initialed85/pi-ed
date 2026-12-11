@@ -278,6 +278,8 @@ function freshSandbox(): Sandbox {
   process.env.SCHEDULE_TZ = PERTH;
   delete process.env.SCHEDULE_REQUIRE_OWNER;
   delete process.env.SCHEDULE_NAME;
+  // The pod's own NAME (slopyphus exports it) would otherwise decide identity in every test.
+  delete process.env.NAME;
   delete process.env.SCHEDULE_OFF;
   delete process.env.SCHEDULE_TICK_MS;
   return sandbox;
@@ -437,12 +439,63 @@ describe("creating jobs", () => {
     expect(records(box.jobs)[0]).toMatchObject({ owner: "night-bot" });
   });
 
-  it("refuses to create an unowned job when the deployment requires an owner", async () => {
+  it("refuses to create a job that would be unowned, when the deployment requires an owner", async () => {
+    // The requirement is about the stored job, not about the caller: a named session now satisfies it by
+    // default (below), so the refusal is left for a session whose name cannot be used.
     process.env.SCHEDULE_REQUIRE_OWNER = "1";
-    await boot({ at: "2026-11-05T09:00:00Z", session: "home-ops" });
+    await boot({ at: "2026-11-05T09:00:00Z", session: "quiet-otter-42" });
     await command("every", "6h ping the fleet");
     expect(lastNotice()).toContain("refusing to create");
     expect(records(box.jobs)).toEqual([]);
+  });
+
+  it("owns a new job by the session name when nobody says otherwise", async () => {
+    // Two panes in one repository (pi-ed and its handoff fork, 2026-12-10) share .pi/schedule, so the
+    // writer's name is the default the folder cannot supply.
+    await boot({ at: "2026-11-05T09:00:00Z", session: "pi-ed" });
+    await command("every", "6h ping the fleet");
+    expect(records(box.jobs)[0]).toMatchObject({ owner: "pi-ed" });
+    expect(lastNotice()).toContain("owner pi-ed");
+    expect(lastNotice()).toContain("owned by this session's name");
+    // And the job then belongs to that session alone.
+    expect(toolJson(await callTool(pi, "schedule_jobs", { action: "list" }, context)).jobs[0]).toMatchObject({
+      owner: "pi-ed",
+      canFireHere: true,
+    });
+  });
+
+  it("leaves a generated name anonymous instead of owning the job with it", async () => {
+    // Ed, 2026-12-11: generated = random = unnamed. An owner that can never match again is a job that
+    // looks protected and silently never runs.
+    await boot({ at: "2026-11-05T09:00:00Z", session: "quiet-otter-42" });
+    await command("every", "6h ping the fleet");
+    expect(records(box.jobs)[0].owner).toBeUndefined();
+    expect(lastNotice()).toContain("no owner");
+    expect(lastNotice()).toContain("looks generated");
+  });
+
+  it("takes '*' as the explicit any-session opt-out, and it works for an unnamed session too", async () => {
+    await boot({ at: "2026-11-05T09:00:00Z", session: "quiet-otter-42" });
+    await command("every", "6h --owner '*' ping the fleet");
+    expect(records(box.jobs)[0]).toMatchObject({ owner: "*" });
+    const listed = toolJson(await callTool(pi, "schedule_jobs", { action: "list" }, context));
+    expect(listed.jobs[0]).toMatchObject({ owner: "*", canFireHere: true });
+    // It is a choice, not an omission, so it is not reported as unprotected.
+    expect(lastNotice()).not.toContain("no owner");
+  });
+
+  it("falls back past a generated session name to NAME, which a pod does give honestly", async () => {
+    process.env.NAME = "pi-ed";
+    await boot({ at: "2026-11-05T09:00:00Z", session: "quiet-otter-42" });
+    await command("every", "6h ping the fleet");
+    expect(records(box.jobs)[0]).toMatchObject({ owner: "pi-ed" });
+  });
+
+  it("keeps defaults.owner ahead of the session name", async () => {
+    writeFileSync(box.declared, JSON.stringify({ defaults: { tz: PERTH, owner: "home-ops" }, jobs: [] }), "utf8");
+    await boot({ at: "2026-11-05T09:00:00Z", session: "pi-ed" });
+    await command("every", "6h ping the fleet");
+    expect(records(box.jobs)[0]).toMatchObject({ owner: "home-ops" });
   });
 });
 

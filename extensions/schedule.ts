@@ -42,10 +42,15 @@
  * layer is honest about the case it actually covers:
  *
  *   1. Identity. A job's `owner` is a session-name pattern. A Pi whose session name does not match
- *      never fires it and never claims it. Name resolution is pi.getSessionName() -> --schedule-name ->
- *      SCHEDULE_NAME -> NAME (slopyphus exports NAME and starts pi with `pi --name $NAME`). Jobs with no
- *      owner are legal and shown as unprotected by `/schedule list`; SCHEDULE_REQUIRE_OWNER=1 refuses to
- *      fire anything unnamed, for deployments where "named or nothing" is the rule.
+ *      never fires it and never claims it. Name resolution is --schedule-name -> SCHEDULE_NAME ->
+ *      pi.getSessionName() -> NAME (slopyphus exports NAME and starts pi with `pi --name $NAME`), and a
+ *      candidate whose name looks generated rather than chosen is skipped, because a random name is not
+ *      an identity: it would leave a job owned by a session that can never exist again (see
+ *      `looksGenerated`). A job created by a named Pi without an explicit owner is owned by that name -
+ *      Ed, 2026-12-11, after two sessions in /workspace/pi-ed (`pi-ed` and its `handoff` fork) had to be
+ *      told by hand which of them each alarm belonged to. `--owner '*'` is the opt-out (any session may
+ *      fire it), and jobs with no owner stay legal and visible as unprotected; SCHEDULE_REQUIRE_OWNER=1
+ *      refuses to fire anything unnamed, for deployments where "named or nothing" is the rule.
  *   2. A per-occurrence lease. An occurrence is keyed by what it is: a cron job by its wall occurrence
  *      (`w2026-11-06T0200`, so a fall-back morning is one occurrence rather than two), an interval or
  *      one-shot job by its epoch milliseconds (`t1793872800000`). Every Pi computes the same key, and the
@@ -1081,7 +1086,7 @@ export default function (pi: ExtensionAPI) {
    * re-decided, and re-announced, on every tick until it aged out of the catch-up window. */
   const attempted = new Set<string>();
   const announcedUnowned = new Set<string>();
-  const identity = { name: "", id: "", cwd: "" };
+  const identity = { name: "", id: "", cwd: "", generatedName: "" };
   const team = { path: "", available: false, stamp: "", readAt: 0, peers: [] as TeamPeer[] };
 
   const flagText = (name: string): string | undefined => {
@@ -1098,16 +1103,52 @@ export default function (pi: ExtensionAPI) {
 
   // --- identity -----------------------------------------------------------
 
+  /**
+   * A name nobody chose. Pi itself does not invent session names - `SessionManager.getSessionName()`
+   * reads the latest `session_info` entry, and only `--name`, a rename or `setSessionName` writes one -
+   * but a harness or another extension can, and the shapes are recognisable: a bare random id, a uuid, an
+   * adjective-noun-number slug, or an unseparated alphanumeric blob. Ed's rule (2026-12-11): generated =
+   * random = unnamed. An owner nothing can ever match again is worse than no owner: it is a job that
+   * looks protected, never fires, and reports no reason why.
+   */
+  function looksGenerated(name: string): boolean {
+    const value = name.trim();
+    if (!value) return true;
+    if (/^[0-9a-f]{8,}$/i.test(value)) return true;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return true;
+    if (/^[a-z]+(-[a-z]+){1,3}-\d{2,}$/i.test(value)) return true;
+    if (/^(?=.*[a-z])(?=.*\d)[a-z0-9]{10,}$/i.test(value)) return true;
+    return false;
+  }
+
   function resolveIdentity(ctx: ExtensionContext): void {
     identity.cwd = resolve(ctx.cwd);
     identity.id = ctx.sessionManager.getSessionId() ?? `pid-${process.pid}`;
-    identity.name =
-      flagText("schedule-name") ??
-      process.env.SCHEDULE_NAME ??
-      pi.getSessionName() ??
-      ctx.sessionManager.getSessionName() ??
-      process.env.NAME ??
-      "";
+    // Every source is consulted, generated names included, because the first name somebody chose should
+    // win over a later fallback that is only the pod name. The rejected candidate is kept for one log line:
+    // "this session is <generated>" is the answer to "why is my job unowned" when the name looked real.
+    const candidates = [
+      flagText("schedule-name"),
+      process.env.SCHEDULE_NAME,
+      pi.getSessionName(),
+      ctx.sessionManager.getSessionName(),
+      process.env.NAME,
+    ]
+      .map((value) => value?.trim())
+      .filter((value): value is string => Boolean(value));
+    identity.name = candidates.find((candidate) => !looksGenerated(candidate)) ?? "";
+    identity.generatedName = identity.name ? "" : (candidates[0] ?? "");
+  }
+
+  /**
+   * The owner a job gets when nobody said. The schedule state directory is shared by every session in the
+   * repository (`.pi/schedule`, one folder, many writers - two panes of /workspace/pi-ed on 2026-12-10),
+   * so "the session that wrote it" is the only way the default can avoid putting one agent's alarm in
+   * another agent's pane. An unnamed or generatedly-named session gets no owner and keeps the old
+   * any-session behaviour.
+   */
+  function defaultOwner(): string | undefined {
+    return identity.name || undefined;
   }
 
   function patternToRegExp(pattern: string): RegExp {
@@ -1128,6 +1169,9 @@ export default function (pi: ExtensionAPI) {
       }
       return { ok: true };
     }
+    // '*' is the explicit any-session form, so it has to work for a session with no usable name too -
+    // otherwise the opt-out would be unavailable to exactly the sessions that need it.
+    if (patterns.includes("*")) return { ok: true };
     if (!identity.name) return { ok: false, why: `job ${job.id} needs session name ${patterns.join("|")}, this session is unnamed` };
     if (patterns.some((pattern) => patternToRegExp(pattern).test(identity.name))) return { ok: true };
     return { ok: false, why: `job ${job.id} belongs to ${patterns.join("|")}, this session is "${identity.name}"` };
@@ -1788,7 +1832,7 @@ export default function (pi: ExtensionAPI) {
       prompt,
       schedule: parsed.schedule,
       source: "local",
-      owner: declaredDefaults.owner,
+      owner: declaredDefaults.owner ?? defaultOwner(),
     });
     if (typeof built === "string") return built;
     const job = applyFlags(built, flags);
@@ -1826,7 +1870,14 @@ export default function (pi: ExtensionAPI) {
     lines.push(`  ${jobFlags(stored)}`);
     if (!gateCheck.ok) lines.push(`  !! ${gateCheck.why}`);
     else if (!ownerPatterns(stored).length && announcedUnowned.add(stored.id)) {
-      lines.push(`  !! no owner: any Pi sitting in this repository can fire it (deduped by lease, not by identity). --owner <session-name> pins it, defaults.requireOwner makes it mandatory.`);
+      lines.push(
+        `  !! no owner: any Pi sitting in this repository can fire it (deduped by lease, not by identity). --owner <session-name> pins it, defaults.requireOwner makes it mandatory.`,
+      );
+      if (identity.generatedName) {
+        lines.push(`     (this session's name "${identity.generatedName}" looks generated, so it was not used as the owner)`);
+      }
+    } else if (stored.owner === identity.name) {
+      lines.push(`  owned by this session's name; --owner <other> or --owner '*' to change that`);
     }
     const peers = peersFor(stored);
     if (peers.length) {
@@ -2037,8 +2088,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerFlag("schedules-off", { description: "Do not fire scheduled jobs in this session (jobs still run in other sessions)", type: "boolean", default: false });
-  pi.registerFlag("schedule-name", { description: "Session identity to match job owners against, when the session name is not what owns this repository", type: "string" });
-  pi.registerFlag("schedule-tz", { description: "Default IANA zone for schedules that do not name one", type: "string" });
+  pi.registerFlag("schedule-name", { description: "Session identity to match job owners against, when the session name is not what owns this repository", type: "string" });  pi.registerFlag("schedule-tz", { description: "Default IANA zone for schedules that do not name one", type: "string" });
   pi.registerFlag("schedule-tick", { description: "Milliseconds between schedule checks (1000-900000, default 20000)", type: "string" });
 
   const report = (ctx: ExtensionContext, text: string): void => {
@@ -2119,7 +2169,7 @@ export default function (pi: ExtensionAPI) {
       cron: Type.Optional(Type.String({ description: "Cron expression such as `0 2 * * *`, alternative to `at`" })),
       prompt: Type.Optional(Type.String({ description: "Text to inject when the job fires. Self-contained: a scheduled run has no conversation context." })),
       tz: Type.Optional(Type.String({ description: "IANA zone the schedule is expressed in, for example Australia/Perth. Defaults to the machine zone." })),
-      owner: Type.Optional(Type.String({ description: "Session-name pattern allowed to fire this job, for example home-ops or home-*. Empty means any session in this repository." })),
+      owner: Type.Optional(Type.String({ description: "Session-name pattern allowed to fire this job, for example home-ops or home-*. Defaults to this session's name when it has one; '*' means any session." })),
       note: Type.Optional(Type.String({ description: "Context shown with the prompt: which runbook to read, which checkout to act on." })),
       skipIfBusy: Type.Optional(Type.Boolean({ description: "Skip an occurrence instead of queueing the prompt when this session is mid-answer" })),
       // The per-job flags a human reads in README.md have to be reachable from here too, or the tool is a subset of
