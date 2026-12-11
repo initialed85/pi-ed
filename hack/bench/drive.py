@@ -27,8 +27,10 @@ USER_MODELS = os.path.join(os.path.expanduser("~"), ".pi", "agent", "models.json
 def materialise_models(agent_dir):
     """Write the bench's models.json, taking the live rooter key from outside the repository.
 
-    `agent-dir/models.json` used to be committed, and it carried a real rooter API key: a 58-character `sk-rooter`
-    credential sat in `hack/bench/agent-dir/models.json` from 32cde45 until this was caught (rooter, 2026-12-11).
+    `agent-dir/models.json` used to be committed, and it carried a real rooter API key: a 58-character credential
+    sat in that file from 32cde45 until this was caught (rooter, 2026-12-11). The key's prefix is deliberately not
+    written here either - a tree whose blobs are permanent should not have a grep hit to explain, and "is a key in
+    this repository" has to stay a question `git grep` can answer with "no".
     It has to be readable by name for `git check-ignore` to be a real guard and for a `git grep` of the tree to be
     able to answer "is a key in the repo" with "no".
 
