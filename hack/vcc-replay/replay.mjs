@@ -13,6 +13,7 @@
  *
  *   node replay.mjs cases/mcbot.jsonl --all
  *   node replay.mjs cases/mcbot.jsonl --index 12
+ *   node replay.mjs cases/mcbot.jsonl --index 12 --show   # the summary pi-vcc would write, in full
  */
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -32,6 +33,9 @@ const vcc = jiti(VCC);
 const path = process.argv[2];
 const all = process.argv.includes("--all");
 const onlyIndex = process.argv.includes("--index") ? Number(process.argv[process.argv.indexOf("--index") + 1]) : undefined;
+// The score says how much survived; --show says whether what survived reads like a handover. Both matter, and the
+// second one is the only way to answer "do pi-vcc's summaries read well" without compacting a live session.
+const show = process.argv.includes("--show");
 if (!path) {
   console.error("usage: node replay.mjs <session.jsonl> [--all|--index N]");
   process.exit(2);
@@ -194,6 +198,11 @@ for (const index of chosen) {
   }
   const ms = performance.now() - started;
   const produced = result?.compaction?.summary ?? "";
+  if (show) {
+    console.log(`\n===== pi-vcc summary for compaction ${index} (${produced.length} chars, ${ms.toFixed(0)} ms) =====\n`);
+    console.log(produced || `(none: ${JSON.stringify(result).slice(0, 300)})`);
+    console.log(`\n===== end =====\n`);
+  }
   const storedSummary = stored.summary ?? "";
   const facts = factsUsedAfter(entries, index, futureEnd);
   const storedKept = keptTextFrom(stored.firstKeptEntryId);
