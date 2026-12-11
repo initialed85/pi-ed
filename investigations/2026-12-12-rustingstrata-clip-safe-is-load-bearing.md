@@ -182,6 +182,25 @@ deployment, and t5 stays unimplemented.
 Both were caught only because I checked the detector against a binary known to contain the flag.
 A check that reports success must be proven able to report failure.
 
+**And I shipped bug #1 again afterwards.** A later driver (`rebuild-clean.sh`) contained the same
+`cargo build ... | tail -4; echo $?`, and when its delayed output arrived it printed
+`cargo: command not found` followed by `build_exit=0` and *"absent from binary: good, artifact
+matches source"*. No build had run. The conclusion happened to be true — verified separately —
+but the check that asserted it was vacuous. Worse, re-verifying it the obvious way reproduced bug
+#2: `verify-artifact.sh` used the anchored `grep -cx 'STRATA_FORCE_CLIP'`, a detector my own write-up
+calls a false negative, and printed `0 = clean`.
+
+What finally settled it was not either detector but a **positive control**: enumerating every
+`STRATA_*` name in the binary returned ~200 real env vars (`STRATA_KV_GROW_MOE`, `STRATA_SPEC_SNAP`,
+…) with `FORCE_CLIP` absent. That proves the extraction can see such names at all, so the absence
+means something. Also confirmed independently: 0 `FORCE_CLIP` matches in `src/`, binary mtime newer
+than every `.rs`, and `readlink /proc/<pid>/exe` equal to the built artifact — so the process
+serving traffic *is* the clean binary.
+
+The generalisable rule: a negative result from a detector is only evidence once you have seen that
+detector report a positive. Both bugs here were the same mistake — trusting a check whose failure
+mode had not been characterised.
+
 ## Cleanup state
 
 - Test patch reverted; `git status --porcelain` in `/home/edward/src/RustingStrata` is empty.
