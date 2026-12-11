@@ -483,6 +483,22 @@ export default function turnStats(pi: ExtensionAPI): void {
       if (cached !== undefined) call.cachedTokens = cached;
       const reasoning = numField(usage.completion_tokens_details?.reasoning_tokens);
       if (reasoning !== undefined) call.reasoningTokens = reasoning;
+      // omlx (sushi) publishes no top-level `timings` block at all: it puts the same facts in `usage`, in
+      // different spellings, and in **seconds** rather than milliseconds. Measured on 192.168.137.111:8088 -
+      // prompt_tokens_per_second 148.35, generation_tokens_per_second 18.52, prompt_eval_duration 0.19,
+      // generation_duration 2.16, time_to_first_token 0.19. Without this arm a session talking straight to
+      // sushi had no published rate, fell back to local arithmetic, and a body that arrived in one burst has no
+      // local window either - so the footer showed no speed at all on exactly the box that had measured one.
+      const promptRate = numField(usage.prompt_tokens_per_second);
+      if (promptRate !== undefined) call.prefillTokensPerSecond = promptRate;
+      const generationRate = numField(usage.generation_tokens_per_second);
+      if (generationRate !== undefined) call.decodeTokensPerSecond = generationRate;
+      const promptSeconds = numField(usage.prompt_eval_duration);
+      if (promptSeconds !== undefined) call.prefillMs = promptSeconds * 1000;
+      const generationSeconds = numField(usage.generation_duration);
+      if (generationSeconds !== undefined) call.decodeMs = generationSeconds * 1000;
+      const ttftSeconds = numField(usage.time_to_first_token);
+      if (ttftSeconds !== undefined && call.serverTtftMs === undefined) call.serverTtftMs = ttftSeconds * 1000;
     }
     // The runner's timings ride in the same chunk. Rooter reads that tail for its own event ring and
     // deliberately does not edit a stream, so this is the same data, arriving the same way, and it
@@ -751,8 +767,18 @@ interface StreamChunk {
     completion_tokens?: unknown;
     prompt_tokens_details?: { cached_tokens?: unknown };
     completion_tokens_details?: { reasoning_tokens?: unknown };
+    /** omlx's spelling of the timings it would otherwise put in a `timings` block: rates per second, durations in seconds. */
+    prompt_tokens_per_second?: unknown;
+    generation_tokens_per_second?: unknown;
+    prompt_eval_duration?: unknown;
+    generation_duration?: unknown;
+    time_to_first_token?: unknown;
   };
-  /** The runner's own timings, in the same final chunk. Present on strata and on sushi. */
+  /**
+   * The runner's own timings, in the same final chunk. **strata only**: omlx (sushi) emits no `timings` block and
+   * puts the same facts in `usage` instead (see the reader above). An earlier version of this comment claimed both
+   * runners, which is how the sushi footer ended up with no speed at all.
+   */
   timings?: {
     prompt_n?: unknown;
     cached_n?: unknown;

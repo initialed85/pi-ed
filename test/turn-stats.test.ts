@@ -566,6 +566,44 @@ describe("turn-stats", () => {
     expect(plausible).toContain("48.2 tok/s");
   });
 
+  it("reads the rates omlx publishes in usage, on a box that sends no timings block", async () => {
+    // Live sushi payload (192.168.137.111:8088, streaming, include_usage): omlx sends no top-level `timings` at all
+    // and puts the same facts in `usage`, in different spellings and in seconds. Without this arm a session talking
+    // straight to sushi had no published rate, and a body that arrives in one burst has no local window either, so
+    // the footer showed no speed on the one box that had measured it.
+    const omlxUsage = {
+      choices: [],
+      usage: {
+        prompt_tokens: 24,
+        completion_tokens: 16,
+        total_tokens: 40,
+        prompt_tokens_details: { cached_tokens: 0 },
+        completion_tokens_details: { reasoning_tokens: 16 },
+        time_to_first_token: 2.66,
+        prompt_eval_duration: 2.66,
+        generation_duration: 1.15,
+        prompt_tokens_per_second: 9.01,
+        generation_tokens_per_second: 13.93,
+      },
+    };
+    const entries = await drive(pi, {
+      headers: streamHeaders(),
+      streamEvents: [
+        { data: { choices: [{ delta: { content: "here" } }] }, advanceMs: 100 },
+        { data: omlxUsage },
+      ],
+      assistant: { model: "mtplx-inkling-2-mini-optimized-quality-fp16", output: 16 },
+    });
+    const text = one(pi, entries, 200, false);
+    // 13.93 is the runner's own number, so it is not this extension's estimate and carries no tilde.
+    expect(text).toContain("13.9 tok/s");
+    expect(text).not.toContain("~13.9");
+    const expanded = one(pi, entries, 200, true);
+    expect(expanded).toContain("pre 2.66s @ 9.0 tok/s");
+    // The published ttft is the runner's, not a client measurement, so it carries no tilde either.
+    expect(expanded).toContain("ttft 2.66s");
+  });
+
   it("bounds the aggregate, which divides the turn's tokens by the turn's own span", async () => {
     // Two calls in one turn is the one path that computes its own rate by division at fold time, and it is a
     // division this file performs, so it is one this file has to judge. 2,400 tokens over ~44ms is 54,000 tok/s;
