@@ -55,6 +55,7 @@ interface Details {
 	query: string;
 	count: number;
 	unresponsive: string[];
+	dropped: number;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -107,9 +108,31 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const count = Math.min(Math.max(Math.floor(params.count ?? 8), 1), 25);
-			const results: Array<{ title: string; url: string; snippet: string; engines: string }> = (
-				Array.isArray(data.results) ? data.results : []
-			)
+			const raw: any[] = Array.isArray(data.results) ? data.results : [];
+
+			// Some engines return URLs that searxng never absolutised. Brave hands back its own
+			// /go/v1/<opaque> click-redirect hrefs, which arrive as "http:///go/v1/..." with an
+			// empty authority — unopenable, and worse than useless as a citation. Drop them and
+			// report the count rather than passing garbage through. (Brave is also removed in the
+			// home-ops searxng ConfigMap; this is the belt to that braces, since any engine can
+			// emit a relative href.) The shape has to be checked before parsing: WHATWG skips the
+			// extra slashes and reads "http:///go/v1/x" as host "go".
+			const isUsableUrl = (value: unknown): boolean => {
+				const raw = String(value ?? "").trim();
+				if (/^https?:\/\/[\\/]/.test(raw)) return false;
+				try {
+					const parsed = new URL(raw);
+					return (
+						(parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname.includes(".")
+					);
+				} catch {
+					return false;
+				}
+			};
+			const usable = raw.filter((r: any) => isUsableUrl(r?.url));
+			const dropped = raw.length - usable.length;
+
+			const results: Array<{ title: string; url: string; snippet: string; engines: string }> = usable
 				.slice(0, count)
 				.map((r: any) => ({
 					title: String(r?.title ?? "(untitled)").trim(),
@@ -122,20 +145,25 @@ export default function (pi: ExtensionAPI) {
 			);
 
 			const query = String(data.query ?? params.query);
+			const droppedNote = dropped > 0 ? ` ${dropped} unusable-URL result(s) dropped.` : "";
 			let text: string;
 			if (results.length === 0) {
-				text = `No results for "${query}".` + (unresponsive.length ? ` Unresponsive engines: ${unresponsive.join(", ")}.` : "");
+				text =
+					`No results for "${query}".` +
+					droppedNote +
+					(unresponsive.length ? ` Unresponsive engines: ${unresponsive.join(", ")}.` : "");
 			} else {
 				text = results
 					.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}${r.snippet ? `\n   ${r.snippet}` : ""}`)
 					.join("\n");
+				if (droppedNote) text += `\n${droppedNote}`;
 				if (unresponsive.length) text += `\n\n(unresponsive engines: ${unresponsive.join(", ")})`;
 			}
 
 			return {
 				content: [{ type: "text" as const, text }],
 				structuredContent: { query, results, unresponsive_engines: unresponsive },
-				details: { query, count: results.length, unresponsive } as Details,
+				details: { query, count: results.length, unresponsive, dropped } as Details,
 			};
 		},
 

@@ -179,7 +179,30 @@ describe("web_search (searxng)", () => {
       query: "k3s certificate rotation",
       count: 2,
       unresponsive: ["brave: too many requests", "mojeek: timed out"],
+      dropped: 0,
     });
+  });
+
+  it("drops results whose URL has no host instead of passing them through", async () => {
+    // Brave used to hand searxng its own click-redirect hrefs, which arrived absolutely
+    // host-less ("http:///go/v1/<opaque>"). A result you cannot open is worse than one
+    // fewer result, so they are filtered and counted, not rendered.
+    respondWith({
+      query: "x",
+      results: [
+        { title: "good", url: "https://example.com/a", content: "", engines: ["google"] },
+        { title: "brave blob", url: "http:///go/v1/AduIdHRFqWxk", content: "", engines: ["brave"] },
+        { title: "also bad", url: "not a url", content: "", engines: ["brave"] },
+      ],
+      unresponsive_engines: [],
+    });
+    const { context } = createContext();
+    const result = await callTool(pi, "web_search", { query: "x" }, context);
+
+    expect(result.details).toEqual({ query: "x", count: 1, unresponsive: [], dropped: 2 });
+    expect(result.structuredContent.results.map((r: any) => r.url)).toEqual(["https://example.com/a"]);
+    expect(result.content[0].text).toContain("2 unusable-URL result(s) dropped");
+    expect(result.content[0].text).not.toContain("/go/v1/");
   });
 
   it("clamps the result count to 1..25 and defaults to 8", async () => {
