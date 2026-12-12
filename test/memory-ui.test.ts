@@ -28,17 +28,33 @@ import type { QuerySpec } from "../ui/server.mjs";
 const configuredDsn = process.env.PI_LIVE_DSN || process.env.PI_MEMORY_DSN || "";
 /** ...and the subset of that which actually answers, settled by probing rather than by guessing from a variable name. */
 let liveDsn = "";
+/** Why the live half is not running, so a skip says which of the two problems it was. */
+let skipReason = "";
 
 beforeAll(async () => {
-  if (!configuredDsn) return;
+  if (!configuredDsn) {
+    skipReason = "no PI_LIVE_DSN or PI_MEMORY_DSN set";
+    return;
+  }
   const pg = await import("pg");
   const client = new pg.Client({ connectionString: configuredDsn, connectionTimeoutMillis: 3_000 });
   try {
     await client.connect();
     await client.query("select 1 as ok");
-    liveDsn = configuredDsn;
-  } catch {
+    // Connectivity is not readiness. The queries below read `memory.memory` and `memory.edge`, and a store that
+    // answers `select 1` but has no schema used to fail this file with 'relation "memory.edge" does not exist' -
+    // which reads as a code regression rather than as a store that was never migrated. Asked of the catalogue so the
+    // answer is a skip with a reason, not a failure: with pi-ed deployed from master and no pin, this suite is the
+    // only gate between a bad commit and the whole fleet, so its failures must all mean something.
+    const ready = await client.query(
+      "select to_regclass('memory.memory') is not null as memory, to_regclass('memory.edge') is not null as edge",
+    );
+    const row = ready.rows[0] as { memory?: boolean; edge?: boolean } | undefined;
+    if (row?.memory && row?.edge) liveDsn = configuredDsn;
+    else skipReason = `the store at this DSN answered but has no schema (memory.memory=${String(row?.memory)}, memory.edge=${String(row?.edge)})`;
+  } catch (error) {
     // A store that will not answer is a fact worth having, and it is not the same fact as no store at all.
+    skipReason = `the store at this DSN did not answer: ${String((error as Error)?.message ?? error).slice(0, 120)}`;
   } finally {
     await client.end().catch(() => {});
   }
@@ -209,6 +225,17 @@ describe("the static handler", () => {
 });
 
 describe("the API against the real store", () => {
+  it("says why the live half did not run, rather than passing quietly", () => {
+    // The other tests here return early when there is no live store, which is right for their subject but leaves a
+    // suite that passes whether or not it measured anything. This one fails if the reason is ever empty, so a future
+    // silent skip - the failure mode that makes an unpinned master unreleasable in practice - cannot happen quietly.
+    if (liveDsn) {
+      expect(skipReason).toBe("");
+      return;
+    }
+    expect(skipReason).not.toBe("");
+    console.info(`  [memory-ui] live half not measured: ${skipReason}`);
+  });
   it("holds the pool to read-only, so a future write endpoint fails rather than succeeds", async () => {
     if (!liveDsn) return;
     const client = await pool.connect();

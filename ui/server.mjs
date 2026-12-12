@@ -328,7 +328,11 @@ async function handle(request, response) {
       return json(response, 503, { ok: false, error: "not configured", detail: "PI_MEMORY_DSN is unset, so there is no store to read." });
     }
     try {
-      const r = await readOnce("select 1 as ok");
+      // `select 1` proves a connection, not readiness: a store that answers but has no schema passes it while every
+      // query this service makes fails, so the probe would report healthy for a service that cannot serve. Ask for a
+      // row from a relation the pages actually read - an empty table still answers, a missing one errors - so the
+      // 500 below means "cannot read memory", which is the only thing a readiness probe is asked.
+      const r = await readOnce("select 1 as ok from memory.memory limit 1");
       return json(response, 200, { ok: true, rows: r.rows.length, identity: who });
     } catch (error) {
       return json(response, 500, { ok: false, error: describeQueryError(error) });
