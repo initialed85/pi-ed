@@ -28,6 +28,15 @@ same rule that deletes a fork's ancestor.
 **One fix addresses both:** stop deleting a prefix-extending state. That keeps the prompt-only state
 alive under MTP and keeps a forked ancestor alive for its siblings.
 
+There is a **second container** worth naming, because it can mask the bug: `self.sys`/`sys_owner` is a
+single per-owner "stash" for one state (meant for the system prompt), separate from the `parked`
+list. It rescues some repeats — in the MTP run, `R1_repeat_P_again` hit 99.9% with `parked [(0,
+6991)]` *(no exact match)* purely because `stash 6939` still held the right prefix. But it is not a
+reliable substitute: across the multi-session runs the stash held a real (>100-token) prefix on **0 of
+29** `cache_begin` lines, and only 2 of 7 in the fork run (29%). So the stash occasionally hides the
+problem rather than solving it, and it is why a repeat can hit immediately after a request and then
+miss the moment another session intervenes.
+
 ## Does an image prompt still drop everyone's parked state? No — #332 holds
 
 The `#332` fix (`62972b3`, *"an image prompt no longer drops every conversation's parked state"*)
