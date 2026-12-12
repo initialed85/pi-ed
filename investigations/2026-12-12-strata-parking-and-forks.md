@@ -3,6 +3,31 @@
 Isolated runs on `edward@192.168.11.128`, one RX 9070 XT. My own port (8087), my own prompt-cache
 file, nothing else on the GPU. home-ops cleared the window; 8088 restored afterwards.
 
+## One root cause behind both symptoms
+
+An earlier draft of this note called the MTP effect and the fork effect separable. They are not —
+they are the same `retain` rule firing on two different states, and the full `parallel=1` log shows
+it directly. Tracking whether the prompt-only `6983` state exists at each `cache_begin`, alongside
+`7035` (6983 + 52, the reply-inclusive state):
+
+```
+parallel=1 (mtp 2)               parallel=2 (mtp 0)
+09:34:55  6983:yes  7035:no      09:33:47  6983:yes  7035:no
+09:34:58  6983:NO   7035:yes     09:33:50  6983:yes  7035:no
+09:35:01  6983:NO   7035:yes     09:33:53  6983:yes  7035:no
+09:35:05  6983:NO   7035:yes     09:33:57  exact match (6983, 6983)
+09:35:08  6983:yes  7035:yes     09:33:59  exact match (7023, 7023)
+```
+
+Under MTP the request parks a **reply-inclusive** state (7035), and because `7035.starts_with(6983)`
+the same `retain` clause deletes the prompt-only state that an exact repeat needs. With MTP off only
+prompt-only states are ever parked, nothing extends anything, and exact matches survive. So the
+config difference is only *which state gets parked*; the destructive rule is identical, and it is the
+same rule that deletes a fork's ancestor.
+
+**One fix addresses both:** stop deleting a prefix-extending state. That keeps the prompt-only state
+alive under MTP and keeps a forked ancestor alive for its siblings.
+
 ## Does an image prompt still drop everyone's parked state? No — #332 holds
 
 The `#332` fix (`62972b3`, *"an image prompt no longer drops every conversation's parked state"*)
@@ -18,7 +43,11 @@ Measured: park a text session, send an image request, re-send the text session.
 | **text again, after the image** | **99.9%** | **99.9%** |
 | image again | 94.4% | 0.0% |
 
-So an image request no longer evicts another conversation's prefix. **The #332 class is fixed.**
+So an image request no longer evicts another conversation's prefix. **The #332 class is fixed**, and
+the mechanism is visible directly: during the image request every parked state reports
+`fits=false` (the draft head is aside), and on the next text request the same state reports
+`(0, 6983, 6983, true)` and is reused in full. The states are **skipped, not dropped** — which is
+exactly what `62972b3` replaced the old `self.parked` clear with.
 
 ## Parking across four sessions: fine, and not a displacement problem
 
@@ -106,14 +135,14 @@ degrade gracefully under branching, it falls off a cliff.
 
 ## Fix direction (not implemented)
 
-Two separable changes, neither written:
+Effectively one change, plus an optional tidy-up:
 
-1. **Keep the ancestor.** Make the retain rule not delete a prefix-extending state when it is the
-   only fully-matchable state for the shape — or simply keep ancestors (bounded by `cache_ram`, and
-   the smallest states in the list). This alone should make every sibling fork reuse the prefix.
-2. **Fix the parked boundary under MTP** so a completed turn parks at the prompt boundary, or so an
-   exact-prompt repeat can match a state that has the reply appended. This is the `+52` effect and it
-   is independent of forking.
+1. **Keep the ancestor.** Make the retain rule not delete a prefix-extending state — or at least not
+   when it is the only fully-matchable state for its shape. It is the cheapest state in the list (a
+   prefix), it is bounded by `cache_ram`, and it is the only state a sibling branch or an exact
+   repeat can match *without* clipping. This should fix forks and the MTP repeat loss together.
+2. **Optional:** park at the prompt boundary under MTP too, so the reply-inclusive variant is never
+   the only thing on offer. With (1) in place this is belt-and-braces rather than required.
 
 Both are correctness-adjacent and touch silent-failure territory, so they want review before code —
 the same reason the `clip_safe`/t5 restore work was left unimplemented.
