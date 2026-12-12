@@ -635,7 +635,7 @@ export default function activate(pi: ExtensionAPI) {
     // whole prefix, which is the exact failure this design exists to remove (measured: 3,678 tokens billed at 0
     // cached on the first plan, before the two variants were collapsed into this one).
     sections[SECTION_KEY] =
-      "# Plan\nThis session keeps a goal, a direction and a step list. /goal <text> sets the goal, /direction <text> sets the route, /todo <text> adds a step. Changes are written to the transcript as `plan` messages; the newest `plan` message is authoritative, and a compaction restates the whole state in one."
+      "# Plan\nThis session keeps a goal, a direction and a step list. `todos` reads and moves the steps: use it beyond a couple of steps, adding a step before you start it and moving it as you go, because the list is what survives a compaction. /goal <text> sets the goal, /direction <text> sets the route, /todo <text> adds a step. Changes are written to the transcript as `plan` messages; the newest is authoritative, and a compaction restates the whole state in one."
       + (path ? ` The record on disk is ${path}.` : "");
   });
 
@@ -868,8 +868,9 @@ export default function activate(pi: ExtensionAPI) {
     promptSnippet: "Add or move a step in this session's todo list",
     promptGuidelines: [
       `Add a step with a one-line why before starting work that is not already on the list, and move it as you go: an item left in_progress tells the next reader the work is still open, and an item marked done that is not done is worse than no list.`,
+      `Reach for this when the work has more than about three steps, or when you are starting something you may have to resume after a compaction. A one-step job does not need it; a list you never update is worse than none.`,
       "supersede needs a reason. It is the one action here that retires something a human wrote, and the reason is what lets them overrule it.",
-      "Never set or clear the goal from here - the aim is the human's, and /goal is the only way it changes.",
+      "Never set or clear the goal from here - the aim is the human's, and /goal is the only way it changes. If the work has genuinely pivoted away from the goal, say so to the human and let them re-aim it.",
     ],
     parameters: Type.Object({
       action: Type.Union(
