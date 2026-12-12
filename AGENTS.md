@@ -27,11 +27,17 @@ Put an instruction in the most specific place that still sees it when it is need
   conversation was re-prefilled** — and todos move most turns. Fixed by putting a *static pointer*
   there and appending the state as `plan` messages instead. The comment recording this is still in the
   file; keep it.
-- **`pi-team-room` (2026-12-12).** The acknowledgement-emoji etiquette was in its system-prompt
-  protocol, so every session was told how to close an exchange it had not had. A small model
-  (Qwen4-35B-A3B) began replying to its human with the acknowledgement emoji in turns where no
-  teammate had written at all. The same rule already travelled with each teammate message, where it
-  belongs. Moved there; the system-prompt copy was pure leakage.
+- **`pi-team-room`, commit `421a3d5` (2026-12-11 UTC; 2026-12-12 on this pod's clock).** The
+  acknowledgement-emoji etiquette was in its system-prompt protocol, so every session was told how to
+  close an exchange it had not had. A small model (Qwen4-35B-A3B) began replying to its human with
+  the acknowledgement emoji in turns where no teammate had written at all. The same rule already
+  travelled with each teammate message, where it belongs. Moved there; the system-prompt copy was
+  pure leakage.
+
+  Both repos now carry this rule, and each copy cites the other by commit so they can be re-checked
+  against one another: this file is the `pi-ed` side, `pi-team-room`'s own `AGENTS.md` (added in
+  `56bffc0`) is the other. Dates differ between the two clocks on the same event - cite the commit,
+  not the date, when the distinction matters.
 
 Both failures are the same shape: **conditional instructions stated unconditionally.**
 
