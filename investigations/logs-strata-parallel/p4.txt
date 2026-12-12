@@ -1,0 +1,12 @@
+=== parallel=4 port=8087 ===
+  S1_cold_7k       cpu_med=17.0 gpu_med=77.0 hit=None
+      [{"wall": 7.32, "prompt": 7015, "cached": 0, "cache_pct": 0.0, "completion": 48, "decode_tps": 6.6}]
+  S2_warm_7k       cpu_med=46.4 gpu_med=19.0 hit=None
+      [{"wall": 0.59, "prompt": 7015, "cached": 7011, "cache_pct": 99.9, "completion": 48, "decode_tps": 81.6}]
+  S3_concurrent    cpu_med=26.2 gpu_med=96.0 hit=None
+      {"clients": 4, "total_wall": 4.38, "each": [{"wall": 2.25, "prompt": 7015, "cached": 7011, "cache_pct": 99.9, "completion": 48, "decode_tps": 21.3}, {"wall": 2.25, "prompt": 7015, "cached": 7011, "cache_pct": 99.9, "completion": 48, "decode_tps": 21.3}, {"wall": 4.37, "prompt": 7015, "cached": 13, "cache_pct": 0.2, "completion": 48, "decode_tps": 11.0}, {"wall": 4.38, "prompt": 7015, "cached": 701
+  S4_displacement  cpu_med=19.0 gpu_med=96.0 hit=None
+      {"A_first": {"wall": 0.58, "prompt": 7015, "cached": 7011, "cache_pct": 99.9, "completion": 48, "decode_tps": 82.3}, "B_other_session": {"wall": 23.54, "prompt": 39289, "cached": 13, "cache_pct": 0.0, "completion": 48, "decode_tps": 2.0}, "A_after_B": {"wall": 0.58, "prompt": 7015, "cached": 7011, "cache_pct": 99.9, "completion": 48, "decode_tps": 83.4}}
+  S5_decode        cpu_med=20.6 gpu_med=34.0 hit=None
+      [{"wall": 0.74, "prompt": 29, "cached": 13, "cache_pct": 44.8, "completion": 21, "decode_tps": 28.5}]
+wrote /tmp/bench-p4.json
