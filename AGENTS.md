@@ -1,0 +1,68 @@
+# AGENTS.md
+
+Conventions for agents working in this repository. Short on purpose: each rule here is one that
+cost us something measurable, and the evidence is named so it can be re-checked rather than
+believed.
+
+## Keep the system prompt for fixed facts, not procedures
+
+The system prompt is the front of every request the agent makes. It is a **cached prefix**: change one
+character and the cache key moves, so the whole conversation in front of the model is re-prefilled. It
+is also in front of the model on **every turn of every session**, whether or not the situation it
+describes is happening. Both properties make it the wrong place for anything but stable facts.
+
+Put an instruction in the most specific place that still sees it when it is needed:
+
+| where | belongs there |
+|---|---|
+| system prompt | what exists and what it is for. Stable for the life of the session |
+| tool description / promptGuidelines | a cheat sheet for calling that tool: what each action is for, which fields matter |
+| the event or message that needs it | procedure: how to reply to *this*, what to do when *this* happens |
+| appended messages | state: todos, plans, checkpoints, checkpoints' contents. Anything that moves |
+
+### Why, measured
+
+- **`extensions/plan.ts` (2026-12-10).** The rendered plan block used to sit inside the system prompt.
+  Every goal or todo change rewrote the prefix, so the request billed **0 cached tokens and the whole
+  conversation was re-prefilled** — and todos move most turns. Fixed by putting a *static pointer*
+  there and appending the state as `plan` messages instead. The comment recording this is still in the
+  file; keep it.
+- **`pi-team-room` (2026-12-12).** The acknowledgement-emoji etiquette was in its system-prompt
+  protocol, so every session was told how to close an exchange it had not had. A small model
+  (Qwen4-35B-A3B) began replying to its human with the acknowledgement emoji in turns where no
+  teammate had written at all. The same rule already travelled with each teammate message, where it
+  belongs. Moved there; the system-prompt copy was pure leakage.
+
+Both failures are the same shape: **conditional instructions stated unconditionally.**
+
+### Rules
+
+1. Do not put in the system prompt anything that only matters when a particular event occurs. Deliver
+   it with that event.
+2. Do not put in the system prompt anything that changes during a session. Append it as a message.
+3. Keep what does live there to a cheat sheet — what exists, what it is for. A new extension's
+   system-prompt addition should be a sentence or two, not a section.
+4. Prefer the tool description for "how to call this" and the event text for "how to respond to this".
+   Procedural prose in a tool description is still in front of every turn; the same test applies.
+5. When trimming guidance that tests assert on, keep the behaviour and change the wording, or change
+   the test deliberately and say why in the commit. Do not delete an assertion to make a trim pass.
+
+### Verifying
+
+- This repository already has tests that pin the rule, and they are the pattern to copy:
+  `test/plan-extension.test.ts` asserts that only a **static pointer** goes in the prompt, that the
+  pointer stays byte-identical ("or it costs a prefix every turn"), and that the section carries no
+  state ("which is what keeps the prefix stable across a todo change").
+- `pi-team-room` asserts the same property from the other side in `test/harness.mjs`: the system prompt
+  does not change when peer status changes, a checkpoint moves, a tree rewinds or a compaction
+  happens, and dynamic teammate content "cannot pollute the system prompt".
+- If you are about to add prose to a system prompt, ask what it costs on a session that never needs
+  it. That question is the whole rule.
+
+## Evidence over confidence
+
+Numbers in commits, comments and investigations should name the measurement and the conditions that
+produced it — configuration, depth, denominator. `investigations/` holds the raw logs for the claims
+made there; when a conclusion is retracted, the retraction goes in the same document, at the top, and
+the evidence file is kept. A verdict with no data behind it is worse than an open question, because it
+stops the next person looking.
