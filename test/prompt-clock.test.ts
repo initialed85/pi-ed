@@ -17,7 +17,7 @@ const FIXED = new Date(2026, 11, 12, 11, 52, 0); // local time, 12 Dec 2026 11:5
 
 describe("prompt clock format", () => {
 	it("is one bracketed run with weekday, date, time and offset", () => {
-		expect(stampFor(FIXED)).toMatch(/^\[now: [A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{4}\]$/);
+		expect(stampFor(FIXED)).toMatch(/^\[now: [A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}\]$/);
 	});
 
 	it("names the weekday, because 'next Friday' is otherwise unanswerable", () => {
@@ -33,7 +33,8 @@ describe("prompt clock format", () => {
 	});
 
 	it("recognises its own stamp and nothing else", () => {
-		expect(hasStamp("hello\n\n[now: Sat 2026-12-12 11:52 +0800]")).toBe(true);
+		expect(hasStamp("hello\n\n[now: Sat 2026-12-12 11:52:07 +0800]")).toBe(true);
+		expect(hasStamp("hello\n\n[now: Sat 2026-12-12 11:52 +0800]")).toBe(false); // no seconds: an older or foreign stamp
 		expect(hasStamp("hello")).toBe(false);
 		expect(hasStamp("[now: whenever]")).toBe(false);
 	});
@@ -70,9 +71,12 @@ describe("prompt clock placement", () => {
 		// Trailing image: reordering would change what the human sent, so leave it alone.
 		expect(stampMessages(blocks as never[], FIXED)).toBe(blocks);
 
-		const textLast = [{ role: "user", content: [{ type: "text", text: "look at this" }] }];
-		const out = stampMessages(textLast as never[], FIXED);
-		expect((out[0].content as Array<{ text: string }>)[0].text).toBe(`look at this\n\n${stampFor(FIXED)}`);
+		const textLast: Array<{ role: string; content: unknown }> = [
+			{ role: "user", content: [{ type: "text", text: "look at this" }] },
+		];
+		const out = stampMessages(textLast, FIXED);
+		const content = out[0].content as Array<{ type: string; text: string }>;
+		expect(content[0].text).toBe(`look at this\n\n${stampFor(FIXED)}`);
 	});
 
 	it("ignores a content shape it does not recognise", () => {

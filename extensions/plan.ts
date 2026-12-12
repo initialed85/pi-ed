@@ -49,6 +49,7 @@ import {
   fullPlanJab,
   planDelta,
   planPath,
+  pruneTodos,
   readPlan,
   reopenPlan,
   renderPlanBlock,
@@ -86,7 +87,7 @@ export const PANEL_MAX_STEPS = 32;
 /** `/todo` and the expanded panel show a bounded but generous list; the file remains the source of truth beyond this. */
 const REPORT_MAX_ITEMS = 32;
 const STATE_MARKS: Record<string, string> = { todo: " ", in_progress: ">", done: "x", superseded: "!" };
-const KNOWN_ACTIONS = new Set(["list", "add", "start", "done", "supersede", "edit"]);
+const KNOWN_ACTIONS = new Set(["list", "add", "start", "done", "supersede", "edit", "prune"]);
 
 /** One step, one line, id first: the id is what every verb takes, so it goes where an eye lands. */
 function todoLine(todo: { id: string; text: string; state: string; why?: string; note?: string }): string {
@@ -807,6 +808,22 @@ export default function activate(pi: ExtensionAPI) {
         show(TODO_HELP);
         return;
       }
+      // `/todo prune [keep]`: the same function the model's `prune` action calls, so the two can never disagree
+      // about what counts as finished. Finished items only - a cleanup cannot lose a todo or an in-progress step.
+      if (word === "prune") {
+        const kept = Number.parseInt((rest.split(/\s+/)[0] ?? ""), 10);
+        const before = countTodos(record.plan);
+        const mutation = pruneTodos(record.plan, at, Number.isFinite(kept) ? kept : 0);
+        if (reject(mutation, "prune")) return;
+        if (!mutation.changed) {
+          show(`prune: ${mutation.problem}`);
+          return;
+        }
+        const after = countTodos(mutation.plan);
+        show(`${MARK} pruned ${before.done + before.superseded - (after.done + after.superseded)} finished step(s); ${after.open} open, ${after.inProgress} in progress`);
+        applyMutation(ctx, mutation);
+        return;
+      }
 
       // The verbs that act on a step take its id as their first word, so `/todo done t3` moves one item and
       // `/todo drop t3 superseded by the section route` carries the reason as free text.
@@ -874,9 +891,10 @@ export default function activate(pi: ExtensionAPI) {
     ],
     parameters: Type.Object({
       action: Type.Union(
-        [Type.Literal("list"), Type.Literal("add"), Type.Literal("start"), Type.Literal("done"), Type.Literal("supersede"), Type.Literal("edit")],
-        { description: "`list` reads it; `add` needs text; start/done/supersede/edit need id" },
+        [Type.Literal("list"), Type.Literal("add"), Type.Literal("start"), Type.Literal("done"), Type.Literal("supersede"), Type.Literal("edit"), Type.Literal("prune")],
+        { description: "`list` reads it; `add` needs text; start/done/supersede/edit need id; `prune` removes finished steps" },
       ),
+      keep: Type.Optional(Type.Number({ description: "With prune: keep the newest N finished steps instead of removing all of them" })),
       id: Type.Optional(Type.String({ description: "Step to act on, exactly as shown (`t3`)" })),
       text: Type.Optional(Type.String({ description: `New step text (add) or rewrite (edit), ${TODO_MAX_CHARS} chars max. Put the acceptance check in it where you have one.` })),
       why: Type.Optional(Type.String({ description: `One line on why the step exists (${WHY_MAX_CHARS} chars max). Give it for anything not obvious from the goal.` })),
@@ -918,6 +936,13 @@ export default function activate(pi: ExtensionAPI) {
       if (action === "add") {
         if (!text) return fail("add needs text: what is the step?");
         return say(addTodo(record.plan, { text, why }, at), `add ${text.length > 60 ? `${text.slice(0, 59)}…` : text}`);
+      }
+      if (action === "prune") {
+        // Finished items only: `pruneTodos` cannot touch a todo or an in-progress step, so a cleanup can never lose
+        // work still to be done. `keep` keeps the newest N finished items rather than all of them.
+        const finished = countTodos(record.plan).done + countTodos(record.plan).superseded;
+        const kept = typeof params.keep === "number" && Number.isFinite(params.keep) ? Math.max(0, Math.floor(params.keep)) : 0;
+        return say(pruneTodos(record.plan, at, kept), `prune ${finished - kept > 0 ? finished - kept : 0} finished step(s)`);
       }
       if (!id) return fail(`${action} needs an id. Read the list first with action "list".`);
       if (action === "start") return say(startTodo(record.plan, id, at), `start ${id}`);

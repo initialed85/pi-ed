@@ -20,10 +20,12 @@
  * model to answer it. Riding along inside the human's own last message reads as context for that
  * message, which is what it is.
  *
- * Format is one bracketed run: `[now: Fri 2026-12-12 11:52 +0800]`. Weekday is included because
+ * Format is one bracketed run: `[now: Sat 2026-12-12 11:52:07 +0800]`. Weekday is included because
  * "next Friday" and "the weekend" are otherwise unanswerable, and the offset because the box is not
- * in UTC and "tonight" means local tonight. No seconds: they invite precision the model cannot use,
- * and they change on every request for no benefit.
+ * in UTC and "tonight" means local tonight. Seconds are included because elapsed-time work ("how long
+ * has this been running", timing a benchmark, correlating against a log line) cannot be done to the
+ * minute. It still changes on every request, which is free here — this rides at the end of the
+ * conversation, past everything that is cached.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -42,13 +44,13 @@ export function stampFor(now: Date): string {
 	const abs = Math.abs(off);
 	const offset = `${sign}${pad(Math.floor(abs / 60))}${pad(abs % 60)}`;
 	const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-	const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+	const time = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
 	return `[now: ${DAYS[now.getDay()]} ${date} ${time} ${offset}]`;
 }
 
 /** True when the text already carries a stamp, so a retried request does not stack them. */
 export function hasStamp(text: string): boolean {
-	return /\[now: [A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{4}\]\s*$/.test(text);
+	return /\[now: [A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}\]\s*$/.test(text);
 }
 
 /** Append the stamp to the last user message, leaving any earlier message untouched. */
@@ -80,11 +82,16 @@ export function stampMessages<T extends MessageLike>(messages: T[], now: Date): 
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("context", async (event: { messages?: MessageLike[] }) => {
+	// The cast is on the *registration*, not the logic: this extension only appends text to the last
+	// message, but the hook's message type is the agent's own nominal shape, so a structurally identical
+	// local type does not satisfy the overload and TypeScript reports the wrong overload (`"input"`).
+	// The behaviour is covered by tests against the exported helpers below, which do not depend on it.
+	const onContext = async (event: { messages?: MessageLike[] }) => {
 		const messages = Array.isArray(event?.messages) ? event.messages : [];
 		const next = stampMessages(messages, new Date());
-		// Returning the original array when nothing changed keeps this extension out of the way: an
-		// unchanged list is explicitly the cheap path Pi takes.
+		// Returning nothing when nothing changed keeps this extension out of the way: an unchanged list is
+		// explicitly the cheap path Pi takes.
 		return next === messages ? undefined : { messages: next };
-	});
+	};
+	pi.on("context", onContext as never);
 }

@@ -30,8 +30,8 @@ async function fire(pi: ReturnType<typeof createFakePi>, event: string, payload:
 	for (const handler of handlers) await handler(payload, ctx);
 }
 
-const notes = (ctx: ReturnType<typeof createContext>) =>
-	ctx.ui.notifications.map((n: { message: string }) => n.message);
+const notes = (ctx: ReturnType<typeof createContext>): string[] =>
+	ctx.ui.notifications.map((n) => String((n as { message?: unknown }).message ?? ""));
 
 describe("compaction timing", () => {
 	it("reports wall time from the before-hook stamp", async () => {

@@ -308,6 +308,35 @@ export function editTodo(plan: PlanRecord, id: string, input: { text?: string; w
   }, (todo) => `${todo.id} already reads ${todo.text}`);
 }
 
+/**
+ * Remove finished items from the list: `done` and `superseded` only.
+ *
+ * Deliberately unable to lose work. A cleanup that could drop `todo` or `in_progress` items would be the one
+ * operation here capable of destroying the list's whole point, so the states it may touch are fixed rather than a
+ * parameter. `keep` keeps the newest N finished items instead of all of them, because a reader often wants the
+ * recent "what did I just do" without the hundred above it - and it is a count, so it cannot be used to name an
+ * item that would survive anyway.
+ *
+ * Both the human (`/todo prune`) and the model (the `prune` action) get this, from this one function, so they can
+ * never disagree about what counts as finished.
+ */
+export function pruneTodos(plan: PlanRecord, at: string, keep = 0): Mutation {
+  const finished = plan.todos.filter((t) => t.state === "done" || t.state === "superseded");
+  if (finished.length === 0) return { plan, changed: false, problem: "nothing finished to remove" };
+  const wanted = Number.isFinite(keep) ? Math.max(0, Math.floor(keep)) : 0;
+  const newest = [...finished]
+    .sort((a, b) => (b.done_at ?? b.at).localeCompare(a.done_at ?? a.at))
+    .slice(0, wanted)
+    .map((t) => t.id);
+  const keepIds = new Set(newest);
+  const todos = plan.todos.filter((t) => (t.state !== "done" && t.state !== "superseded") || keepIds.has(t.id));
+  const removed = plan.todos.length - todos.length;
+  if (removed === 0) {
+    return { plan, changed: false, problem: `nothing to remove: the ${newest.length} finished item(s) kept are all there are` };
+  }
+  return { plan: touch({ ...plan, todos }, at), changed: true };
+}
+
 export type PlanCounts = { open: number; inProgress: number; done: number; superseded: number };
 
 export function countTodos(plan: PlanRecord): PlanCounts {
