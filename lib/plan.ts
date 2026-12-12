@@ -76,6 +76,20 @@ export type PlanRecord = {
   goal_at?: string;
   /** The text `setGoal` replaced. One deep on purpose: enough to show what changed, not a changelog. */
   goal_prev?: string;
+  /**
+   * Who set the current goal, and therefore who may replace it.
+   *
+   * Absent means `human`. Every plan written before this field existed is a human's aim, so treating absent as
+   * "human" is what stops the first deploy from handing every long-running session the right to overwrite an aim
+   * nobody offered it.
+   *
+   * The precedence: a human may replace anything; a model may set a goal when there is none, and replace one that
+   * it set itself, but never one a human set - for that it has to ask.
+   */
+  goal_by?: "human" | "model";
+  /** Why the model re-aimed, one line. Recorded for the same reason `supersede` needs one: authority without a
+   * recorded reason is indistinguishable from drift. */
+  goal_note?: string;
   direction?: string;
   direction_at?: string;
   direction_prev?: string;
@@ -216,11 +230,46 @@ function touch(plan: PlanRecord, at: string): PlanRecord {
 }
 
 /** Set (overwriting) the goal. The replaced text is kept one deep so the change is visible. */
-export function setGoal(plan: PlanRecord, text: string, at: string): Mutation {
+export function setGoal(plan: PlanRecord, text: string, at: string, by: "human" | "model" = "human", note?: string): Mutation {
   const goal = clip(text, GOAL_MAX_CHARS);
   if (!goal) return { plan, changed: false, problem: "an empty goal would clear the goal; use clearGoal" };
   if (goal === plan.goal) return { plan, changed: false };
-  return { plan: touch({ ...plan, goal_prev: plan.goal, goal, goal_at: at }, at), changed: true };
+  const next: PlanRecord = { ...plan, goal_prev: plan.goal, goal, goal_at: at, goal_by: by };
+  // A model's replacement carries its reason; a human's does not need one and is not asked for one.
+  if (by === "model") {
+    const why = clip(note ?? "", WHY_MAX_CHARS);
+    next.goal_note = why || undefined;
+  } else {
+    next.goal_note = undefined;
+  }
+  return { plan: touch(next, at), changed: true };
+}
+
+/** Who owns the current goal. Absent provenance reads as `human` (see `goal_by`). */
+export function goalOwner(plan: PlanRecord): "human" | "model" {
+  return plan.goal_by === "model" ? "model" : "human";
+}
+
+/**
+ * The model's door to the aim, with the precedence enforced in one place.
+ *
+ * Returns `asked: true` when a human set the current goal: the caller shows the human the proposal instead of
+ * taking it. That distinction lives here rather than in the tool handler so `planDelta` and any future caller
+ * cannot accidentally bypass it.
+ */
+export function setGoalFromModel(
+  plan: PlanRecord,
+  text: string,
+  at: string,
+  note: string,
+): Mutation & { asked?: boolean } {
+  if (plan.goal && goalOwner(plan) === "human") {
+    return { plan, changed: false, asked: true, problem: "the goal is the human's; propose the change to them instead of replacing it" };
+  }
+  if (plan.goal && !clip(note, WHY_MAX_CHARS)) {
+    return { plan, changed: false, problem: "replacing your own goal needs a one-line reason (note), so a human can tell a pivot from drift" };
+  }
+  return setGoal(plan, text, at, "model", note);
 }
 
 export function clearGoal(plan: PlanRecord, at: string): Mutation {
@@ -495,6 +544,9 @@ function normalizePlan(input: unknown, sessionId: string): { plan: PlanRecord } 
   if (typeof raw.goal === "string" && raw.goal.trim()) plan.goal = clip(raw.goal, GOAL_MAX_CHARS);
   if (typeof raw.goal_at === "string") plan.goal_at = raw.goal_at;
   if (typeof raw.goal_prev === "string") plan.goal_prev = clip(raw.goal_prev, GOAL_MAX_CHARS);
+  if (raw.goal_by === "model") plan.goal_by = "model";
+  else if (raw.goal_by === "human") plan.goal_by = "human";
+  if (typeof raw.goal_note === "string" && raw.goal_note.trim()) plan.goal_note = clip(raw.goal_note, WHY_MAX_CHARS);
   if (typeof raw.direction === "string" && raw.direction.trim()) plan.direction = clip(raw.direction, DIRECTION_MAX_CHARS);
   if (typeof raw.direction_at === "string") plan.direction_at = raw.direction_at;
   if (typeof raw.direction_prev === "string") plan.direction_prev = clip(raw.direction_prev, DIRECTION_MAX_CHARS);

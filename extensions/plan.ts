@@ -55,6 +55,7 @@ import {
   renderPlanBlock,
   setDirection,
   setGoal,
+  setGoalFromModel,
   startTodo,
   supersedeTodo,
   writePlan,
@@ -87,7 +88,7 @@ export const PANEL_MAX_STEPS = 32;
 /** `/todo` and the expanded panel show a bounded but generous list; the file remains the source of truth beyond this. */
 const REPORT_MAX_ITEMS = 32;
 const STATE_MARKS: Record<string, string> = { todo: " ", in_progress: ">", done: "x", superseded: "!" };
-const KNOWN_ACTIONS = new Set(["list", "add", "start", "done", "supersede", "edit", "prune"]);
+const KNOWN_ACTIONS = new Set(["list", "add", "start", "done", "supersede", "edit", "prune", "goal"]);
 
 /** One step, one line, id first: the id is what every verb takes, so it goes where an eye lands. */
 function todoLine(todo: { id: string; text: string; state: string; why?: string; note?: string }): string {
@@ -887,12 +888,13 @@ export default function activate(pi: ExtensionAPI) {
       `Add a step with a one-line why before starting work that is not already on the list, and move it as you go: an item left in_progress tells the next reader the work is still open, and an item marked done that is not done is worse than no list.`,
       `Reach for this when the work has more than about three steps, or when you are starting something you may have to resume after a compaction. A one-step job does not need it; a list you never update is worse than none.`,
       "supersede needs a reason. It is the one action here that retires something a human wrote, and the reason is what lets them overrule it.",
-      "Never set or clear the goal from here - the aim is the human's, and /goal is the only way it changes. If the work has genuinely pivoted away from the goal, say so to the human and let them re-aim it.",
+      "Set the goal when the session has none - that is expected and needs no permission. You may replace a goal you set yourself, but give a one-line why, because an aim that moves without a reason reads as drift.",
+      "Never replace a goal a human set: propose it to them in one line instead and keep working toward theirs until they answer. Clearing the goal stays human-only (/goal).",
     ],
     parameters: Type.Object({
       action: Type.Union(
-        [Type.Literal("list"), Type.Literal("add"), Type.Literal("start"), Type.Literal("done"), Type.Literal("supersede"), Type.Literal("edit"), Type.Literal("prune")],
-        { description: "`list` reads it; `add` needs text; start/done/supersede/edit need id; `prune` removes finished steps" },
+        [Type.Literal("list"), Type.Literal("add"), Type.Literal("start"), Type.Literal("done"), Type.Literal("supersede"), Type.Literal("edit"), Type.Literal("prune"), Type.Literal("goal")],
+        { description: "`list` reads it; `add` needs text; start/done/supersede/edit need id; `prune` removes finished steps; `goal` sets or replaces the aim (text, plus why when replacing your own)" },
       ),
       keep: Type.Optional(Type.Number({ description: "With prune: keep the newest N finished steps instead of removing all of them" })),
       id: Type.Optional(Type.String({ description: "Step to act on, exactly as shown (`t3`)" })),
@@ -912,9 +914,11 @@ export default function activate(pi: ExtensionAPI) {
       const reason = String(params.reason ?? "").trim();
       const fail = (error: string) => ({ content: [{ type: "text" as const, text: error }], details: { ok: false, error } });
       // Checked before anything else, so an action that is not on the list cannot reach a branch that happens to
-      // ignore it. `set_goal` is the case this is here for: the tool has no door to the aim, in any shape.
+      // ignore it. The aim does have a door now (`goal`), but the precedence that decides whether this caller may
+      // use it lives in `setGoalFromModel`, not in this handler: a branch here could be bypassed, a rule in the
+      // substrate cannot.
       if (!KNOWN_ACTIONS.has(action)) {
-        return fail(`unknown action "${action}". Use ${[...KNOWN_ACTIONS].join(", ")}. This tool cannot change the goal.`);
+        return fail(`unknown action "${action}". Use ${[...KNOWN_ACTIONS].join(", ")}.`);
       }
       /**
        * The whole re-rendered list comes back on every successful write, not just "ok": an agent that cannot see
@@ -943,6 +947,23 @@ export default function activate(pi: ExtensionAPI) {
         const finished = countTodos(record.plan).done + countTodos(record.plan).superseded;
         const kept = typeof params.keep === "number" && Number.isFinite(params.keep) ? Math.max(0, Math.floor(params.keep)) : 0;
         return say(pruneTodos(record.plan, at, kept), `prune ${finished - kept > 0 ? finished - kept : 0} finished step(s)`);
+      }
+      if (action === "goal") {
+        if (!text) return fail("goal needs text: what is this session aiming at?");
+        const mutation = setGoalFromModel(record.plan, text, at, why ?? reason ?? "");
+        if ((mutation as { asked?: boolean }).asked) {
+          // A human set this aim. Do not take it, and do not leave the model thinking it succeeded: hand back both
+          // goals and the move to make instead, which is to say it out loud and keep going.
+          const proposed = [`Proposed aim: ${text}`, why ? `Why: ${why}` : ""].filter(Boolean).join("\n");
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Not replaced - ${mutation.problem}.\n\nThe human's aim stands: ${record.plan.goal}\n${proposed}\n\nPut this to the human in one line and keep working toward their aim until they re-aim it.`,
+            }],
+            details: { ok: false, asked: true },
+          };
+        }
+        return say(mutation, `goal ${mutation.changed ? "set" : "unchanged"}`);
       }
       if (!id) return fail(`${action} needs an id. Read the list first with action "list".`);
       if (action === "start") return say(startTodo(record.plan, id, at), `start ${id}`);

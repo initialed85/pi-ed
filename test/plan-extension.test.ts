@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { createFakePi, createContext, callTool, renderedWidget, type FakePi, type FakeContext, type FakeUi } from "./harness.ts";
 import { PANEL_MAX_STEPS } from "../extensions/plan.ts";
-import { planDir, PLAN_BLOCK_MAX_CHARS, readPlan } from "../lib/plan.ts";
+import { goalOwner, planDir, PLAN_BLOCK_MAX_CHARS, PLAN_SCHEMA_VERSION, readPlan, setGoalFromModel, type PlanRecord } from "../lib/plan.ts";
 
 /**
  * `/goal`, wired to a real filesystem in a temp cwd and driven through the lifecycle it will actually see.
@@ -99,6 +99,9 @@ const toolText = (result: { content: Array<{ text?: string }> }) => result.conte
 
 const planFile = (cwd: string, sessionId = ID) => path.join(planDir(cwd), `${sessionId}.json`);
 
+/** The stored plan, read back from disk: these tests are about what survives a write, not a live object. */
+const currentPlan = (harness: Harness) => readPlan(harness.cwd, ID).plan!;
+
 describe("the surface", () => {
   it("registers two commands, one tool, one key, and only the events it needs", async () => {
     const harness = await setup();
@@ -113,20 +116,88 @@ describe("the surface", () => {
     expect(harness.pi.sentUserMessages).toHaveLength(0);
   });
 
-  it("gives the model a tool that cannot touch the aim", async () => {
+  it("gives the model a tool whose door to the aim has a precedence, not a key", async () => {
     const harness = await setup();
     const tool = harness.pi.tools.get("todos")!;
     const schema = JSON.stringify(tool.parameters);
-    // The authority split, pinned where a future edit would break it: no action writes goal or direction, and the
-    // guidelines say so out loud rather than relying on the enum alone.
-    expect(schema).not.toMatch(/"goal"/);
+    // The authority split, pinned where a future edit would break it. It used to read "no action writes the goal";
+    // Ed reversed that on 2026-12-12 so long-running agents can aim themselves, and the replacement rule is what
+    // this now guards: the goal is reachable, the direction is not, and the guidelines state the precedence out
+    // loud rather than leaving it to the enum.
+    expect(schema).toMatch(/"goal"/);
     expect(schema).not.toMatch(/"direction"/);
-    expect(String((tool.promptGuidelines ?? []).join(" "))).toContain("Never set or clear the goal");
+    const guidelines = String((tool.promptGuidelines ?? []).join(" "));
+    expect(guidelines).toContain("Set the goal when the session has none");
+    expect(guidelines).toContain("Never replace a goal a human set");
 
+    // The old action name is still refused, so a name from the old contract cannot reach the new branch.
     const result = await callTodos(harness, { action: "set_goal", text: "steal the aim" });
     expect(result.details.ok).toBe(false);
     expect(toolText(result)).toContain("unknown action");
     expect(harness.pi.appendedEntries).toHaveLength(0);
+  });
+
+  it("sets a goal eagerly when the session has none", async () => {
+    const harness = await setup();
+    const result = await callTodos(harness, { action: "goal", text: "ship the parser" });
+    expect(result.details.ok).toBe(true);
+    expect(currentPlan(harness).goal).toBe("ship the parser");
+    expect(currentPlan(harness).goal_by).toBe("model");
+  });
+
+  it("replaces a goal it set itself, but only with a reason", async () => {
+    const harness = await setup();
+    await callTodos(harness, { action: "goal", text: "ship the parser" });
+
+    // No reason: refused, because an aim that moves without one reads as drift.
+    const refused = await callTodos(harness, { action: "goal", text: "ship the lexer" });
+    expect(refused.details.ok).toBe(false);
+    expect(toolText(refused)).toContain("one-line reason");
+    expect(currentPlan(harness).goal).toBe("ship the parser");
+
+    const ok = await callTodos(harness, { action: "goal", text: "ship the lexer", why: "the parser was already done" });
+    expect(ok.details.ok).toBe(true);
+    expect(currentPlan(harness).goal).toBe("ship the lexer");
+    expect(currentPlan(harness).goal_by).toBe("model");
+    expect(currentPlan(harness).goal_note).toBe("the parser was already done");
+    expect(currentPlan(harness).goal_prev).toBe("ship the parser");
+  });
+
+  it("refuses to replace a human's goal and says what to do instead", async () => {
+    const harness = await setup();
+    await runGoal(harness, "what the human wants");
+
+    const result = await callTodos(harness, { action: "goal", text: "what the model prefers", why: "looks easier" });
+    expect(result.details.ok).toBe(false);
+    expect(result.details.asked).toBe(true);
+    const text = toolText(result);
+    expect(text).toContain("the goal is the human's");
+    expect(text).toContain("The human's aim stands: what the human wants");
+    expect(text).toContain("Proposed aim: what the model prefers");
+    expect(text).toContain("keep working toward");
+    // The aim is untouched, and nothing was written.
+    expect(currentPlan(harness).goal).toBe("what the human wants");
+    expect(currentPlan(harness).goal_by).not.toBe("model");
+    expect(harness.pi.appendedEntries).toHaveLength(0);
+  });
+
+  it("treats a goal with no recorded provenance as the human's", () => {
+    // Plans written before `goal_by` existed carry no provenance. Read as human, so the first deploy cannot hand a
+    // model the right to overwrite an aim nobody offered it - every aim already on disk is a human's.
+    // Driven at the substrate rather than through the tool: `current(ctx)` loads the plan once at session start, so a
+    // file written afterwards would be testing the harness cache, not the rule.
+    const legacy = { v: PLAN_SCHEMA_VERSION, session_id: ID, goal: "an aim from an older build", todos: [], updated_at: "2026-12-01T00:00:00.000Z" } as PlanRecord;
+    expect(goalOwner(legacy)).toBe("human");
+    const refused = setGoalFromModel(legacy, "replacement", "2026-12-12T00:00:00.000Z", "because");
+    expect(refused.asked).toBe(true);
+    expect(refused.changed).toBe(false);
+    expect(refused.plan.goal).toBe("an aim from an older build");
+
+    // And the same record becomes the model's to move once the model has set it, with a reason.
+    const first = setGoalFromModel({ ...legacy, goal: undefined }, "a new aim", "2026-12-12T00:00:00.000Z", "");
+    expect(first.changed).toBe(true);
+    expect(first.plan.goal_by).toBe("model");
+    expect(goalOwner(first.plan)).toBe("model");
   });
 
   it("starts with nothing on disk and only a static pointer in the prompt", async () => {

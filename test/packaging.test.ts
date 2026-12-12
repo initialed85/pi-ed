@@ -276,6 +276,19 @@ const EXPECTED: Record<string, Surface> = {
     // A session entry, not a custom message: entries stay out of the model's context.
     entryRenderers: ["turn-stats"],
   },
+  "compaction-timing.ts": {
+    // Both ends of the clock are needed: `session_before_compact` stamps the start (returning nothing, so whichever
+    // extension actually produces the summary keeps doing it and the ordering between them does not matter),
+    // `session_compact` reports the elapsed time next to the compaction output, and `session_compact_failed` clears
+    // the stamp so a later success is not measured from a start that belonged to something else.
+    events: ["session_before_compact", "session_compact", "session_compact_failed"],
+    tools: [],
+    commands: [],
+    flags: [],
+    shortcuts: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
   "plan.ts": {
     // The state is *not* in the prompt section any more, and this is the measurement behind that: the rendered block
     // sat inside the system prompt, so every goal or todo change made the next request bill 0 cached tokens - the
@@ -287,11 +300,26 @@ const EXPECTED: Record<string, Surface> = {
     // the next session to list the directory cannot read a finished one's open steps as live instructions.
     events: ["session_start", "session_info_changed", "session_shutdown", "before_agent_start", "session_compact"],
     tools: ["todos"],
-    // Both aim doors (`/goal`, `/direction`) are human-only, so neither appears as a tool; `/todo` does, because
-    // moving a step is what the agent is doing when it works.
+    // The aim used to have no model-facing door at all. Ed reversed that on 2026-12-12 so long-running agents can
+    // aim themselves; it is `goal` on the `todos` tool now, and the precedence (set when none, replace your own with a
+    // reason, never replace a human's) is enforced in `setGoalFromModel` rather than here, so a future branch in the
+    // handler cannot bypass it. `/direction` stays human-only.
     commands: ["direction", "goal", "todo"],
     flags: [],
     shortcuts: ["shift+down"],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
+  "prompt-clock.ts": {
+    // `context` is the per-request decoration point: it runs before each model call with a copy that is safe to
+    // modify, so a retry, a second request in the same turn and a compaction each get a fresh stamp, and nothing is
+    // written to the transcript. Appending at the *end* of the conversation is what makes a value that changes every
+    // request safe to carry; the same value in the system prompt would invalidate the whole cached prefix each turn.
+    events: ["context"],
+    tools: [],
+    commands: [],
+    flags: [],
+    shortcuts: [],
     messageRenderers: [],
     entryRenderers: [],
   },
