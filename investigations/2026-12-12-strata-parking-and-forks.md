@@ -142,6 +142,16 @@ There is a second, smaller consequence: once several 13k states are parked, even
 branch's own prompt matched only 13268 of 13277 — partial, clip-refused, miss. So the cache does not
 degrade gracefully under branching, it falls off a cliff.
 
+**One part of this I cannot yet explain, and did not want to leave implied as solved.** The ancestor's
+disappearance is consistent with the `retain` rule: the parked list holds `(0, 13256, 13256)` at branch
+A and one second later holds no 13256, only `(0, 13277, …)`, and 13277 extends 13256. But a *later*
+step does not fit that story. At `V1_branch_A_again` the list contains `(0, 13277, 13268)` — a 13277
+state matching only 13268 — meaning branch A's own 13277 state is gone too, and branch B's is what
+remains. Both branches' states are 13277 tokens with *different* ids, so none of `retain`'s three
+clauses (`old.ids == pk.ids`, `pk.ids.starts_with(&old.ids)`, same shape + owner) obviously deletes one
+of them. There is a second deletion path here that I have not found; the recorded fix direction may be
+necessary but is probably not sufficient.
+
 ## Fix direction (not implemented)
 
 Effectively one change, plus an optional tidy-up:
