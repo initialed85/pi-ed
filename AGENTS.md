@@ -65,6 +65,30 @@ Both failures are the same shape: **conditional instructions stated unconditiona
 - If you are about to add prose to a system prompt, ask what it costs on a session that never needs
   it. That question is the whole rule.
 
+## `master` is what runs
+
+This repo is deployed by **branch, not by pin**. Every pod's `settings.json` lists
+`git:github.com/initialed85/pi-ed` with no `@sha`, so whatever is on `master` is what runs. Ed's standing
+instruction (2026-12-12): *"i don't care about version pinning, i care about latest"* — with the
+caveat that a CI-driven bump may replace this arrangement one day.
+
+Two consequences for anyone working here.
+
+**1. `master` has to stay releasable.** There is no pin to buy time between a bad commit and the
+fleet: an unpinned master reaches every pod at its next update, with no gate. Run `npm test` before
+pushing. Two failures in `test/memory-ui.test.ts` are pre-existing and environmental (this pod's
+graph store has no `memory.edge` relation), which is precisely why they must not become background
+noise — "3 failed, that's normal" is how a real regression gets waved through.
+
+**2. "Pinned to master" is not "running master".** As of 2026-12-12 the pod's start path
+(`pi-images` under tmux) does not run `pi update`, so a *restarted* pod reuses the git checkout it
+already had; only a *fresh* pod clones master. The intended convention is that a restart picks up
+latest, so treat the start path as owing an update and verify rather than assume:
+
+```shell
+git -C /root/.pi/agent/git/github.com/initialed85/pi-ed rev-parse --short HEAD
+```
+
 ## Evidence over confidence
 
 Numbers in commits, comments and investigations should name the measurement and the conditions that
