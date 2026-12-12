@@ -1,0 +1,19 @@
+=== faithful fork, tag=ctrl_p1mtp0 port=8087 ===
+  V1_ancestor                {"wall": 5.9, "prompt": 13260, "cached": 0, "pct": 0.0, "reply": ""}
+  V1_branch_A                {"wall": 0.98, "prompt": 13281, "cached": 13256, "pct": 99.8, "reply": "**b"}
+      | cache_begin: keep 13277 of 13281 windowed false | saved 13308 (owner 0 vs 0) | stash 13256 (owner 0 vs 0) | parked 3 [(0, 13256), (0, 13), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13256, 13256, true), (0, 13, 13, true), (0, 511, 0, true)]
+      | cache_begin: reused 13256 of keep 13277
+  V1_branch_B                {"wall": 5.77, "prompt": 13281, "cached": 13, "pct": 0.1, "reply": ""}
+      | cache_begin: keep 13277 of 13281 windowed false | saved 13329 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 4 [(0, 13277), (0, 13308), (0, 13), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13277, 13268, true), (0, 13308, 13260, true), (0, 13, 13, true), (0, 511, 0, true)]
+      | cache_begin: reused 13 of keep 13277
+  V1_branch_A_again          {"wall": 5.64, "prompt": 13281, "cached": 13, "pct": 0.1, "reply": "**b75ec4**"}
+      | cache_begin: keep 13277 of 13281 windowed false | saved 13329 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 5 [(0, 13277), (0, 13), (0, 13329), (0, 13308), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13277, 13268, true), (0, 13, 13, true), (0, 13329, 13277, true), (0, 13308, 13260, true), (0, 511, 0, true)]
+      | cache_begin: reused 13 of keep 13277
+  V1_branches_concurrent     {"total_wall": 6.64, "each": [{"wall": 0.78, "prompt": 13281, "cached": 13277, "pct": 100.0, "reply": ""}, {"wall": 6.64, "prompt": 13281, "cached": 13, "pct": 0.1, "reply": "The last word"}]}
+      | cache_begin: keep 13277 of 13281 windowed false | saved 13308 (owner 0 vs 0) | stash 13277 (owner 0 vs 0) | parked 6 [(0, 13277), (0, 13), (0, 13329), (0, 13329), (0, 13308), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13277, 13277, true), (0, 13, 13, true), (0, 13329, 13268, true), (0, 13329, 13277, true), (0, 13308, 13260, true), (0, 511, 0, true)]
+      | cache_begin: reused 13277 of keep 13277
+wrote /tmp/realfork-ctrl_p1mtp0.json

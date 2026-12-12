@@ -1,0 +1,76 @@
+=== parking/fork behaviour, parallel=1 port=8087 ===
+  P1_park_4_seq          [{"wall": 3.53, "prompt": 6987, "cached": 0, "cache_pct": 0.0}, {"wall": 3.22, "prompt": 6940, "cached": 13, "cache_pct": 0.2}, {"wall": 3.28, "prompt": 6984, "cached": 13, "cache_pct": 0.2}, {"wall": 3.32, "prompt": 7027, "cached": 13, "cache_pct": 0.2}]
+      | cache_begin: keep 6983 of 6987 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 1 [(0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 511, 0, true)]
+      | cache_begin: reused 0 of keep 6983
+      | cache_begin: keep 6936 of 6940 windowed false | saved 7035 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 3 [(0, 6983), (0, 13), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 6983, 16, true), (0, 13, 13, true), (0, 511, 0, true)]
+      | cache_begin: reused 13 of keep 6936
+  P2_rehit_4_seq         [{"wall": 3.34, "prompt": 6987, "cached": 13, "cache_pct": 0.2}, {"wall": 3.3, "prompt": 6940, "cached": 13, "cache_pct": 0.2}, {"wall": 3.31, "prompt": 6984, "cached": 13, "cache_pct": 0.2}, {"wall": 3.31, "prompt": 7027, "cached": 13, "cache_pct": 0.2}]
+      | cache_begin: keep 6983 of 6987 windowed false | saved 7075 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 6 [(0, 7023), (0, 13), (0, 7032), (0, 6988), (0, 7035), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 7023, 16, true), (0, 13, 13, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 6983, true), (0, 511, 0, true)]
+      | cache_begin: reused 13 of keep 6983
+      | cache_begin: keep 6936 of 6940 windowed false | saved 7035 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 7 [(0, 6983), (0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 511)]
+      | cache_begin: parked (owner, len, matched, fits) [(0, 6983, 16, true), (0, 13, 13, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 6936, true), (0, 7035, 16, true), (0, 511, 0, true)]
+      | cache_begin: reused 13 of keep 6936
+  P3_fire_4_concurrent   {"total_wall": 13.18, "each": [{"wall": 3.33, "prompt": 6987, "cached": 13, "cache_pct": 0.2}, {"wall": 6.59, "prompt": 6940, "cached": 13, "cache_pct": 0.2}, {"wall": 9.88, "prompt": 6984, "cached": 13, "cache_pct": 0.2}, {"wall": 13.17, "prompt": 7027, "cached": 13, "cache_pct": 0.2}]}
+      | cache_begin: keep 6983 of 6987 windowed false | saved 7075 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 10 [(0, 7023), (0, 13), (0, 7031), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), (0, 7035), 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 7023, 16, true), (0, 13, 13, true), (0, 7031, 16, true), (0, 6988, 16, true), (0, 7035, 6983, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16,
+      | cache_begin: reused 13 of keep 6983
+      | cache_begin: keep 6936 of 6940 windowed false | saved 7035 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 11 [(0, 6983), (0, 13), (0, 7075), (0, 7031), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 6983, 16, true), (0, 13, 13, true), (0, 7075, 16, true), (0, 7031, 16, true), (0, 6988, 6936, true), (0, 7035, 16, true), (0, 7075, 16, true), (0, 7032, 16,
+      | cache_begin: reused 13 of keep 6936
+  P4_rehit_4_seq         [{"wall": 3.36, "prompt": 6987, "cached": 13, "cache_pct": 0.2}, {"wall": 3.27, "prompt": 6940, "cached": 13, "cache_pct": 0.2}, {"wall": 3.29, "prompt": 6984, "cached": 13, "cache_pct": 0.2}, {"wall": 3.3, "prompt": 7027, "cached": 13, "cache_pct": 0.2}]
+      | cache_begin: keep 6983 of 6987 windowed false | saved 7075 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 14 [(0, 7023), (0, 13), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7031), (0, 6988), (0, 7035), 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 7023, 16, true), (0, 13, 13, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 6983, true), (0, 7075, 16, true), (0, 7031, 16, true), (0, 6988, 16,
+      | cache_begin: reused 13 of keep 6983
+      | cache_begin: keep 6936 of 6940 windowed false | saved 7035 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 15 [(0, 6983), (0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7031), (0, 6988), 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 6983, 16, true), (0, 13, 13, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 6936, true), (0, 7035, 16, true), (0, 7075, 16, true), (0, 7031, 16,
+      | cache_begin: reused 13 of keep 6936
+  I0_park_text           {"wall": 3.37, "prompt": 6987, "cached": 13, "cache_pct": 0.2}
+      | cache_begin: keep 6983 of 6987 windowed false | saved 7075 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 18 [(0, 7023), (0, 13), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), (0, 7035), 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 7023, 16, true), (0, 13, 13, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 6983, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16,
+      | cache_begin: reused 13 of keep 6983
+  I1_image_req           {"wall": 1.71, "prompt": 71, "cached": 0, "cache_pct": 0.0}
+      | cache_begin: keep 67 of 71 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 19 [(0, 6983), (0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), (0, 703
+      | cache_begin: parked (owner, len, matched, fits) [(0, 6983, 16, false), (0, 13, 13, false), (0, 7075, 16, false), (0, 7032, 16, false), (0, 6988, 16, false), (0, 7035, 16, false), (0, 7075, 16, false), (0, 7032
+      | cache_begin: reused 0 of keep 67
+  I2_text_after_image    {"wall": 0.56, "prompt": 6987, "cached": 6983, "cache_pct": 99.9}
+      | cache_begin: keep 6983 of 6987 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 19 [(0, 6983), (0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), (0,
+      | cache_begin: parked (owner, len, matched, fits) [(0, 6983, 6983, true), (0, 13, 13, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 6983, true), (0, 7075, 16, true), (0, 7032, 1
+      | cache_begin: reused 6983 of keep 6983
+  I3_image_again         {"wall": 0.82, "prompt": 71, "cached": 0, "cache_pct": 0.0}
+      | cache_begin: keep 67 of 71 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 18 [(0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 707
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13, 13, false), (0, 7075, 16, false), (0, 7032, 16, false), (0, 6988, 16, false), (0, 7035, 16, false), (0, 7075, 16, false), (0, 7032, 16, false), (0, 6988
+      | cache_begin: reused 0 of keep 67
+  F0_park_big_ctx        {"wall": 5.71, "prompt": 13270, "cached": 13, "cache_pct": 0.1}
+      | cache_begin: keep 13266 of 13270 windowed false | saved 0 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 18 [(0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13, 13, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 16, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16, t
+      | cache_begin: reused 13 of keep 13266
+  F1_fork_a              {"wall": 6.05, "prompt": 13271, "cached": 13, "cache_pct": 0.1}
+      | cache_begin: keep 13267 of 13271 windowed false | saved 13284 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 19 [(0, 13266), (0, 13), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 7032), (0, 698
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13266, 13256, true), (0, 13, 13, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 16, true), (0, 7075, 16, true), (0, 7032, 1
+      | cache_begin: reused 13 of keep 13267
+  F1_fork_b              {"wall": 5.92, "prompt": 13271, "cached": 13, "cache_pct": 0.1}
+      | cache_begin: keep 13267 of 13271 windowed false | saved 13312 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 20 [(0, 13267), (0, 13), (0, 13284), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7075), (0, 70
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13267, 13258, true), (0, 13, 13, true), (0, 13284, 13256, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16, true), (0, 7035, 16, true), (0, 707
+      | cache_begin: reused 13 of keep 13267
+  F2_forks_concurrent    {"total_wall": 11.88, "each": [{"wall": 11.88, "prompt": 13274, "cached": 13, "cache_pct": 0.1}, {"wall": 5.78, "prompt": 13270, "cached": 13, "cache_pct": 0.1}]}
+      | cache_begin: keep 13266 of 13270 windowed false | saved 13300 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 21 [(0, 13267), (0, 13), (0, 13312), (0, 13284), (0, 7075), (0, 7032), (0, 6988), (0, 7035), (0, 7
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13267, 13256, true), (0, 13, 13, true), (0, 13312, 13256, true), (0, 13284, 13266, true), (0, 7075, 16, true), (0, 7032, 16, true), (0, 6988, 16, true), (0,
+      | cache_begin: reused 13 of keep 13266
+      | cache_begin: keep 13270 of 13274 windowed false | saved 13284 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 22 [(0, 13266), (0, 13), (0, 13300), (0, 13312), (0, 13284), (0, 7075), (0, 7032), (0, 6988), (0, 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13266, 13256, true), (0, 13, 13, true), (0, 13300, 13256, true), (0, 13312, 13256, true), (0, 13284, 13256, true), (0, 7075, 16, true), (0, 7032, 16, true),
+      | cache_begin: reused 13 of keep 13270
+  F3_resend_C_alone      {"wall": 6.12, "prompt": 13261, "cached": 13, "cache_pct": 0.1}
+      | cache_begin: keep 13257 of 13261 windowed false | saved 13322 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 22 [(0, 13270), (0, 13), (0, 13284), (0, 13300), (0, 13312), (0, 7075), (0, 7032), (0, 6988), (0, 
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13270, 13255, true), (0, 13, 13, true), (0, 13284, 13255, true), (0, 13300, 13255, true), (0, 13312, 13255, true), (0, 7075, 16, true), (0, 7032, 16, true),
+      | cache_begin: reused 13 of keep 13257
+  F4_forks_again         [{"wall": 6.05, "prompt": 13271, "cached": 13, "cache_pct": 0.1}, {"wall": 5.89, "prompt": 13271, "cached": 13, "cache_pct": 0.1}]
+      | cache_begin: keep 13267 of 13271 windowed false | saved 13308 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 23 [(0, 13257), (0, 13), (0, 13322), (0, 13284), (0, 13300), (0, 13312), (0, 7075), (0, 7032), (0,
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13257, 13255, true), (0, 13, 13, true), (0, 13322, 13256, true), (0, 13284, 13256, true), (0, 13300, 13258, true), (0, 13312, 13267, true), (0, 7075, 16, tr
+      | cache_begin: reused 13 of keep 13267
+      | cache_begin: keep 13267 of 13271 windowed false | saved 13317 (owner 0 vs 0) | stash 0 (owner 0 vs 0) | parked 24 [(0, 13267), (0, 13), (0, 13308), (0, 13322), (0, 13284), (0, 13300), (0, 13312), (0, 7075), (0
+      | cache_begin: parked (owner, len, matched, fits) [(0, 13267, 13258, true), (0, 13, 13, true), (0, 13308, 13255, true), (0, 13322, 13256, true), (0, 13284, 13256, true), (0, 13300, 13267, true), (0, 13312, 13258
+      | cache_begin: reused 13 of keep 13267
+wrote /tmp/park-p1.json
