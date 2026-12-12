@@ -1,0 +1,168 @@
+{
+ "tag": "p4",
+ "parallel": 4,
+ "probe": {
+  "wall": 0.42,
+  "prompt": 25,
+  "cached": 0,
+  "gen": 8,
+  "pct": 0.0,
+  "prefill_tok_s": 59.0,
+  "gen_tok_s": 19.0,
+  "reply": ""
+ },
+ "cold": [
+  {
+   "wall": 113.28,
+   "prompt": 108548,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 958.0,
+   "gen_tok_s": 1.1,
+   "reply": "It looks like you've pasted a very long list of 6"
+  },
+  {
+   "wall": 111.79,
+   "prompt": 108451,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 970.0,
+   "gen_tok_s": 1.1,
+   "reply": "It looks like you've pasted a very long list of 32\u2011bit hex values (space\u2011separated 4\u2011"
+  },
+  {
+   "wall": 112.34,
+   "prompt": 108489,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 966.0,
+   "gen_tok_s": 1.1,
+   "reply": "It looks like you've pasted a very long list of 6-digit hexadecimal values, but no question or instruction came with it.\n\nCould you let me know what you'd like me to do with them? For example:\n\n- **Convert** them to decimal, binary, or RGB color values?\n- **Analyze** them (e.g., count occurrences, find duplicates, check for patterns)?\n- **Decode** them somehow (they might be a"
+  },
+  {
+   "wall": 112.55,
+   "prompt": 108555,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 964.0,
+   "gen_tok_s": 1.1,
+   "reply": ""
+  }
+ ],
+ "warm_1": [
+  {
+   "wall": 2.43,
+   "prompt": 108579,
+   "cached": 108544,
+   "gen": 128,
+   "pct": 100.0,
+   "prefill_tok_s": 14.0,
+   "gen_tok_s": 52.7,
+   "reply": ""
+  },
+  {
+   "wall": 2.28,
+   "prompt": 108495,
+   "cached": 108447,
+   "gen": 90,
+   "pct": 100.0,
+   "prefill_tok_s": 21.0,
+   "gen_tok_s": 39.6,
+   "reply": "The first word is **6135f4**."
+  },
+  {
+   "wall": 2.85,
+   "prompt": 108601,
+   "cached": 108485,
+   "gen": 128,
+   "pct": 99.9,
+   "prefill_tok_s": 41.0,
+   "gen_tok_s": 44.8,
+   "reply": ""
+  },
+  {
+   "wall": 2.11,
+   "prompt": 108572,
+   "cached": 108551,
+   "gen": 87,
+   "pct": 100.0,
+   "prefill_tok_s": 10.0,
+   "gen_tok_s": 41.3,
+   "reply": "The first word is **8e0b81**."
+  }
+ ],
+ "warm_2": {
+  "total_wall": 1.92,
+  "each": [
+   {
+    "wall": 1.14,
+    "prompt": 108579,
+    "cached": 108575,
+    "gen": 60,
+    "pct": 100.0,
+    "prefill_tok_s": 4.0,
+    "gen_tok_s": 52.7,
+    "reply": "The first word is **012ec2**."
+   },
+   {
+    "wall": 1.92,
+    "prompt": 108495,
+    "cached": 108491,
+    "gen": 128,
+    "pct": 100.0,
+    "prefill_tok_s": 2.0,
+    "gen_tok_s": 66.5,
+    "reply": ""
+   }
+  ]
+ },
+ "warm_4": {
+  "total_wall": 3.05,
+  "each": [
+   {
+    "wall": 3.02,
+    "prompt": 108579,
+    "cached": 108575,
+    "gen": 128,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 42.3,
+    "reply": ""
+   },
+   {
+    "wall": 2.22,
+    "prompt": 108495,
+    "cached": 108491,
+    "gen": 82,
+    "pct": 100.0,
+    "prefill_tok_s": 2.0,
+    "gen_tok_s": 36.9,
+    "reply": "The first word is **6135f4**."
+   },
+   {
+    "wall": 3.05,
+    "prompt": 108601,
+    "cached": 108597,
+    "gen": 128,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 42.0,
+    "reply": ""
+   },
+   {
+    "wall": 2.35,
+    "prompt": 108572,
+    "cached": 108568,
+    "gen": 86,
+    "pct": 100.0,
+    "prefill_tok_s": 2.0,
+    "gen_tok_s": 36.6,
+    "reply": "The first word is **8e0b81**."
+   }
+  ]
+ }
+}

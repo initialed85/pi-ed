@@ -1,0 +1,14 @@
+{
+ "tag": "p8",
+ "parallel": 8,
+ "probe": {
+  "wall": 0.49,
+  "prompt": 25,
+  "cached": 0,
+  "gen": 8,
+  "pct": 0.0,
+  "prefill_tok_s": 51.0,
+  "gen_tok_s": 16.5,
+  "reply": ""
+ }
+}

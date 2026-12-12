@@ -1,0 +1,2 @@
+  probe: {"wall": 0.43, "prompt": 25, "cached": 0, "gen": 8, "pct": 0.0, "prefill_tok_s": 58.0, "gen_tok_s": 18.7, "reply": ""}
+wrote /tmp/depth-p6.json

@@ -1,0 +1,168 @@
+{
+ "tag": "p2",
+ "parallel": 2,
+ "probe": {
+  "wall": 0.44,
+  "prompt": 25,
+  "cached": 0,
+  "gen": 8,
+  "pct": 0.0,
+  "prefill_tok_s": 57.0,
+  "gen_tok_s": 18.2,
+  "reply": ""
+ },
+ "cold": [
+  {
+   "wall": 110.6,
+   "prompt": 108548,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 981.0,
+   "gen_tok_s": 1.2,
+   "reply": ""
+  },
+  {
+   "wall": 109.88,
+   "prompt": 108451,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 987.0,
+   "gen_tok_s": 1.2,
+   "reply": "It looks like you've pasted a very long"
+  },
+  {
+   "wall": 110.67,
+   "prompt": 108489,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 980.0,
+   "gen_tok_s": 1.2,
+   "reply": "It looks like you've pasted a very long list of 6\u2011digit hexadecimal values (thousands of them), but no question or instruction.\n\nCould you tell me what you'd like"
+  },
+  {
+   "wall": 110.71,
+   "prompt": 108555,
+   "cached": 13,
+   "gen": 128,
+   "pct": 0.0,
+   "prefill_tok_s": 980.0,
+   "gen_tok_s": 1.2,
+   "reply": ""
+  }
+ ],
+ "warm_1": [
+  {
+   "wall": 3.09,
+   "prompt": 108565,
+   "cached": 108544,
+   "gen": 98,
+   "pct": 100.0,
+   "prefill_tok_s": 7.0,
+   "gen_tok_s": 31.7,
+   "reply": "The first word is **012ec2**."
+  },
+  {
+   "wall": 3.07,
+   "prompt": 108478,
+   "cached": 108447,
+   "gen": 96,
+   "pct": 100.0,
+   "prefill_tok_s": 10.0,
+   "gen_tok_s": 31.3,
+   "reply": "The first word is **6135f4**."
+  },
+  {
+   "wall": 3.69,
+   "prompt": 108545,
+   "cached": 108485,
+   "gen": 128,
+   "pct": 99.9,
+   "prefill_tok_s": 16.0,
+   "gen_tok_s": 34.7,
+   "reply": ""
+  },
+  {
+   "wall": 2.91,
+   "prompt": 108572,
+   "cached": 108551,
+   "gen": 86,
+   "pct": 100.0,
+   "prefill_tok_s": 7.0,
+   "gen_tok_s": 29.5,
+   "reply": "The first word is **8e0b81**."
+  }
+ ],
+ "warm_2": {
+  "total_wall": 3.68,
+  "each": [
+   {
+    "wall": 3.68,
+    "prompt": 108565,
+    "cached": 108561,
+    "gen": 128,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 34.8,
+    "reply": ""
+   },
+   {
+    "wall": 3.32,
+    "prompt": 108478,
+    "cached": 108474,
+    "gen": 96,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 28.9,
+    "reply": "The first word is **6135f4**."
+   }
+  ]
+ },
+ "warm_4": {
+  "total_wall": 5.2,
+  "each": [
+   {
+    "wall": 2.98,
+    "prompt": 108565,
+    "cached": 108561,
+    "gen": 128,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 43.0,
+    "reply": ""
+   },
+   {
+    "wall": 1.77,
+    "prompt": 108478,
+    "cached": 108474,
+    "gen": 96,
+    "pct": 100.0,
+    "prefill_tok_s": 2.0,
+    "gen_tok_s": 54.4,
+    "reply": "The first word is **6135f4**."
+   },
+   {
+    "wall": 5.2,
+    "prompt": 108545,
+    "cached": 108541,
+    "gen": 128,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 24.6,
+    "reply": ""
+   },
+   {
+    "wall": 5.08,
+    "prompt": 108572,
+    "cached": 108568,
+    "gen": 86,
+    "pct": 100.0,
+    "prefill_tok_s": 1.0,
+    "gen_tok_s": 16.9,
+    "reply": "The first word is **8e0b81**."
+   }
+  ]
+ }
+}

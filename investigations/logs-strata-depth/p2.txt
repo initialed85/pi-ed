@@ -1,0 +1,16 @@
+  probe: {"wall": 0.44, "prompt": 25, "cached": 0, "gen": 8, "pct": 0.0, "prefill_tok_s": 57.0, "gen_tok_s": 18.2, "reply": ""}
+  --- cold prefill at depth (18000 words each) ---
+    S0 cold prompt=108548 wall=110.6s prefill=981.0 tok/s
+    S1 cold prompt=108451 wall=109.88s prefill=987.0 tok/s
+    S2 cold prompt=108489 wall=110.67s prefill=980.0 tok/s
+    S3 cold prompt=108555 wall=110.71s prefill=980.0 tok/s
+  --- warm generation at depth, 1 active ---
+    S0 warm 100.0% cached wall=3.09s gen=31.7 tok/s
+    S1 warm 100.0% cached wall=3.07s gen=31.3 tok/s
+    S2 warm  99.9% cached wall=3.69s gen=34.7 tok/s
+    S3 warm 100.0% cached wall=2.91s gen=29.5 tok/s
+  --- warm generation, 2 concurrent ---
+    total_wall=3.68s each=[(3.68, 100.0, 34.8), (3.32, 100.0, 28.9)]
+  --- warm generation, 4 concurrent ---
+    total_wall=5.2s each=[(2.98, 100.0, 43.0), (1.77, 100.0, 54.4), (5.2, 100.0, 24.6), (5.08, 100.0, 16.9)]
+wrote /tmp/depth-p2.json
