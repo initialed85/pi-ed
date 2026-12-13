@@ -61,10 +61,12 @@ function basename(p: string): string {
 const ERROR_LINE = /(^|[\s\[(])(error|Error|ERROR)(\[\w+\])?:|^(fatal|FATAL|panic|E\d{4}):|panicked at|Traceback \(most recent|^FAILED|\bFAILED\b|No such file or directory|command not found|Permission denied|Connection refused|exited with (code|status) [1-9]|^\w*(Error|Exception): /;
 const CODE_LINE = /^\s*(\/\/|#|\*|\d+[:|]\s)|\breturn\b|=>|;\s*$|\bfn\s|\bErr\(|\bthrow\b|console\.|print(ln|f)?\(|log\.|raise\s|\bfunction\b|\b(const|let|def)\s|\{\s*$|^Command exited with code|^Traceback \(most recent/;
 
-/** Build probes for a case. `cutIndex` is the index (into entries) of Pi's first kept entry. */
-export function buildProbes(entries: AnyRecord[], cutIndex: number): Probe[] {
+/** Build probes for a case. `cutIndex` is the index (into entries) of Pi's first kept entry; `alsoVisible` are entries
+ * every variant will show after the cut (the real continuation). */
+export function buildProbes(entries: AnyRecord[], cutIndex: number, alsoVisible: AnyRecord[] = []): Probe[] {
   const region = entries.slice(0, cutIndex);
-  const tail = entries.slice(cutIndex);
+  // Everything every variant shows verbatim: Pi's kept tail and the continuation the probes are asked after.
+  const tail = [...entries.slice(cutIndex), ...alsoVisible];
   const tailText = tail.map((e) => (e.type === "message" ? textOf(e.message.content) + JSON.stringify(calls(e).map((c) => c.arguments)) : "")).join("\n");
   const tailNorm = norm(tailText);
   const probes: Probe[] = [];

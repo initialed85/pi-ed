@@ -1,12 +1,12 @@
 /**
- * Run the bench: for every case and variant, park the variant's context on the main server, then ask for the next
- * assistant turn at each real step (the variant at the cut, plus the real continuation up to that step) and ask each
- * recall probe. One JSON line per request goes to `<out>/rows.jsonl`; scoring is separate (`score.ts`), so it can be
+ * Run the bench: for every case and variant, ask for the next assistant turn at each real step (the variant at the
+ * cut, plus the real continuation up to that step), then ask the recall probes after the last step's context. One JSON line per request goes to `<out>/rows.jsonl`; scoring is separate (`score.ts`), so it can be
  * redone without the GPU.
  *
  *   node bench/compaction/run.ts --cases cases/ --summaries summaries/ --out results/ [--variants full,pi,...]
  *        [--concurrency 1] [--main http://192.168.11.128:8088] [--reasoning off]
  */
+import { execFile } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateMessageTokens, prepContext, type Message } from "../../lib/context-prep.ts";
@@ -84,6 +84,30 @@ async function main(): Promise<void> {
   const variants = arg("--variants", ALL_VARIANTS.join(",")).split(",");
   const concurrency = Number(arg("--concurrency", "1"));
   const reasoning = arg("--reasoning", "off");
+  const pauseMs = Number(arg("--pause-ms", "1500"));
+  const gateHost = arg("--gate-ssh", "");
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** Wait while the main box is swapping. Every request parks its KV state in host RAM and RustingStrata writes the
+   * four newest parked states to its prompt-cache file synchronously; at 110k tokens that is gigabytes per request,
+   * and on 2026-12-13 a fast request stream pushed the 9070 desktop into swap. `--gate-ssh user@host` polls vmstat
+   * there and holds the next request until swap traffic is quiet. */
+  const pause = async () => {
+    await sleep(pauseMs);
+    if (!gateHost) return;
+    for (let waited = 0; ; waited++) {
+      const quiet = await new Promise<boolean>((resolve) => {
+        execFile("ssh", ["-o", "ConnectTimeout=5", gateHost, "vmstat 2 2 | tail -1"], { timeout: 20_000 }, (error, stdout) => {
+          if (error) return resolve(true);
+          const f = stdout.trim().split(/\s+/).map(Number);
+          // si, so are columns 7 and 8 (KiB/s swapped in/out).
+          resolve(f[6] + f[7] < 20_000);
+        });
+      });
+      if (quiet) return;
+      if (waited % 6 === 0) console.log(`${new Date().toISOString()} main box is swapping; holding`);
+      await sleep(10_000);
+    }
+  };
   const only = arg("--case", "");
   const server: Server = { url: arg("--main", "http://192.168.11.128:8088"), key: arg("--key", "Password1") };
   const target: Target = { baseUrl: `${server.url}/v1`, apiKey: server.key, modelId: arg("--model", "Qwen4-35B-A3B-UD-Q3_K_XL") };
@@ -121,7 +145,7 @@ async function main(): Promise<void> {
         const ratio = (fullTokens - overhead) / estimate(full);
         const prep = prepare(pi, c.entries);
         const cutIndex = c.entries.findIndex((e) => e.id === prep.firstKeptEntryId);
-        const probes = buildProbes(c.entries, cutIndex);
+        const probes = buildProbes(c.entries, cutIndex, c.continuation.slice(0, c.steps[c.steps.length - 1]));
         writeFileSync(join(out, `${c.id}.probes.json`), JSON.stringify({ cutIndex, probes, fullTokens, overhead, ratio }, null, 1));
         return { tools, systemPrompt, ratio, overhead, probes, fullTokens };
       })();
@@ -147,24 +171,27 @@ async function main(): Promise<void> {
       write({ kind: "variant-done", case: c.id, variant, skipped: "does-not-fit" });
       return;
     }
-    // Park the context so every probe and the first step reuse it.
-    const parkStarted = Date.now();
-    const park = await postJson(server, "/v1/state/prefill", stripStream(base));
-    write({ kind: "park", case: c.id, variant, wallMs: Date.now() - parkStarted, tokens: park.tokens, reused: park.reused, timings: park.timings, trimmed: park.trimmed, note: park.note });
+    // One chain per variant: every request extends the one before it, so the server's parked state for this variant
+    // is replaced rather than multiplied (each parked state is ~1.2 GB at 110k tokens and is written to the prompt-cache
+    // file; a fan-out of siblings pushed the 9070 into swap on 2026-12-13). Step 0 is the cold prefill of the variant.
     // Steps: the variant at the cut plus the real continuation before each step.
+    let history: Message[] = built.messages;
     for (let j = 0; j < c.steps.length; j++) {
-      const before = llmMessages(pi, c.continuation.slice(0, c.steps[j]));
-      const payload = await render([...built.messages, ...before]);
+      history = [...built.messages, ...llmMessages(pi, c.continuation.slice(0, c.steps[j]))];
+      const payload = await render(history);
       const r = await chat(server, payload, 768);
       write({ kind: "step", case: c.id, variant, index: j, ...r });
+      await pause();
     }
+    // Probes last, after the same continuation for every variant, as one question (see combinedQuestion).
     if ((setup.probes as Probe[]).length) {
-      const payload = await render([...built.messages, { role: "user", content: [{ type: "text", text: combinedQuestion(setup.probes) }] } as Message]);
+      const payload = await render([...history, { role: "user", content: [{ type: "text", text: combinedQuestion(setup.probes) }] } as Message]);
       const r = await chat(server, payload, 1500);
       write({ kind: "probes", case: c.id, variant, probes: (setup.probes as Probe[]).map((p) => p.id), ...r });
+      await pause();
     }
     write({ kind: "variant-done", case: c.id, variant });
-    console.log(`${new Date().toISOString()} ${c.id} ${variant}: ${tokens} tokens, park ${(park.timings?.total_ms / 1000).toFixed(1)}s, done`);
+    console.log(`${new Date().toISOString()} ${c.id} ${variant}: ${tokens} tokens, done`);
   };
 
   let next = 0;

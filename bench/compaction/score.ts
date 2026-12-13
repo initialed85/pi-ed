@@ -126,6 +126,50 @@ function sameAction(a: Action, b: Action, cwd: string): Grade {
   return grade(a.kind === "none" ? { kind: "text", text: "" } : a, b, cwd);
 }
 
+/**
+ * The file states a session knew, per path: each whole-file read (untruncated) starts a state, each successful edit or
+ * write after it makes the next one. Used to check a generated `edit`: is its oldText in the file as it is now
+ * (`valid`), only in an earlier version (`stale`), or nowhere we can see (`unknown`)?
+ */
+export function fileStates(entries: AnyRecord[]): Map<string, string[]> {
+  const states = new Map<string, string[]>();
+  const calls = new Map<string, AnyRecord>();
+  for (const e of entries) {
+    if (e.type !== "message") continue;
+    const m = e.message;
+    if (m.role === "assistant") for (const b of m.content ?? []) if (b.type === "toolCall") calls.set(b.id, b);
+    if (m.role !== "toolResult" || m.isError) continue;
+    const call = calls.get(m.toolCallId);
+    const path = pathArg(call?.arguments);
+    if (!call || !path) continue;
+    const list = states.get(path) ?? [];
+    const text = (m.content ?? []).map((b: AnyRecord) => b.text ?? "").join("");
+    if (call.name === "read" && call.arguments.offset === undefined && call.arguments.limit === undefined && !/\n\[[^\]]*(more lines|truncated)[^\]]*\]\s*$/i.test(text)) list.push(text);
+    else if (call.name === "write" && typeof call.arguments.content === "string") list.push(call.arguments.content);
+    else if (call.name === "edit" && list.length && Array.isArray(call.arguments.edits)) {
+      let next = list[list.length - 1];
+      for (const ed of call.arguments.edits) if (typeof ed.oldText === "string" && typeof ed.newText === "string") next = next.replace(ed.oldText, ed.newText);
+      list.push(next);
+    }
+    if (list.length) states.set(path, list);
+  }
+  return states;
+}
+
+export function editValidity(got: Action, states: Map<string, string[]>, cwd: string): "valid" | "stale" | "unknown" | undefined {
+  if (got.kind !== "tool" || got.name !== "edit") return undefined;
+  const path = pathArg(got.args);
+  const edits = Array.isArray(got.args?.edits) ? got.args!.edits : got.args?.oldText ? [got.args] : [];
+  if (!path || !edits.length) return "unknown";
+  const list = states.get(path) ?? [...states.entries()].find(([p]) => normPath(p, cwd) === normPath(path, cwd))?.[1];
+  if (!list?.length) return "unknown";
+  const olds = edits.map((e: AnyRecord) => e.oldText).filter((t: unknown) => typeof t === "string" && t.length > 0) as string[];
+  if (!olds.length) return "unknown";
+  if (olds.every((t) => list[list.length - 1].includes(t))) return "valid";
+  if (olds.some((t) => list.slice(0, -1).some((old) => old.includes(t)) && !list[list.length - 1].includes(t))) return "stale";
+  return "unknown";
+}
+
 function mean(xs: number[]): number {
   return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : NaN;
 }
@@ -171,19 +215,22 @@ function main(): void {
   const out: AnyRecord = { cases: common, variants: {} };
   const lines: string[] = [];
   lines.push(`Cases scored: ${common.length} (${common.join(", ")})`, "");
-  lines.push("| variant | prompt tokens (median) | next action score | exact | partial | miss | agrees with full | files | error | user | value | stale: current/stale/miss | probe mean |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
-  const costLines: string[] = ["| variant | prompt tokens (median) | cold prefill s (median, 9070) | decode tok/s (median) | summary s on the Mac (median) | summary chars (median) |", "|---|---|---|---|---|---|"];
+  lines.push("| variant | prompt tokens (median) | next action score | exact | partial | miss | agrees with full | files | error | user | value | stale: current/stale/miss | probe mean | generated edits: valid/stale/unknown |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+  const costLines: string[] = ["| variant | prompt tokens (median) | cold prefill s (median, 9070; n) | decode tok/s (median) | summary s on the Mac (median) | summary chars (median) |", "|---|---|---|---|---|---|"];
   for (const v of variants) {
     const vr = rows.filter((r) => r.variant === v && common.includes(r.case));
     const tokensList = vr.filter((r) => r.kind === "variant").map((r) => r.tokens as number);
     const grades: Grade[] = [];
     const agree: number[] = [];
+    const edits: Record<string, number> = { valid: 0, stale: 0, unknown: 0 };
     for (const id of common) {
       const c = cases.get(id)!;
       c.steps.forEach((stepIndex, j) => {
         const got = actions.get(`${id}|${v}|${j}`) ?? { kind: "none" };
         grades.push(grade(realAction(c.continuation[stepIndex]), got, c.cwd));
+        const validity = editValidity(got, fileStates([...c.entries, ...c.continuation.slice(0, stepIndex)]), c.cwd);
+        if (validity) edits[validity]++;
         const ref = actions.get(`${id}|${v === "full" ? "full2" : "full"}|${j}`);
         if (ref) agree.push(POINTS[sameAction(ref, got, c.cwd)]);
       });
@@ -202,7 +249,9 @@ function main(): void {
     }
     const allProbe = Object.values(byKind).flat();
     const count = (g: Grade) => grades.filter((x) => x === g).length;
-    const park = vr.filter((r) => r.kind === "park").map((r) => (r.timings?.prefill_ms ?? 0) / 1000);
+    // Cold prefill: the first step of each variant prefills the whole context (it reuses nothing but, at most, a few
+    // thousand tokens of system prompt when the previous variant had the same one).
+    const park = vr.filter((r) => r.kind === "step" && r.index === 0 && r.timings?.prompt_n > 0.9 * (r.usage?.prompt_tokens ?? 0)).map((r) => r.timings.prompt_ms / 1000);
     const decode = vr.filter((r) => r.kind === "step" && r.timings?.predicted_n > 8).map((r) => r.timings.predicted_per_second as number);
     const variantRows = vr.filter((r) => r.kind === "variant");
     const summaryMs = variantRows.map((r) => r.meta?.summaryMs).filter((x) => typeof x === "number");
@@ -211,10 +260,10 @@ function main(): void {
     const fmt = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : "-");
     const kindCell = (k: string) => (byKind[k].length ? `${fmt(mean(byKind[k]))} (n=${byKind[k].length})` : "-");
     lines.push(
-      `| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(nextScore)} | ${count("exact")} | ${count("partial")} | ${count("miss")} | ${fmt(mean(agree))} | ${kindCell("files")} | ${kindCell("error")} | ${kindCell("user")} | ${kindCell("value")} | ${staleLabels.current}/${staleLabels.stale}/${staleLabels.miss} | ${fmt(mean(allProbe))} |`,
+      `| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(nextScore)} | ${count("exact")} | ${count("partial")} | ${count("miss")} | ${fmt(mean(agree))} | ${kindCell("files")} | ${kindCell("error")} | ${kindCell("user")} | ${kindCell("value")} | ${staleLabels.current}/${staleLabels.stale}/${staleLabels.miss} | ${fmt(mean(allProbe))} | ${edits.valid}/${edits.stale}/${edits.unknown} |`,
     );
-    costLines.push(`| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(median(park), 1)} | ${fmt(median(decode), 1)} | ${summaryMs.length ? fmt(median(summaryMs) / 1000, 1) : "-"} | ${summaryChars.length ? fmt(median(summaryChars), 0) : "-"} |`);
-    out.variants[v] = { tokens: tokensList, grades, agree, byKind, staleLabels, park, decode, summaryMs, summaryChars, nextScore };
+    costLines.push(`| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(median(park), 1)} (${park.length}) | ${fmt(median(decode), 1)} | ${summaryMs.length ? fmt(median(summaryMs) / 1000, 1) : "-"} | ${summaryChars.length ? fmt(median(summaryChars), 0) : "-"} |`);
+    out.variants[v] = { tokens: tokensList, grades, agree, edits, byKind, staleLabels, park, decode, summaryMs, summaryChars, nextScore };
   }
   lines.push("", ...costLines);
   console.log(lines.join("\n"));
