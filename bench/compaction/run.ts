@@ -183,10 +183,17 @@ async function main(): Promise<void> {
     // Steps: the variant at the cut plus the real continuation before each step.
     let history: Message[] = built.messages;
     for (let j = 0; j < c.steps.length; j++) {
-      history = [...built.messages, ...llmMessages(pi, c.continuation.slice(0, c.steps[j]))];
-      const payload = await render(history);
-      const r = await chat(server, payload, 768);
-      write({ kind: "step", case: c.id, variant, index: j, ...r });
+      const next = [...built.messages, ...llmMessages(pi, c.continuation.slice(0, c.steps[j]))];
+      const payload = await render(next);
+      try {
+        const r = await chat(server, payload, 768);
+        write({ kind: "step", case: c.id, variant, index: j, ...r });
+        history = next;
+      } catch (error) {
+        // The uncompacted context plus the real continuation can outgrow the window: the real session compacted here.
+        if (!String(error).includes("prompt is too long")) throw error;
+        write({ kind: "step", case: c.id, variant, index: j, overflow: true, error: String(error).slice(0, 300) });
+      }
       await pause();
     }
     // Probes last, after the same continuation for every variant, as one question (see combinedQuestion).
