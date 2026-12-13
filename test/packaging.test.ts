@@ -324,19 +324,6 @@ const EXPECTED: Record<string, Surface> = {
     messageRenderers: [],
     entryRenderers: [],
   },
-  "prompt-clock.ts": {
-    // `context` is the per-request decoration point: it runs before each model call with a copy that is safe to
-    // modify, so a retry, a second request in the same turn and a compaction each get a fresh stamp, and nothing is
-    // written to the transcript. Appending at the *end* of the conversation is what makes a value that changes every
-    // request safe to carry; the same value in the system prompt would invalidate the whole cached prefix each turn.
-    events: ["context"],
-    tools: [],
-    commands: [],
-    flags: [],
-    shortcuts: [],
-    messageRenderers: [],
-    entryRenderers: [],
-  },
   "tags.ts": {
     // Not bookkeeping for its own sake: the footer has to be rebuilt when the branch changes, because
     // tags are branch-relative and /tree and /resume move the branch out from under it.
