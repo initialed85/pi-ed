@@ -149,9 +149,16 @@ and a 30k one ~16 s.
 - **The M2 compactor dropped off the network at ~01:00** (no ping, no ssh) after writing all 28 batch-1 summaries.
   Five batch-2 summaries were written on the 9070 instead, with the same Pi code, but those cases did not finish.
   The Mac needs a look in the morning.
-- **Not finished:** the full variant set for macker, memebrary ×2 and pi-frugal (queued after the scoring above;
-  see `results/` if they completed), and the batch-2 sessions (llm-personality, memebrary-rewrite, pi-team-room,
-  flux-2-swift-mlx, home-ops 09-22) beyond partial non-summary variants.
+- **Stopped early, at 04:05.** By then the desktop had 58 of 62 GB in use and 3 GB available. The server's ~35 GB RSS
+  (mostly parked states) was crowding out the page cache, cold prefill was down to ~350 tok/s and cache restores to
+  16-32 tok/s, and each variant was taking 5+ minutes. Finishing the remaining four batch-1 cases (macker,
+  memebrary ×2, pi-frugal) would have taken until after 07:00 on a box that needs to be usable in the morning, so I
+  stopped my runner and left it to recover. Their partial rows are in `results/` but are not scored: scoring only uses
+  cases where every compared variant finished. The five batch-2 sessions (llm-personality, memebrary-rewrite,
+  pi-team-room, flux-2-swift-mlx, home-ops 09-22) have partial non-summary results only.
+- **Possibly also worth a look:** `--cache-ram 32768` on a 62 GB desktop that also has to keep the model's weights in
+  the page cache. Once the parked-state cache fills (a few hours of normal pod traffic would fill it too), everything
+  on that box slows down.
 
 ## What is on the branch (`compaction-bench`)
 
