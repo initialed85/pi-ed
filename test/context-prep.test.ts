@@ -108,3 +108,29 @@ describe("prepContext", () => {
     expect(normaliseCommand("npm test -- a")).not.toBe(normaliseCommand("npm test"));
   });
 });
+
+describe("prepContextEdits", () => {
+  it("emits one edit per changed entry, none for unchanged ones, and null for dropped ones", async () => {
+    const { prepContextEdits } = await import("../lib/context-prep.ts");
+    const messages: Message[] = [user("task")];
+    for (let i = 0; i < 10; i++) messages.push(...call("write", { path: `f${i}`, content: big(`w${i}`) }, `wrote f${i} ` + big(`o${i}`, 5)));
+    const entries = messages.map((message, i) => ({ id: `e${i}`, message }));
+    const loose = prepContextEdits(entries, { keepRecentTokens: 1_000_000 });
+    expect(loose.edits).toEqual([]);
+    const tight = prepContextEdits(entries, { keepRecentTokens: 0, budgetTokens: 300 });
+    const byId = new Map(tight.edits.map((e) => [e.targetId, e]));
+    expect(byId.has("e0")).toBe(false);
+    expect(JSON.stringify(byId.get("e1")?.replacement)).toMatch(/earlier messages were removed/);
+    expect(byId.get("e2")?.replacement).toBeNull();
+    // Applying the edits reproduces prepContext's output (marker aside, which takes the first dropped entry's place).
+    const { prepContext } = await import("../lib/context-prep.ts");
+    const direct = prepContext(messages, { keepRecentTokens: 0, budgetTokens: 300 });
+    const applied = entries.flatMap((e) => {
+      const edit = byId.get(e.id);
+      if (!edit) return [e.message];
+      if (edit.replacement === null) return [];
+      return [{ ...e.message, content: edit.replacement.content }];
+    });
+    expect(applied.map((m) => JSON.stringify(m.content))).toEqual(direct.messages.map((m) => JSON.stringify(m.content)));
+  });
+});

@@ -93,6 +93,8 @@ export interface PrepStats {
 
 export interface PrepResult {
   messages: Message[];
+  /** For each output message, the index of the input message it came from; -1 for the dropped-messages marker. */
+  sources: number[];
   stats: PrepStats;
 }
 
@@ -328,6 +330,7 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
 
   const total = (list: readonly Message[]) => list.reduce((sum, m) => sum + estimate(m), 0);
 
+  let sources = messages.map((_, i) => i);
   let window = o.keepRecentTokens;
   let plan = planFor(window);
   let out = applyPlan(messages, calls, plan, o.stubTailLines);
@@ -392,8 +395,9 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
       dropped += end - unitStart;
     }
     if (dropped > 0) {
-      const marker: UserMessage = { role: "user", content: [{ type: "text", text: `[${dropped} earlier messages were removed to fit the context budget]` }] };
+      const marker: UserMessage = { role: "user", content: [{ type: "text", text: droppedMarker(dropped) }] };
       out = [...out.slice(0, first + 1), marker, ...out.slice(end)];
+      sources = [...sources.slice(0, first + 1), -1, ...sources.slice(end)];
       size += estimate(marker);
       stats.messagesDropped = dropped;
     }
@@ -406,5 +410,43 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
   }
   stats.keepRecentTokens = window;
   stats.tokensAfter = total(out);
-  return { messages: out, stats };
+  return { messages: out, sources, stats };
+}
+
+export function droppedMarker(count: number): string {
+  return `[${count} earlier messages were removed to fit the context budget]`;
+}
+
+/** One Pi `context_edit`: replace an entry's content in the model's view, or (`null`) leave the entry out of it. */
+export interface ContextEditDraft {
+  targetId: string;
+  replacement: { content: Block[] | string } | null;
+}
+
+/**
+ * The same prep expressed as Pi `context_edit` entries over a branch's message entries, so it can be appended to a
+ * session (`sessionManager.appendContextEdit(targetId, replacement)`) rather than held as a separate message list. Pi's
+ * projection applies the edits, the session file keeps the originals, and the result is the same bytes every time.
+ *
+ * A dropped stretch cannot insert a marker message, so its first entry is replaced by the marker text and the rest are
+ * left out; an assistant entry replaced that way loses its tool calls, and their results are among those left out.
+ */
+export function prepContextEdits(entries: ReadonlyArray<{ id: string; message: Message }>, options: PrepOptions): { edits: ContextEditDraft[]; stats: PrepStats } {
+  const result = prepContext(
+    entries.map((e) => e.message),
+    options,
+  );
+  const kept = new Map<number, Message>();
+  result.sources.forEach((source, i) => source >= 0 && kept.set(source, result.messages[i]));
+  const markerAt = result.sources.indexOf(-1);
+  const firstDropped = markerAt >= 0 ? result.sources[markerAt - 1] + 1 : -1;
+  const edits: ContextEditDraft[] = [];
+  entries.forEach((entry, i) => {
+    const out = kept.get(i);
+    if (out) {
+      if (JSON.stringify(out.content) !== JSON.stringify(entry.message.content)) edits.push({ targetId: entry.id, replacement: { content: out.content } });
+    } else if (i === firstDropped) edits.push({ targetId: entry.id, replacement: { content: [{ type: "text", text: droppedMarker(result.stats.messagesDropped) }] } });
+    else edits.push({ targetId: entry.id, replacement: null });
+  });
+  return { edits, stats: result.stats };
 }
