@@ -17,7 +17,7 @@ Results and recommendations: [`RESULTS.md`](RESULTS.md).
 | `vcc` | pi-vcc 0.13.1's compaction (algorithmic extraction, no model), with the desktop's `pi-vcc-config.json` | none |
 | `prep` | `lib/context-prep.ts`: every user turn, assistant text and tool call kept; tool outputs older than a 20k-token recency window stubbed; superseded reads and re-run commands stubbed everywhere | none |
 | `prep@48k` ... `prep@16k` | `prep` with a whole-prompt budget: the window shrinks, then big old `write`/`edit` arguments are cut, then the oldest turns go | none |
-| `prepsum` | `prep`, then Pi's compaction over the prepped messages (the summariser reads ~4x less) | summary on the Mac |
+| `prepsum` | `prep`, then Pi's compaction over the prepped messages (the summariser reads less: median 30k vs 48k input tokens) | summary on the Mac |
 | `tail@24k` | control: the first user message and the newest raw messages that fit 24k | none |
 
 Every variant of a case gets the same system prompt and the same tool block (the session's own declared tools when the
