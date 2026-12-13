@@ -1,0 +1,221 @@
+/**
+ * Score a run: next-action fidelity against what the session really did, recall probes, staleness, and cost, per
+ * variant. Reads `<results>/rows.jsonl`, `<results>/<case>.probes.json` and the cases; prints markdown tables and writes
+ * `<results>/scores.json`.
+ *
+ *   node bench/compaction/score.ts --cases cases/ --results results/
+ */
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Case } from "./cases.ts";
+import { scoreProbe, type Probe } from "./probes.ts";
+
+type AnyRecord = Record<string, any>;
+
+function arg(name: string, fallback: string): string {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : fallback;
+}
+
+export interface Action {
+  kind: "tool" | "text" | "none";
+  name?: string;
+  args?: AnyRecord;
+  text?: string;
+}
+
+/** The first tool call of a reply, from `tool_calls` or, when the server left it in the text, Qwen's XML form. */
+export function actionOf(message: AnyRecord | undefined): Action {
+  if (!message) return { kind: "none" };
+  const call = message.tool_calls?.[0];
+  if (call) {
+    let args: AnyRecord = {};
+    try {
+      args = JSON.parse(call.function?.arguments ?? "{}");
+    } catch {
+      args = { _raw: call.function?.arguments };
+    }
+    return { kind: "tool", name: call.function?.name, args };
+  }
+  const text = typeof message.content === "string" ? message.content : "";
+  const fn = text.match(/<function=([\w.-]+)>([\s\S]*?)(<\/function>|$)/);
+  if (fn) {
+    const args: AnyRecord = {};
+    for (const p of fn[2].matchAll(/<parameter=([\w.-]+)>\s*([\s\S]*?)\s*(<\/parameter>|$)/g)) args[p[1]] = p[2];
+    return { kind: "tool", name: fn[1], args };
+  }
+  return text.trim() ? { kind: "text", text } : { kind: "none" };
+}
+
+export function realAction(entry: AnyRecord): Action {
+  const content = entry.message?.content ?? [];
+  const call = content.find((b: AnyRecord) => b.type === "toolCall");
+  if (call) return { kind: "tool", name: call.name, args: call.arguments ?? {} };
+  const text = content
+    .filter((b: AnyRecord) => b.type === "text")
+    .map((b: AnyRecord) => b.text)
+    .join("\n");
+  return { kind: "text", text };
+}
+
+function pathArg(args: AnyRecord | undefined): string | undefined {
+  const p = args?.path ?? args?.file ?? args?.file_path;
+  return typeof p === "string" ? p : undefined;
+}
+
+function normPath(p: string, cwd: string): string {
+  let out = p.trim();
+  if (out.startsWith("~/")) out = out.slice(2);
+  if (!out.startsWith("/")) out = `${cwd.replace(/\/+$/, "")}/${out.replace(/^\.\//, "")}`;
+  return out.replace(/\/+/g, "/");
+}
+
+/** Drop what does not change what a command does: leading `cd X &&`, env assignments, `timeout N`, whitespace. */
+export function normCommand(command: string): string {
+  let c = command.replace(/\s+/g, " ").trim();
+  for (;;) {
+    const before = c;
+    c = c.replace(/^cd \S+ ?(&&|;) ?/, "").replace(/^(\w+=\S+ )+/, "").replace(/^timeout \d+[smh]? /, "");
+    if (c === before) break;
+  }
+  return c;
+}
+
+function tokens(s: string): Set<string> {
+  return new Set(s.split(/[\s|;&<>()'"`=,]+/).filter((t) => t.length > 1));
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  let inter = 0;
+  for (const t of a) if (b.has(t)) inter++;
+  const union = a.size + b.size - inter;
+  return union ? inter / union : 1;
+}
+
+export type Grade = "exact" | "partial" | "miss";
+
+/** exact: same tool and same target (path, or a command that is the same after normalisation / >= 0.7 token overlap);
+ * partial: same tool and a related target (same file name or directory; same program); miss: anything else. */
+export function grade(real: Action, got: Action, cwd: string): Grade {
+  if (real.kind === "text") return got.kind === "text" ? "exact" : "miss";
+  if (got.kind !== "tool" || got.name !== real.name) return "miss";
+  const rp = pathArg(real.args);
+  const gp = pathArg(got.args);
+  if (rp && gp) {
+    const a = normPath(rp, cwd);
+    const b = normPath(gp, cwd);
+    if (a === b) return "exact";
+    const base = (s: string) => s.split("/").pop();
+    const dir = (s: string) => s.split("/").slice(0, -1).join("/");
+    return base(a) === base(b) || dir(a) === dir(b) ? "partial" : "miss";
+  }
+  if (typeof real.args?.command === "string" && typeof got.args?.command === "string") {
+    const a = normCommand(real.args.command);
+    const b = normCommand(got.args.command);
+    if (a === b || jaccard(tokens(a), tokens(b)) >= 0.7) return "exact";
+    const program = (s: string) => s.split(" ")[0];
+    return program(a) === program(b) ? "partial" : "miss";
+  }
+  return JSON.stringify(real.args) === JSON.stringify(got.args) ? "exact" : "partial";
+}
+
+const POINTS: Record<Grade, number> = { exact: 1, partial: 0.5, miss: 0 };
+
+/** Two of the model's own actions, compared the same way (used for agreement with `full` and the full/full2 floor). */
+function sameAction(a: Action, b: Action, cwd: string): Grade {
+  return grade(a.kind === "none" ? { kind: "text", text: "" } : a, b, cwd);
+}
+
+function mean(xs: number[]): number {
+  return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : NaN;
+}
+
+function median(xs: number[]): number {
+  if (!xs.length) return NaN;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+}
+
+function main(): void {
+  const casesDir = arg("--cases", "cases");
+  const results = arg("--results", "results");
+  const order = arg("--order", "full,full2,pi,vcc,prepsum,prep,prep@48k,prep@32k,prep@24k,prep@16k,tail@24k").split(",");
+  const cases = new Map<string, Case>();
+  for (const f of readdirSync(casesDir).filter((x) => x.endsWith(".json"))) {
+    const c = JSON.parse(readFileSync(join(casesDir, f), "utf8")) as Case;
+    cases.set(c.id, c);
+  }
+  const rows = readFileSync(join(results, "rows.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as AnyRecord);
+  const probes = new Map<string, Map<string, Probe>>();
+  for (const id of cases.keys()) {
+    try {
+      const p = JSON.parse(readFileSync(join(results, `${id}.probes.json`), "utf8"));
+      probes.set(id, new Map((p.probes as Probe[]).map((x) => [x.id, x])));
+    } catch {
+      // case not run yet
+    }
+  }
+
+  // Only cases where every compared variant finished, so the averages are over the same items.
+  const done = new Map<string, Set<string>>();
+  for (const r of rows) if (r.kind === "variant-done" && !r.skipped) (done.get(r.variant) ?? done.set(r.variant, new Set()).get(r.variant)!).add(r.case);
+  const variants = order.filter((v) => done.has(v));
+  const common = [...cases.keys()].filter((id) => variants.every((v) => done.get(v)!.has(id)));
+
+  const actions = new Map<string, Action>(); // `${case}|${variant}|${step}`
+  for (const r of rows) if (r.kind === "step") actions.set(`${r.case}|${r.variant}|${r.index}`, actionOf(r.message));
+
+  const out: AnyRecord = { cases: common, variants: {} };
+  const lines: string[] = [];
+  lines.push(`Cases scored: ${common.length} (${common.join(", ")})`, "");
+  lines.push("| variant | prompt tokens (median) | next action score | exact | partial | miss | agrees with full | files | error | user | value | stale: current/stale/miss | probe mean |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+  const costLines: string[] = ["| variant | prompt tokens (median) | cold prefill s (median, 9070) | decode tok/s (median) | summary s on the Mac (median) | summary chars (median) |", "|---|---|---|---|---|---|"];
+  for (const v of variants) {
+    const vr = rows.filter((r) => r.variant === v && common.includes(r.case));
+    const tokensList = vr.filter((r) => r.kind === "variant").map((r) => r.tokens as number);
+    const grades: Grade[] = [];
+    const agree: number[] = [];
+    for (const id of common) {
+      const c = cases.get(id)!;
+      c.steps.forEach((stepIndex, j) => {
+        const got = actions.get(`${id}|${v}|${j}`) ?? { kind: "none" };
+        grades.push(grade(realAction(c.continuation[stepIndex]), got, c.cwd));
+        const ref = actions.get(`${id}|${v === "full" ? "full2" : "full"}|${j}`);
+        if (ref) agree.push(POINTS[sameAction(ref, got, c.cwd)]);
+      });
+    }
+    const byKind: Record<string, number[]> = { files: [], error: [], user: [], value: [], stale: [] };
+    const staleLabels: Record<string, number> = { current: 0, stale: 0, miss: 0 };
+    for (const r of vr.filter((x) => x.kind === "probe")) {
+      const probe = probes.get(r.case)?.get(r.probe);
+      if (!probe) continue;
+      const s = scoreProbe(probe, r.message?.content ?? "");
+      byKind[probe.kind].push(s.score);
+      if (probe.kind === "stale") staleLabels[s.label]++;
+    }
+    const allProbe = Object.values(byKind).flat();
+    const count = (g: Grade) => grades.filter((x) => x === g).length;
+    const park = vr.filter((r) => r.kind === "park").map((r) => (r.timings?.prefill_ms ?? 0) / 1000);
+    const decode = vr.filter((r) => r.kind === "step" && r.timings?.predicted_n > 8).map((r) => r.timings.predicted_per_second as number);
+    const variantRows = vr.filter((r) => r.kind === "variant");
+    const summaryMs = variantRows.map((r) => r.meta?.summaryMs).filter((x) => typeof x === "number");
+    const summaryChars = variantRows.map((r) => r.meta?.summaryChars).filter((x) => typeof x === "number");
+    const nextScore = mean(grades.map((g) => POINTS[g]));
+    const fmt = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : "-");
+    const kindCell = (k: string) => (byKind[k].length ? `${fmt(mean(byKind[k]))} (n=${byKind[k].length})` : "-");
+    lines.push(
+      `| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(nextScore)} | ${count("exact")} | ${count("partial")} | ${count("miss")} | ${fmt(mean(agree))} | ${kindCell("files")} | ${kindCell("error")} | ${kindCell("user")} | ${kindCell("value")} | ${staleLabels.current}/${staleLabels.stale}/${staleLabels.miss} | ${fmt(mean(allProbe))} |`,
+    );
+    costLines.push(`| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(median(park), 1)} | ${fmt(median(decode), 1)} | ${summaryMs.length ? fmt(median(summaryMs) / 1000, 1) : "-"} | ${summaryChars.length ? fmt(median(summaryChars), 0) : "-"} |`);
+    out.variants[v] = { tokens: tokensList, grades, agree, byKind, staleLabels, park, decode, summaryMs, summaryChars, nextScore };
+  }
+  lines.push("", ...costLines);
+  console.log(lines.join("\n"));
+  writeFileSync(join(results, "scores.json"), JSON.stringify(out, null, 1));
+}
+
+main();

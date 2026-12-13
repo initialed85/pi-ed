@@ -1,0 +1,186 @@
+/**
+ * Run the bench: for every case and variant, park the variant's context on the main server, then ask for the next
+ * assistant turn at each real step (the variant at the cut, plus the real continuation up to that step) and ask each
+ * recall probe. One JSON line per request goes to `<out>/rows.jsonl`; scoring is separate (`score.ts`), so it can be
+ * redone without the GPU.
+ *
+ *   node bench/compaction/run.ts --cases cases/ --summaries summaries/ --out results/ [--variants full,pi,...]
+ *        [--concurrency 2] [--main http://192.168.11.128:8088] [--reasoning off]
+ */
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { estimateMessageTokens, prepContext, type Message } from "../../lib/context-prep.ts";
+import type { Case } from "./cases.ts";
+import { loadPi, type Pi } from "./pi.ts";
+import { buildProbes, type Probe } from "./probes.ts";
+import { declaredTools, renderPayload, systemPromptFor, toolsFor, type Target } from "./render.ts";
+import { countTokens, postJson, type Server } from "./strata.ts";
+import { compactedMessages, llmMessages, prepare, tailVariant, vccCompaction } from "./variants.ts";
+
+type AnyRecord = Record<string, any>;
+
+function arg(name: string, fallback: string): string {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : fallback;
+}
+
+export const ALL_VARIANTS = ["full", "full2", "pi", "vcc", "prep", "prep@48k", "prep@32k", "prep@24k", "prep@16k", "prepsum", "tail@24k"];
+export const PREP_WINDOW = 20_000;
+
+interface Built {
+  name: string;
+  messages: Message[];
+  meta: AnyRecord;
+}
+
+const estimate = (list: readonly Message[]) => list.reduce((s, m) => s + estimateMessageTokens(m), 0);
+
+/** The variant's messages at the cut. `ratio` converts the estimate to model tokens (measured on `full`); budgets are
+ * for the whole prompt, so the system prompt and tools (`overhead`, model tokens) come off first. */
+export async function buildVariant(pi: Pi, c: Case, name: string, summaries: string, ratio: number, overhead: number): Promise<Built | undefined> {
+  const full = llmMessages(pi, c.entries);
+  if (name === "full" || name === "full2") return { name, messages: full, meta: {} };
+  if (name === "pi" || name === "prepsum") {
+    const path = join(summaries, `${c.id}.${name}.json`);
+    if (!existsSync(path)) return undefined;
+    const s = JSON.parse(readFileSync(path, "utf8"));
+    const entries = name === "pi" ? c.entries : s.entries;
+    return { name, messages: compactedMessages(pi, entries, s), meta: { summaryChars: s.summary.length, summaryMs: s.ms, summaryUsage: s.usage } };
+  }
+  if (name === "vcc") {
+    const v = await vccCompaction(pi, c.entries);
+    return { name, messages: compactedMessages(pi, c.entries, v), meta: { summaryChars: v.summary.length, summaryMs: v.ms } };
+  }
+  const at = name.match(/@(\d+)k$/);
+  const budget = at ? Math.floor((Number(at[1]) * 1000 - overhead) / ratio) : undefined;
+  if (name.startsWith("prep")) {
+    const r = prepContext(full, { keepRecentTokens: PREP_WINDOW, budgetTokens: budget });
+    return { name, messages: r.messages, meta: { prep: r.stats } };
+  }
+  if (name.startsWith("tail")) return { name, messages: tailVariant(full, budget ?? 24_000, estimateMessageTokens), meta: {} };
+  throw new Error(`unknown variant ${name}`);
+}
+
+function stripStream(payload: AnyRecord): AnyRecord {
+  const { stream: _s, stream_options: _o, max_completion_tokens: _m, store: _st, ...rest } = payload;
+  return rest;
+}
+
+/** Greedy as far as the server allows (it is still not bit-for-bit deterministic on this GPU: see README). */
+const SAMPLING = { temperature: 0, top_k: 1, top_p: 1, min_p: 0, presence_penalty: 0, seed: 1 };
+
+async function chat(server: Server, payload: AnyRecord, maxTokens: number): Promise<AnyRecord> {
+  const started = Date.now();
+  const body = { ...stripStream(payload), ...SAMPLING, max_tokens: maxTokens, stream: false };
+  const r = await postJson(server, "/v1/chat/completions", body);
+  return { wallMs: Date.now() - started, message: r.choices?.[0]?.message, finish: r.choices?.[0]?.finish_reason, usage: r.usage, timings: r.timings };
+}
+
+async function main(): Promise<void> {
+  const pi = await loadPi();
+  const casesDir = arg("--cases", "cases");
+  const summaries = arg("--summaries", "summaries");
+  const out = arg("--out", "results");
+  const variants = arg("--variants", ALL_VARIANTS.join(",")).split(",");
+  const concurrency = Number(arg("--concurrency", "2"));
+  const reasoning = arg("--reasoning", "off");
+  const only = arg("--case", "");
+  const server: Server = { url: arg("--main", "http://192.168.11.128:8088"), key: arg("--key", "Password1") };
+  const target: Target = { baseUrl: `${server.url}/v1`, apiKey: server.key, modelId: arg("--model", "Qwen4-35B-A3B-UD-Q3_K_XL") };
+  mkdirSync(out, { recursive: true });
+  const rowsPath = join(out, "rows.jsonl");
+  const done = new Set<string>();
+  if (existsSync(rowsPath))
+    for (const line of readFileSync(rowsPath, "utf8").split("\n")) {
+      if (!line) continue;
+      const r = JSON.parse(line);
+      if (r.kind === "variant-done") done.add(`${r.case}|${r.variant}`);
+    }
+  const write = (row: AnyRecord) => appendFileSync(rowsPath, `${JSON.stringify({ at: new Date().toISOString(), reasoning, ...row })}\n`);
+
+  const cases = readdirSync(casesDir)
+    .filter((f) => f.endsWith(".json") && (!only || f.includes(only)))
+    .sort()
+    .map((f) => JSON.parse(readFileSync(join(casesDir, f), "utf8")) as Case);
+
+  // Work items: (case, variant). Each runs park -> steps -> probes on its own, two at a time.
+  const queue: Array<{ c: Case; variant: string }> = [];
+  for (const c of cases) for (const variant of variants) if (!done.has(`${c.id}|${variant}`)) queue.push({ c, variant });
+
+  const perCase = new Map<string, Promise<AnyRecord>>();
+  const caseSetup = (c: Case) => {
+    let p = perCase.get(c.id);
+    if (!p) {
+      p = (async () => {
+        const tools = declaredTools(llmMessages(pi, c.entries)) ?? toolsFor(pi, c.cwd, c.tools);
+        const systemPrompt = systemPromptFor(pi, c.cwd, tools, target);
+        const full = llmMessages(pi, c.entries);
+        const fullPayload = await renderPayload(pi, target, { systemPrompt, tools, messages: full });
+        const fullTokens = await countTokens(server, fullPayload);
+        const overhead = await countTokens(server, { ...fullPayload, messages: fullPayload.messages.slice(0, 1) });
+        const ratio = (fullTokens - overhead) / estimate(full);
+        const prep = prepare(pi, c.entries);
+        const cutIndex = c.entries.findIndex((e) => e.id === prep.firstKeptEntryId);
+        const probes = buildProbes(c.entries, cutIndex);
+        writeFileSync(join(out, `${c.id}.probes.json`), JSON.stringify({ cutIndex, probes, fullTokens, overhead, ratio }, null, 1));
+        return { tools, systemPrompt, ratio, overhead, probes, fullTokens };
+      })();
+      perCase.set(c.id, p);
+    }
+    return p;
+  };
+
+  const runOne = async ({ c, variant }: { c: Case; variant: string }) => {
+    const setup = await caseSetup(c);
+    const built = await buildVariant(pi, c, variant, summaries, setup.ratio, setup.overhead);
+    if (!built) {
+      console.log(`${c.id} ${variant}: not available (summary missing?)`);
+      return;
+    }
+    const render = (messages: Message[]) => renderPayload(pi, target, { systemPrompt: setup.systemPrompt, tools: setup.tools, messages }).then((p) => ({ ...p, reasoning_effort: reasoning }));
+    const base = await render(built.messages);
+    const tokens = await countTokens(server, base);
+    const fits = tokens + 2048 <= 131072;
+    write({ kind: "variant", case: c.id, variant, tokens, estTokens: estimate(built.messages), messages: built.messages.length, fits, meta: built.meta });
+    if (!fits) {
+      console.log(`${c.id} ${variant}: ${tokens} tokens does not fit; skipped`);
+      write({ kind: "variant-done", case: c.id, variant, skipped: "does-not-fit" });
+      return;
+    }
+    // Park the context so every probe and the first step reuse it.
+    const parkStarted = Date.now();
+    const park = await postJson(server, "/v1/state/prefill", stripStream(base));
+    write({ kind: "park", case: c.id, variant, wallMs: Date.now() - parkStarted, tokens: park.tokens, reused: park.reused, timings: park.timings, trimmed: park.trimmed, note: park.note });
+    // Steps: the variant at the cut plus the real continuation before each step.
+    for (let j = 0; j < c.steps.length; j++) {
+      const before = llmMessages(pi, c.continuation.slice(0, c.steps[j]));
+      const payload = await render([...built.messages, ...before]);
+      const r = await chat(server, payload, 768);
+      write({ kind: "step", case: c.id, variant, index: j, ...r });
+    }
+    for (const probe of setup.probes as Probe[]) {
+      const payload = await render([...built.messages, { role: "user", content: [{ type: "text", text: probe.question }] } as Message]);
+      const r = await chat(server, payload, 400);
+      write({ kind: "probe", case: c.id, variant, probe: probe.id, probeKind: probe.kind, ...r });
+    }
+    write({ kind: "variant-done", case: c.id, variant });
+    console.log(`${new Date().toISOString()} ${c.id} ${variant}: ${tokens} tokens, park ${(park.timings?.total_ms / 1000).toFixed(1)}s, done`);
+  };
+
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (next < queue.length) {
+        const item = queue[next++];
+        try {
+          await runOne(item);
+        } catch (error) {
+          console.log(`${item.c.id} ${item.variant}: FAILED ${String(error).slice(0, 400)}`);
+          write({ kind: "error", case: item.c.id, variant: item.variant, error: String(error).slice(0, 1000) });
+        }
+      }
+    }),
+  );
+}
+
+await main();
