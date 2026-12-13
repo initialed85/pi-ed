@@ -165,9 +165,9 @@ Off by default. Turn it on with `PI_ED_BACKGROUND_COMPACTION=1` or `~/.pi/agent/
 ```json
 {
   "enabled": true,
-  "compactorUrl": "http://192.168.137.111:8088", "compactorKey": "Password1",
+  "compactorUrl": "http://192.168.11.146:8088", "compactorKey": "Password1",
   "mainUrl": "http://192.168.11.128:8088", "mainKey": "Password1",
-  "modelBaseUrls": ["http://192.168.11.128:8088/v1"],
+  "modelBaseUrls": ["http://192.168.11.128:8088/v1", "https://rooter.dev.initialed85.cc/v1"],
   "startPercent": 70, "swapMarginTokens": 2048,
   "maxConcurrent": 1, "timeoutMs": 1200000,
   "summaryThinking": "off", "useSummaryWithoutState": false
@@ -175,7 +175,11 @@ Off by default. Turn it on with `PI_ED_BACKGROUND_COMPACTION=1` or `~/.pi/agent/
 ```
 
 `modelBaseUrls` decides which sessions are handled: the state only helps on the server that answers the session, so
-a session through rooter is left alone unless its URL is listed. `maxConcurrent` is enforced across Pi processes with
+a session through rooter is left alone unless its URL is listed. Listing rooter is sound while rooter's backends are
+the main box and the compactor: rooter forwards the request bytes unchanged and keeps a session on one box, and the
+state is on both (pushed to the main box, and still parked on the compactor, which reuses it for an ordinary request:
+8172 of 8177 prompt tokens cached on 2026-12-13). A session rooter moves to another box prefills cold, as it would
+have anyway. Not retainer: it rewrites the messages, so the prefill can never match. `maxConcurrent` is enforced across Pi processes with
 lock files under `~/.pi/agent/background-compaction/slots/`. One line per state change goes to
 `~/.pi/agent/background-compaction.log` and the UI. RustingStrata has no route to delete a parked state; they are
 evicted LRU under `--cache-ram`.
