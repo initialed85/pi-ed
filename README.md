@@ -143,6 +143,43 @@ summary that happened to be a bit long.
 | --- | --- |
 | Knobs | `SUMMARY_OUTPUT_TOKENS` (8192), `SUMMARY_TARGET_TOKENS` (4000, so 16000 characters), `SOFT_OVERLIMIT_RATIO` (1.3, accept without retrying), `TRIM_OVERLIMIT_RATIO` (2, trim rather than pass through), `RETRY_POLICY` (`maxRetries: 2`, `baseDelayMs: 2000`, `maxAgentDelayMs: 15000`) |
 
+### `background-compaction.ts` — the next compaction is built on another box, and swapped in
+
+For sessions on the main RustingStrata box (the 9070 XT). At 70% of the window a background job on the compactor
+(the M2 Max) writes the summary with Pi's own `prepareCompaction` and `compact()`, so it has the same cut point and
+format as Pi's own. It then renders the compacted context exactly as the session's provider would send it, prefills
+that on the compactor (`POST /v1/state/prefill`) and pushes the KV state to the main box (`POST /v1/state/{id}/push`).
+When the context reaches Pi's threshold (less `swapMarginTokens`) and the job is ready, it appends the compaction
+entry at the turn boundary, so the next request starts from the imported state instead of a cold prefill, and no
+summary is written on the main box. A job that is not ready, or no longer matches the branch, epoch, model or
+thinking level, is ignored and Pi compacts as it always did. Nothing waits on the compactor.
+
+The swap is a `compaction` entry from `turn_end` / `agent_before_settle`, not a `session_before_compact` answer,
+because every handler of that event runs and the last wins (pi-vcc would overwrite it). The first request after a
+swap is checked against the prefill (`byte for byte` or `MISMATCH` in the log), and its `cacheRead` is logged next to
+the prefilled token count.
+
+Off by default. Turn it on with `PI_ED_BACKGROUND_COMPACTION=1` or `~/.pi/agent/background-compaction.json`
+(`<cwd>/.pi/background-compaction.json` and the file named by `PI_ED_BACKGROUND_COMPACTION_CONFIG` override it):
+
+```json
+{
+  "enabled": true,
+  "compactorUrl": "http://192.168.137.111:8088", "compactorKey": "Password1",
+  "mainUrl": "http://192.168.11.128:8088", "mainKey": "Password1",
+  "modelBaseUrls": ["http://192.168.11.128:8088/v1"],
+  "startPercent": 70, "swapMarginTokens": 2048,
+  "maxConcurrent": 1, "timeoutMs": 1200000,
+  "summaryThinking": "off", "useSummaryWithoutState": false
+}
+```
+
+`modelBaseUrls` decides which sessions are handled: the state only helps on the server that answers the session, so
+a session through rooter is left alone unless its URL is listed. `maxConcurrent` is enforced across Pi processes with
+lock files under `~/.pi/agent/background-compaction/slots/`. One line per state change goes to
+`~/.pi/agent/background-compaction.log` and the UI. RustingStrata has no route to delete a parked state; they are
+evicted LRU under `--cache-ram`.
+
 ### `idle-compaction.ts` — the housekeeping runs while nobody is waiting for it
 
 The complaint this answers: a compaction sits in the middle of a run and takes about five minutes, so the session

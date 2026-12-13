@@ -276,6 +276,20 @@ const EXPECTED: Record<string, Surface> = {
     // A session entry, not a custom message: entries stay out of the model's context.
     entryRenderers: ["turn-stats"],
   },
+  "background-compaction.ts": {
+    // The swap is a `compaction` entry appended at a turn boundary (`turn_end`, `agent_before_settle`), not a
+    // `session_before_compact` answer: every handler of that event runs and the last one wins, so a pod running pi-vcc
+    // would overwrite it. `context_with_system` and `before_provider_request` are witnesses of the live request (the
+    // prefill has to match it byte for byte), `message_end` reads the cache hit after a swap, `session_compact`
+    // discards a job Pi beat, `session_shutdown` aborts one in flight.
+    events: ["turn_end", "agent_before_settle", "context_with_system", "before_provider_request", "message_end", "session_compact", "session_shutdown"],
+    tools: [],
+    commands: [],
+    flags: [],
+    shortcuts: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
   "compaction-timing.ts": {
     // Both ends of the clock are needed: `session_before_compact` stamps the start (returning nothing, so whichever
     // extension actually produces the summary keeps doing it and the ordering between them does not matter),
@@ -355,6 +369,8 @@ const LOAD_ENV: Record<string, Record<string, string>> = {
   // A door URL that points at a closed port on the loopback, which is how a laptop would set it. Graphiti needs no
   // credential in-cluster, so there is nothing here that a Secret could have leaked.
   "graphiti.ts": { MEMORY_GRAPH_URL: "http://127.0.0.1:1", MEMORY_AGENT: "packaging-test" },
+  // Off unless enabled; an agent dir that does not exist keeps a developer's own background-compaction.json out of it.
+  "background-compaction.ts": { PI_ED_BACKGROUND_COMPACTION: "1", PI_CODING_AGENT_DIR: "/nonexistent/pi-ed-packaging" },
 };
 
 function loadModuleEnv(): Record<string, string | undefined> {
