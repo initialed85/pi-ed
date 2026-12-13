@@ -38,7 +38,7 @@ for (const variant of only) {
     const started = new Date().toISOString();
     try {
       const run = await piSummary(pi, entries, compactor);
-      writeFileSync(path, JSON.stringify({ case: c.id, variant, started, ...run, entries: variant === "pi" ? undefined : entries }));
+      writeFileSync(path, JSON.stringify({ case: c.id, variant, started, compactor: compactor.baseUrl, ...run, entries: variant === "pi" ? undefined : entries }));
       console.log(`${c.id} ${variant}: ${run.summary.length} chars in ${(run.ms / 1000).toFixed(1)}s, usage ${JSON.stringify(run.usage)}`);
     } catch (error) {
       console.log(`${c.id} ${variant}: FAILED ${String(error).slice(0, 300)}`);
