@@ -270,4 +270,4 @@ function main(): void {
   writeFileSync(join(results, "scores.json"), JSON.stringify(out, null, 1));
 }
 
-main();
+if (import.meta.url === `file://${process.argv[1]}`) main();
