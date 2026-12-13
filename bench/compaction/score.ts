@@ -8,7 +8,7 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Case } from "./cases.ts";
-import { scoreProbe, type Probe } from "./probes.ts";
+import { answerFor, scoreProbe, type Probe } from "./probes.ts";
 
 type AnyRecord = Record<string, any>;
 
@@ -190,12 +190,15 @@ function main(): void {
     }
     const byKind: Record<string, number[]> = { files: [], error: [], user: [], value: [], stale: [] };
     const staleLabels: Record<string, number> = { current: 0, stale: 0, miss: 0 };
-    for (const r of vr.filter((x) => x.kind === "probe")) {
-      const probe = probes.get(r.case)?.get(r.probe);
-      if (!probe) continue;
-      const s = scoreProbe(probe, r.message?.content ?? "");
-      byKind[probe.kind].push(s.score);
-      if (probe.kind === "stale") staleLabels[s.label]++;
+    for (const r of vr.filter((x) => x.kind === "probes")) {
+      const ids = r.probes as string[];
+      ids.forEach((id, i) => {
+        const probe = probes.get(r.case)?.get(id);
+        if (!probe) return;
+        const s = scoreProbe(probe, answerFor(r.message?.content ?? "", i, ids.length));
+        byKind[probe.kind].push(s.score);
+        if (probe.kind === "stale") staleLabels[s.label]++;
+      });
     }
     const allProbe = Object.values(byKind).flat();
     const count = (g: Grade) => grades.filter((x) => x === g).length;

@@ -5,14 +5,14 @@
  * redone without the GPU.
  *
  *   node bench/compaction/run.ts --cases cases/ --summaries summaries/ --out results/ [--variants full,pi,...]
- *        [--concurrency 2] [--main http://192.168.11.128:8088] [--reasoning off]
+ *        [--concurrency 1] [--main http://192.168.11.128:8088] [--reasoning off]
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { estimateMessageTokens, prepContext, type Message } from "../../lib/context-prep.ts";
 import type { Case } from "./cases.ts";
 import { loadPi, type Pi } from "./pi.ts";
-import { buildProbes, type Probe } from "./probes.ts";
+import { buildProbes, combinedQuestion, type Probe } from "./probes.ts";
 import { declaredTools, renderPayload, systemPromptFor, toolsFor, type Target } from "./render.ts";
 import { countTokens, postJson, type Server } from "./strata.ts";
 import { compactedMessages, llmMessages, prepare, tailVariant, vccCompaction } from "./variants.ts";
@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   const summaries = arg("--summaries", "summaries");
   const out = arg("--out", "results");
   const variants = arg("--variants", ALL_VARIANTS.join(",")).split(",");
-  const concurrency = Number(arg("--concurrency", "2"));
+  const concurrency = Number(arg("--concurrency", "1"));
   const reasoning = arg("--reasoning", "off");
   const only = arg("--case", "");
   const server: Server = { url: arg("--main", "http://192.168.11.128:8088"), key: arg("--key", "Password1") };
@@ -158,10 +158,10 @@ async function main(): Promise<void> {
       const r = await chat(server, payload, 768);
       write({ kind: "step", case: c.id, variant, index: j, ...r });
     }
-    for (const probe of setup.probes as Probe[]) {
-      const payload = await render([...built.messages, { role: "user", content: [{ type: "text", text: probe.question }] } as Message]);
-      const r = await chat(server, payload, 400);
-      write({ kind: "probe", case: c.id, variant, probe: probe.id, probeKind: probe.kind, ...r });
+    if ((setup.probes as Probe[]).length) {
+      const payload = await render([...built.messages, { role: "user", content: [{ type: "text", text: combinedQuestion(setup.probes) }] } as Message]);
+      const r = await chat(server, payload, 1500);
+      write({ kind: "probes", case: c.id, variant, probes: (setup.probes as Probe[]).map((p) => p.id), ...r });
     }
     write({ kind: "variant-done", case: c.id, variant });
     console.log(`${new Date().toISOString()} ${c.id} ${variant}: ${tokens} tokens, park ${(park.timings?.total_ms / 1000).toFixed(1)}s, done`);

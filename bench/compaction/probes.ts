@@ -203,6 +203,31 @@ function pickSpread<T>(list: T[], n: number): T[] {
   return Array.from({ length: n }, (_, i) => list[Math.floor(((i + 0.5) * list.length) / n)]);
 }
 
+/**
+ * All of a case's probes as one user message, numbered. One request per variant instead of one per probe: every
+ * request leaves a parked KV state on the server (~1.2 GB at 110k tokens), and a dozen siblings per variant evicted
+ * other sessions' caches and pushed the box into swap (measured 2026-12-13: 24 GB swapped, 30 s state restores).
+ */
+export function combinedQuestion(probes: Probe[]): string {
+  const strip = (q: string) => q.replace(NO_TOOLS, "").trim();
+  return [
+    `${NO_TOOLS} Answer each question below separately, numbered the same way (Q1:, Q2:, ...). Keep each answer short. If the conversation does not show the answer, say so for that question.`,
+    "",
+    ...probes.map((p, i) => `Q${i + 1}. ${strip(p.question)}`),
+  ].join("\n");
+}
+
+/** The answer to question `index` (0-based) in a combined reply, or the whole reply when it is not numbered. */
+export function answerFor(reply: string, index: number, count: number): string {
+  // "Q1:" style marks when the reply uses them (a bare "2." may be an item of a list inside an answer), else "1.".
+  const pattern = /^[\s*#>_-]*\**Q\d{1,2}/m.test(reply) ? /^[\s*#>_-]*\**Q(\d{1,2})\s*[.:)\]]?\**/gm : /^[\s*#>_-]*\**(\d{1,2})\s*[.:)\]]\**/gm;
+  const marks = [...reply.matchAll(pattern)].map((m) => ({ n: Number(m[1]), at: m.index ?? 0, end: (m.index ?? 0) + m[0].length }));
+  const mine = marks.find((m) => m.n === index + 1);
+  if (!mine || count === 1) return count === 1 ? reply : (mine ? reply : "");
+  const next = marks.find((m) => m.at > mine.at && m.n !== index + 1);
+  return reply.slice(mine.end, next ? next.at : undefined);
+}
+
 export interface ProbeScore {
   score: number; // 0..1
   label: string;
