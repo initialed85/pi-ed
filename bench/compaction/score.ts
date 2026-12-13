@@ -221,6 +221,7 @@ function main(): void {
   for (const v of variants) {
     const vr = rows.filter((r) => r.variant === v && common.includes(r.case));
     const tokensList = vr.filter((r) => r.kind === "variant").map((r) => r.tokens as number);
+    const perCase: Record<string, { next: number[]; agree: number[]; probe: number[] }> = {};
     const grades: Grade[] = [];
     const agree: number[] = [];
     const edits: Record<string, number> = { valid: 0, stale: 0, unknown: 0 };
@@ -228,11 +229,16 @@ function main(): void {
       const c = cases.get(id)!;
       c.steps.forEach((stepIndex, j) => {
         const got = actions.get(`${id}|${v}|${j}`) ?? { kind: "none" };
-        grades.push(grade(realAction(c.continuation[stepIndex]), got, c.cwd));
+        const g = grade(realAction(c.continuation[stepIndex]), got, c.cwd);
+        grades.push(g);
+        (perCase[id] ??= { next: [], agree: [], probe: [] }).next.push(POINTS[g]);
         const validity = editValidity(got, fileStates([...c.entries, ...c.continuation.slice(0, stepIndex)]), c.cwd);
         if (validity) edits[validity]++;
         const ref = actions.get(`${id}|${v === "full" ? "full2" : "full"}|${j}`);
-        if (ref) agree.push(POINTS[sameAction(ref, got, c.cwd)]);
+        if (ref) {
+          agree.push(POINTS[sameAction(ref, got, c.cwd)]);
+          perCase[id].agree.push(POINTS[sameAction(ref, got, c.cwd)]);
+        }
       });
     }
     const byKind: Record<string, number[]> = { files: [], error: [], user: [], value: [], stale: [] };
@@ -244,6 +250,7 @@ function main(): void {
         if (!probe) return;
         const s = scoreProbe(probe, answerFor(r.message?.content ?? "", i, ids.length));
         byKind[probe.kind].push(s.score);
+        (perCase[r.case] ??= { next: [], agree: [], probe: [] }).probe.push(s.score);
         if (probe.kind === "stale") staleLabels[s.label]++;
       });
     }
@@ -263,9 +270,27 @@ function main(): void {
       `| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(nextScore)} | ${count("exact")} | ${count("partial")} | ${count("miss")} | ${fmt(mean(agree))} | ${kindCell("files")} | ${kindCell("error")} | ${kindCell("user")} | ${kindCell("value")} | ${staleLabels.current}/${staleLabels.stale}/${staleLabels.miss} | ${fmt(mean(allProbe))} | ${edits.valid}/${edits.stale}/${edits.unknown} |`,
     );
     costLines.push(`| ${v} | ${fmt(median(tokensList), 0)} | ${fmt(median(park), 1)} (${park.length}) | ${fmt(median(decode), 1)} | ${summaryMs.length ? fmt(median(summaryMs) / 1000, 1) : "-"} | ${summaryChars.length ? fmt(median(summaryChars), 0) : "-"} |`);
-    out.variants[v] = { tokens: tokensList, grades, agree, edits, byKind, staleLabels, park, decode, summaryMs, summaryChars, nextScore };
+    out.variants[v] = { perCase, tokens: tokensList, grades, agree, edits, byKind, staleLabels, park, decode, summaryMs, summaryChars, nextScore };
   }
   lines.push("", ...costLines);
+  // Case-level bootstrap: resample cases (not steps or probes, which are correlated within a case), 2000 draws, and
+  // report the 95% interval of each variant's mean and of its paired difference from `full`.
+  const metrics = ["next", "agree", "probe"] as const;
+  lines.push("", "| variant | next action (95% CI) | vs full | agrees with full (95% CI) | probe mean (95% CI) | vs full |", "|---|---|---|---|---|---|");
+  let seed = 12345;
+  const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const caseMean = (v: string, id: string, m: (typeof metrics)[number]) => mean(out.variants[v]?.perCase?.[id]?.[m] ?? []);
+  const draws = Array.from({ length: 2000 }, () => common.map(() => common[Math.floor(rand() * common.length)]));
+  const ci = (f: (ids: string[]) => number) => {
+    const xs = draws.map(f).filter(Number.isFinite).sort((a, b) => a - b);
+    return xs.length ? `${xs[Math.floor(xs.length * 0.025)].toFixed(2)}..${xs[Math.floor(xs.length * 0.975)].toFixed(2)}` : "-";
+  };
+  const avg = (v: string, m: (typeof metrics)[number], ids: string[]) => mean(ids.map((id) => caseMean(v, id, m)).filter(Number.isFinite));
+  for (const v of variants) {
+    const cell = (m: (typeof metrics)[number]) => `${avg(v, m, common).toFixed(2)} (${ci((ids) => avg(v, m, ids))})`;
+    const diff = (m: (typeof metrics)[number]) => (v === "full" ? "-" : ci((ids) => avg(v, m, ids) - avg("full", m, ids)));
+    lines.push(`| ${v} | ${cell("next")} | ${diff("next")} | ${cell("agree")} | ${cell("probe")} | ${diff("probe")} |`);
+  }
   console.log(lines.join("\n"));
   writeFileSync(join(results, "scores.json"), JSON.stringify(out, null, 1));
 }
