@@ -41,6 +41,12 @@ for (const variant of only) {
       writeFileSync(path, JSON.stringify({ case: c.id, variant, started, compactor: compactor.baseUrl, ...run, entries: variant === "pi" ? undefined : entries }));
       console.log(`${c.id} ${variant}: ${run.summary.length} chars in ${(run.ms / 1000).toFixed(1)}s, usage ${JSON.stringify(run.usage)}`);
     } catch (error) {
+      if (variant === "prepsum" && String(error).includes("found nothing to compact")) {
+        // The prepped context already fits Pi's keepRecentTokens: Pi would not compact it, so prepsum is just prep.
+        writeFileSync(path, JSON.stringify({ case: c.id, variant, started, noop: true, entries }));
+        console.log(`${c.id} ${variant}: nothing to summarise after prep; prepsum = prep`);
+        continue;
+      }
       console.log(`${c.id} ${variant}: FAILED ${String(error).slice(0, 300)}`);
     }
   }

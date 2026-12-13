@@ -50,6 +50,7 @@ export async function buildVariant(pi: Pi, c: Case, name: string, summaries: str
     if (!existsSync(path)) return undefined;
     const s = JSON.parse(readFileSync(path, "utf8"));
     const entries = name === "pi" ? c.entries : s.entries;
+    if (s.noop) return { name, messages: llmMessages(pi, entries), meta: { summaryChars: 0, summaryMs: 0, noop: true } };
     return { name, messages: compactedMessages(pi, entries, s), meta: { summaryChars: s.summary.length, summaryMs: s.ms, summaryUsage: s.usage, compactor: s.compactor ?? "http://192.168.11.146:8088/v1" } };
   }
   if (name === "vcc") {
