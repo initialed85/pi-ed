@@ -47,7 +47,7 @@ export async function cutSession(pi: Pi, server: Server, target: Target, file: s
   const cwd = header?.cwd ?? "/";
   const branch = branchOf(all).filter((e) => e.type !== "compaction");
   // Compactions are skipped, so re-parent each entry onto the previous one: Pi's projection walks parentId.
-  const raw = branch.map((e, i) => ({ ...e, parentId: i === 0 ? null : branch[i - 1].id }));
+  const raw: AnyRecord[] = branch.map((e, i) => ({ ...e, parentId: i === 0 ? null : branch[i - 1].id }));
   const candidates: number[] = [];
   for (let i = 0; i < raw.length - stepCount * 2; i++) {
     const here = raw[i];

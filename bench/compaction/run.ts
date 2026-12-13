@@ -33,7 +33,12 @@ interface Built {
   meta: AnyRecord;
 }
 
-const estimate = (list: readonly Message[]) => list.reduce((s, m) => s + estimateMessageTokens(m), 0);
+/** Pi's chars/4 estimate without reasoning blocks: the provider does not render them for these sessions (another
+ * provider's reasoning, or stripped by the template before the last user turn), so counting them would skew the
+ * estimate-to-token ratio and every budget computed from it. */
+export const estimateRendered = (m: Message): number =>
+  estimateMessageTokens(m.role === "assistant" ? { ...m, content: m.content.filter((b) => b.type !== "thinking") } : m);
+const estimate = (list: readonly Message[]) => list.reduce((s, m) => s + estimateRendered(m), 0);
 
 /** The variant's messages at the cut. `ratio` converts the estimate to model tokens (measured on `full`); budgets are
  * for the whole prompt, so the system prompt and tools (`overhead`, model tokens) come off first. */
@@ -54,10 +59,10 @@ export async function buildVariant(pi: Pi, c: Case, name: string, summaries: str
   const at = name.match(/@(\d+)k$/);
   const budget = at ? Math.floor((Number(at[1]) * 1000 - overhead) / ratio) : undefined;
   if (name.startsWith("prep")) {
-    const r = prepContext(full, { keepRecentTokens: PREP_WINDOW, budgetTokens: budget });
+    const r = prepContext(full, { keepRecentTokens: PREP_WINDOW, budgetTokens: budget, estimate: estimateRendered });
     return { name, messages: r.messages, meta: { prep: r.stats } };
   }
-  if (name.startsWith("tail")) return { name, messages: tailVariant(full, budget ?? 24_000, estimateMessageTokens), meta: {} };
+  if (name.startsWith("tail")) return { name, messages: tailVariant(full, budget ?? 24_000, estimateRendered), meta: {} };
   throw new Error(`unknown variant ${name}`);
 }
 
