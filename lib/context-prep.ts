@@ -76,6 +76,17 @@ export interface PrepOptions {
   minElideTokens?: number;
   /** Token estimate for one message. Default: Pi's chars/4 heuristic. */
   estimate?: (message: Message) => number;
+  /**
+   * Messages that overlap the last this-many tokens are never changed, superseded or not, and a budget never shrinks
+   * the recency window below it. For a live session, where the tail is what the model is working on right now.
+   */
+  protectRecentTokens?: number;
+  /** Indices of tool results that are never stubbed (a live session's already-edited entries). */
+  frozen?: ReadonlySet<number>;
+  /** Step 3 of a budget: cut big arguments of old write/edit calls. Default true. */
+  shrinkArgs?: boolean;
+  /** Step 4 of a budget: drop the oldest messages after the first user turn. Default true. */
+  dropMessages?: boolean;
 }
 
 export interface PrepStats {
@@ -96,6 +107,8 @@ export interface PrepResult {
   /** For each output message, the index of the input message it came from; -1 for the dropped-messages marker. */
   sources: number[];
   stats: PrepStats;
+  /** The tool results that were stubbed, by input index, and why. */
+  stubbed: Array<{ index: number; reason: string }>;
 }
 
 export const DEFAULT_PREP_OPTIONS = {
@@ -193,7 +206,7 @@ function indexCalls(messages: readonly Message[]): Map<string, CallInfo> {
 }
 
 /** Which tool results are superseded by later ones, independent of any window. */
-function supersessions(messages: readonly Message[], calls: Map<string, CallInfo>, options: Required<Omit<PrepOptions, "budgetTokens" | "estimate">>): Map<number, string> {
+function supersessions(messages: readonly Message[], calls: Map<string, CallInfo>, options: Required<Pick<PrepOptions, "supersedeReadsOnEdit" | "collapseRepeatedCommands">>): Map<number, string> {
   const reasons = new Map<number, string>();
   // Walk backwards, remembering what later calls covered.
   const laterWholeRead = new Set<string>();
@@ -299,14 +312,8 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
   }
 
   const calls = indexCalls(messages);
-  const superseded = supersessions(messages, calls, {
-    keepRecentTokens: o.keepRecentTokens,
-    supersedeReadsOnEdit: o.supersedeReadsOnEdit,
-    collapseRepeatedCommands: o.collapseRepeatedCommands,
-    dropOldThinking: o.dropOldThinking,
-    stubTailLines: o.stubTailLines,
-    minElideTokens: o.minElideTokens,
-  });
+  const protect = Math.max(0, o.protectRecentTokens ?? 0);
+  const superseded = supersessions(messages, calls, { supersedeReadsOnEdit: o.supersedeReadsOnEdit, collapseRepeatedCommands: o.collapseRepeatedCommands });
   const sizes = messages.map((m) => estimate(m));
 
   // Token distance from the end of the conversation to the end of each message.
@@ -321,6 +328,7 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
     const reasons = new Map<number, string>();
     messages.forEach((m, i) => {
       if (m.role !== "toolResult" || sizes[i] <= o.minElideTokens) return;
+      if (fromEnd[i] < protect || o.frozen?.has(i)) return;
       const s = superseded.get(i);
       if (s) reasons.set(i, s);
       else if (fromEnd[i] + sizes[i] > window) reasons.set(i, "older tool output elided");
@@ -331,14 +339,14 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
   const total = (list: readonly Message[]) => list.reduce((sum, m) => sum + estimate(m), 0);
 
   let sources = messages.map((_, i) => i);
-  let window = o.keepRecentTokens;
+  let window = Math.max(o.keepRecentTokens, protect);
   let plan = planFor(window);
   let out = applyPlan(messages, calls, plan, o.stubTailLines);
   let size = total(out);
 
   // 2. Budget: shrink the window (binary search on tokens; the output is monotone in the window).
   if (o.budgetTokens !== undefined && size > o.budgetTokens) {
-    let lo = 0;
+    let lo = protect;
     let hi = window;
     let best: { window: number; out: Message[]; size: number; plan: Plan } | undefined;
     while (hi - lo > 256) {
@@ -353,15 +361,15 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
     }
     if (best) ({ window, out, size, plan } = best);
     else {
-      window = 0;
-      plan = planFor(0);
+      window = protect;
+      plan = planFor(protect);
       out = applyPlan(messages, calls, plan, o.stubTailLines);
       size = total(out);
     }
   }
 
   // 3. Still over: cut big arguments of old write/edit calls, oldest first, outside the (now minimal) window.
-  if (o.budgetTokens !== undefined && size > o.budgetTokens) {
+  if (o.shrinkArgs !== false && o.budgetTokens !== undefined && size > o.budgetTokens) {
     const fromEndOut: number[] = new Array(out.length);
     let a = 0;
     for (let i = out.length - 1; i >= 0; i--) {
@@ -382,7 +390,7 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
 
   // 4. Still over: drop the oldest messages after the first user turn, whole assistant turns at a time (an assistant
   // message together with its tool results), and say so where they were.
-  if (o.budgetTokens !== undefined && size > o.budgetTokens) {
+  if (o.dropMessages !== false && o.budgetTokens !== undefined && size > o.budgetTokens) {
     const first = out.findIndex((m) => m.role === "user");
     let end = first + 1;
     let dropped = 0;
@@ -410,7 +418,8 @@ export function prepContext(input: readonly Message[], options: PrepOptions): Pr
   }
   stats.keepRecentTokens = window;
   stats.tokensAfter = total(out);
-  return { messages: out, sources, stats };
+  const stubbed = [...plan.reasons.entries()].sort((a, b) => a[0] - b[0]).map(([index, reason]) => ({ index, reason }));
+  return { messages: out, sources, stats, stubbed };
 }
 
 export function droppedMarker(count: number): string {

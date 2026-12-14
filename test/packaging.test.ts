@@ -290,6 +290,17 @@ const EXPECTED: Record<string, Surface> = {
     messageRenderers: [],
     entryRenderers: [],
   },
+  "context-prep.ts": {
+    // Context edits can only be appended at a turn boundary, so the same two events as background-compaction; `/prep`
+    // is the status, dry run and per-session switch.
+    events: ["turn_end", "agent_before_settle"],
+    tools: [],
+    commands: ["prep"],
+    flags: [],
+    shortcuts: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
   "compaction-timing.ts": {
     // Both ends of the clock are needed: `session_before_compact` stamps the start (returning nothing, so whichever
     // extension actually produces the summary keeps doing it and the ordering between them does not matter),
