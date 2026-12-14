@@ -156,10 +156,10 @@ export function thresholds(config: BackgroundCompactionConfig, contextWindow: nu
   return { pi, start: Math.min(asked, Math.floor(pi * 0.8)), swap: pi - config.swapMarginTokens };
 }
 
-export type JobState = "queued" | "summarizing" | "prefilling" | "pushing" | "ready" | "swapped" | "verified" | "failed" | "discarded";
+export type JobState = "queued" | "summarizing" | "prefilling" | "pushing" | "ready" | "swapped" | "verified" | "failed" | "discarded" | "skipped";
 
 const TRANSITIONS: Record<JobState, JobState[]> = {
-  queued: ["summarizing", "failed", "discarded"],
+  queued: ["summarizing", "failed", "discarded", "skipped"],
   summarizing: ["prefilling", "failed", "discarded"],
   prefilling: ["pushing", "failed", "discarded"],
   pushing: ["ready", "failed", "discarded"],
@@ -168,9 +168,10 @@ const TRANSITIONS: Record<JobState, JobState[]> = {
   verified: [],
   failed: ["swapped", "discarded"], // swapped only with useSummaryWithoutState and a summary in hand
   discarded: [],
+  skipped: [], // never started: its kept messages hold something the compactor cannot prefill (skipReason)
 };
 
-export const TERMINAL: ReadonlySet<JobState> = new Set(["verified", "failed", "discarded"]);
+export const TERMINAL: ReadonlySet<JobState> = new Set(["verified", "failed", "discarded", "skipped"]);
 
 export interface Job {
   id: string;
@@ -196,6 +197,8 @@ export interface Job {
   prefillTokens?: number;
   timings: Record<string, number>;
   error?: string;
+  /** Why a skipped job never started, as a short code for the swap path ("image"). */
+  skipReason?: string;
 }
 
 export function newJob(init: Omit<Job, "state" | "history" | "timings" | "startedAt">, now = Date.now()): Job {
@@ -211,14 +214,15 @@ export function transition(job: Job, to: JobState, patch: Partial<Job> = {}, now
 }
 
 /** Whether to start a background compaction now. Not when one is already in flight or already spent on this epoch
- * (a failure is not retried until Pi compacts), and not past the swap point, where Pi is about to compact anyway. */
+ * (a failure is not retried until Pi compacts), and not past the swap point, where Pi is about to compact anyway.
+ * A skipped job may be followed by another on the same epoch: the caller only starts one once the cut has moved. */
 export function shouldStart(input: { job: Job | undefined; epoch: string; tokens: number | null | undefined; thresholds: Thresholds }): boolean {
   const { job, epoch, tokens, thresholds: t } = input;
   if (typeof tokens !== "number" || tokens < t.start || tokens >= t.swap) return false;
   if (!job) return true;
   // A swapped job is finished once its compaction is on the branch, whether or not a request ever verified it.
   if (!TERMINAL.has(job.state) && job.state !== "swapped") return false;
-  return job.epoch !== epoch || job.state === "discarded";
+  return job.epoch !== epoch || job.state === "discarded" || job.state === "skipped";
 }
 
 export type SwapDecision = { swap: true } | { swap: false; reason: string; quiet?: boolean };
@@ -239,6 +243,7 @@ export function swapDecision(input: {
   const { job, tokens, thresholds: t } = input;
   if (typeof tokens !== "number" || tokens < t.swap) return { swap: false, reason: "below-threshold", quiet: true };
   if (!job) return { swap: false, reason: "no-job", quiet: true };
+  if (job.state === "skipped") return { swap: false, reason: `not-ready (${job.skipReason ?? "skipped"})` };
   if (TERMINAL.has(job.state) && job.state !== "failed") return { swap: false, reason: `job-${job.state}`, quiet: true };
   const usable = job.state === "ready" || (input.config.useSummaryWithoutState && job.summary !== undefined && ["prefilling", "pushing", "failed"].includes(job.state));
   if (!usable) return { swap: false, reason: `not-ready (${job.state})` };
@@ -264,6 +269,19 @@ export function swapDecision(input: {
 export function cutAtLastUserTurn<T extends { role?: unknown }>(messages: readonly T[]): T[] | undefined {
   for (let i = messages.length - 1; i >= 1; i--) if (messages[i]?.role === "user") return messages.slice(0, i + 1);
   return undefined;
+}
+
+/**
+ * Whether a rendered request's messages carry an image. RustingStrata's `/v1/state/prefill` refuses any body with one
+ * ("image messages cannot be prefilled into a state"), so a job whose prefill would hold one is not worth summarising.
+ * Matches the OpenAI-style `image_url` parts pi-ai renders, and any other `*image*` part or `images` list.
+ */
+export function hasImage(messages: readonly unknown[]): boolean {
+  return messages.some((message) => {
+    const m = message as { content?: unknown; images?: unknown } | null;
+    if (Array.isArray(m?.images) && m.images.length) return true;
+    return Array.isArray(m?.content) && m.content.some((part) => typeof (part as { type?: unknown })?.type === "string" && /image/i.test((part as { type: string }).type));
+  });
 }
 
 /** -1 when `actual` starts with `expected` message for message (as JSON); otherwise the first index that differs. */
@@ -333,6 +351,7 @@ function pidAlive(pid: number): boolean {
 
 /** One log line's worth of a job: state, then the numbers that matter at that state. */
 export function describeJob(job: Job): string {
+  if (job.state === "skipped") return `job ${job.id} skipped: ${job.error ?? job.skipReason}; Pi compacts as usual`;
   const parts: string[] = [`job ${job.id} ${job.state}`];
   if (job.state !== "queued") parts.push(`t+${((job.history.at(-1)!.at - job.startedAt) / 1000).toFixed(1)}s`);
   if (job.state === "queued") parts.push(`at ${job.tokensAtStart} tokens, keeping from entry ${job.firstKeptEntryId}`);

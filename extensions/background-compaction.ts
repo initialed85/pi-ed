@@ -41,6 +41,7 @@ import {
   cutAtLastUserTurn,
   describeJob,
   firstDifference,
+  hasImage,
   loadConfig,
   newJob,
   prefillBody,
@@ -289,10 +290,37 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       }
     };
 
-    const run = async (target: Job, v: View, snapshot: { prep: AnyRecord; system: unknown; live: AnyRecord; branch: AnyRecord[] }): Promise<void> => {
+    type Snapshot = { prep: AnyRecord; system: unknown; live: AnyRecord; branch: AnyRecord[] };
+    type Compaction = { summary: string; firstKeptEntryId: string; tokensBefore: unknown; details: unknown };
+
+    /** The messages a job prefills for `compaction`: the context Pi will build once it is appended (Pi's own
+     * projection), rendered by the session's provider and cut at its last user turn. The pre-check before the summary
+     * and the prefill after it both come through here, so the check sees exactly what would be sent. */
+    const prefillMessages = async (target: Job, v: View, snapshot: Snapshot, compaction: Compaction) => {
+      const preview = {
+        type: "compaction",
+        id: `background-compaction-${target.id}`,
+        parentId: snapshot.branch.at(-1)?.id ?? null,
+        timestamp: new Date().toISOString(),
+        ...compaction,
+        fromHook: true,
+      };
+      const projection = buildSessionProjection([...snapshot.branch, preview] as never, preview.id);
+      const rendered = await render(v, [snapshot.system, ...convertToLlm(projection.messages)]);
+      const messages = cutAtLastUserTurn(rendered.messages as AnyRecord[]);
+      if (!messages) throw new Error("the compacted context has no user turn to end on");
+      return { rendered, messages };
+    };
+
+    const run = async (target: Job, v: View, snapshot: Snapshot): Promise<void> => {
       controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeoutMs)]);
       try {
+        // The summary only replaces what is cut; the kept messages are already known, so check them before spending
+        // minutes of the compactor on a summary for a prefill RustingStrata would refuse.
+        const kept = await prefillMessages(target, v, snapshot, { summary: "(summary pending)", firstKeptEntryId: String(snapshot.prep.firstKeptEntryId), tokensBefore: snapshot.prep.tokensBefore, details: undefined });
+        if (hasImage(kept.messages)) return void move(target, "skipped", { skipReason: "image", error: "an image in the kept messages (RustingStrata can't prefill images into a state)" });
+
         slot = await waitForSlot(signal);
         let at = Date.now();
         if (!move(target, "summarizing")) return;
@@ -301,22 +329,12 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         const result = await runCompact(snapshot.prep as never, compactor as never, config.compactorKey, undefined, undefined, signal, config.summaryThinking as never);
         target.timings.summary = Date.now() - at;
 
-        // The context Pi will build once this compaction is appended, by Pi's own projection.
-        const preview = {
-          type: "compaction",
-          id: `background-compaction-${target.id}`,
-          parentId: snapshot.branch.at(-1)?.id ?? null,
-          timestamp: new Date().toISOString(),
+        const { rendered, messages } = await prefillMessages(target, v, snapshot, {
           summary: result.summary,
           firstKeptEntryId: result.firstKeptEntryId,
           tokensBefore: result.tokensBefore,
           details: result.details,
-          fromHook: true,
-        };
-        const projection = buildSessionProjection([...snapshot.branch, preview] as never, preview.id);
-        const rendered = await render(v, [snapshot.system, ...convertToLlm(projection.messages)]);
-        const messages = cutAtLastUserTurn(rendered.messages as AnyRecord[]);
-        if (!messages) throw new Error("the compacted context has no user turn to end on");
+        });
         const drift = renderFieldsDiffer(rendered, snapshot.live);
         if (drift.length) log(`job ${target.id}: the rendered request differs from the live one in ${drift.join(", ")}; prefilling with the live values`);
         if (firstDifference([snapshot.live.messages?.[0]], messages) !== -1) log(`job ${target.id}: the rendered system message differs from the live one; the swap will be checked`);
@@ -356,6 +374,11 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       }
       const prep = prepare(v.branch, v.settings);
       if (!prep) return note(`nothing to compact at ${v.tokens} tokens`);
+      // A cut whose kept messages held an image still holds it while the branch only grows: wait for the cut to move.
+      const sameCut = job?.state === "skipped" && job.epoch === v.epoch && job.firstKeptEntryId === String(prep.firstKeptEntryId);
+      if (job && sameCut && job.pathIds.every((id, i) => String(v.branch[i]?.id) === id)) {
+        return note(`not starting: the cut from entry ${job.firstKeptEntryId} still keeps an image (job ${job.id} skipped); Pi compacts as usual`);
+      }
       const target = newJob({
         id: String(++jobCount),
         epoch: v.epoch,

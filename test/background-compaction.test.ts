@@ -21,6 +21,7 @@ import {
   cutAtLastUserTurn,
   defaultConfig,
   firstDifference,
+  hasImage,
   loadConfig,
   newJob,
   prefillBody,
@@ -99,6 +100,21 @@ describe("state machine and policy", () => {
     expect(shouldStart({ job: job({ state: "failed" }), epoch: "root", tokens: 7000, thresholds: t })).toBe(false); // not retried
     expect(shouldStart({ job: job({ state: "failed" }), epoch: "c9", tokens: 7000, thresholds: t })).toBe(true); // Pi compacted since
     expect(shouldStart({ job: job({ state: "swapped" }), epoch: "c9", tokens: 7000, thresholds: t })).toBe(true);
+    // A skipped job may be followed on the same epoch; the extension waits for the cut to move.
+    expect(shouldStart({ job: job({ state: "skipped" }), epoch: "root", tokens: 7000, thresholds: t })).toBe(true);
+  });
+
+  it("reports a skipped job as not ready, with its reason", () => {
+    const base = { config: { useSummaryWithoutState: true }, branchIds: ["a", "b", "c"], epoch: "root", model: "strata/q", thinkingLevel: "high", tokens: 9100, thresholds: t };
+    const skipped = transition(job(), "skipped", { skipReason: "image", error: "an image in the kept messages" });
+    expect(swapDecision({ ...base, job: skipped })).toEqual({ swap: false, reason: "not-ready (image)" });
+  });
+
+  it("finds images in rendered messages", () => {
+    expect(hasImage([{ role: "user", content: "text" }, { role: "user", content: [{ type: "text", text: "x" }] }])).toBe(false);
+    expect(hasImage([{ role: "user", content: [{ type: "text", text: "x" }, { type: "image_url", image_url: { url: "data:" } }] }])).toBe(true);
+    expect(hasImage([{ role: "user", content: [{ type: "image", data: "", mimeType: "image/png" }] }])).toBe(true);
+    expect(hasImage([{ role: "user", content: "x", images: ["b64"] }])).toBe(true);
   });
 
   it("swaps only a ready job on the same branch, epoch, model and thinking level", () => {
@@ -150,7 +166,7 @@ const MODEL = {
   provider: "strata",
   baseUrl: "http://main/v1",
   reasoning: true,
-  input: ["text"],
+  input: ["text", "image"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   contextWindow: 20000,
   maxTokens: 4096,
@@ -177,6 +193,13 @@ function exchange(parent: string | null, n: number, words: number): Array<Record
     result.id,
   );
   return [user, call, result, answer];
+}
+
+/** A screenshot from a tool, on the tool result of exchange `n` (entries are user, call, result, answer). */
+function withImage(branch: Array<Record<string, any>>, n: number): Array<Record<string, any>> {
+  return branch.map((e, i) =>
+    i === (n - 1) * 4 + 2 ? { ...e, message: { ...e.message, content: [...e.message.content, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }] } } : e,
+  );
 }
 
 /** What the session's provider sends for this branch: the system message, then Pi's projection, rendered. */
@@ -215,6 +238,7 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {})
 
   const prefills: Array<Record<string, any>> = [];
   const pushes: Array<Record<string, any>> = [];
+  const compacts: unknown[] = [];
   const parked = { id: "st1", tokens: 4321 };
   let releasePush: () => void = () => {};
   const pushGate = new Promise<void>((resolve) => (releasePush = resolve));
@@ -222,7 +246,7 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {})
   createBackgroundCompaction({
     config: cfg,
     prepareCompaction: await loadRealPrepare(),
-    compact: (async (prep: any) => ({ summary: "## Goal\nKeep going.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] } })) as never,
+    compact: (async (prep: any) => (compacts.push(prep), { summary: "## Goal\nKeep going.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] } })) as never,
     postJson: async (url, _key, body) => {
       if (url.endsWith("/v1/state/prefill")) {
         prefills.push(body as Record<string, any>);
@@ -282,7 +306,7 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {})
   const extend = (n: number, words: number) => {
     branch = [...branch, ...exchange(branch.at(-1)?.id ?? null, n, words)];
   };
-  return { fire, request, turnEnd, waitForLog, logLines, extend, prefills, pushes, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
+  return { fire, request, turnEnd, waitForLog, logLines, extend, prefills, pushes, compacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
 }
 
 describe("background compaction, end to end against Pi's own projection and provider", () => {
@@ -352,5 +376,44 @@ describe("background compaction, end to end against Pi's own projection and prov
     f.extend(70, 150);
     expect(await f.turnEnd(11500)).toBeUndefined();
     await f.waitForLog(/branch-changed/);
+  });
+
+  it("skips a job whose kept messages hold an image, without summarising, until the cut moves", async () => {
+    const f = await setUpFixture();
+    for (let n = 1; n <= 5; n++) f.extend(n, 150);
+    f.extend(6, 10); // short enough to be kept whole
+    f.setBranch(withImage(f.getBranch(), 6));
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 skipped: an image in the kept messages \(RustingStrata can't prefill images into a state\); Pi compacts as usual/);
+    expect(f.compacts).toHaveLength(0);
+    expect(f.prefills).toHaveLength(0);
+
+    // Same cut next turn: no new job.
+    await f.turnEnd(7100);
+    await f.waitForLog(/not starting: the cut from entry \S+ still keeps an image \(job 1 skipped\)/);
+    expect(f.logLines().some((line) => /job 2 /.test(line))).toBe(false);
+
+    // At the swap line the reason is the image, not a failure.
+    expect(await f.turnEnd(11500)).toBeUndefined();
+    await f.waitForLog(/not swapping at 11500 tokens: not-ready \(image\); Pi compacts as usual/);
+
+    // Enough new turns move the cut past the image: a new job runs.
+    for (let n = 7; n <= 10; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7200);
+    await f.waitForLog(/job 2 pushing/);
+    expect(f.compacts).toHaveLength(1);
+  });
+
+  it("proceeds when the only image is in the part being summarised", async () => {
+    const f = await setUpFixture();
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    f.setBranch(withImage(f.getBranch(), 1));
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 pushing/);
+    expect(f.compacts).toHaveLength(1);
+    expect(hasImage(f.prefills[0]!.messages)).toBe(false);
   });
 });
