@@ -69,6 +69,10 @@ export interface BackgroundCompactionConfig {
   pushLeadTokens: number;
   /** One line per state change, for `tail -f`. */
   logFile: string;
+  /** Where each job's `bc_job` event goes besides `logFile`: the container log in a pod. Pi's own stdout and stderr are
+   * the TUI's terminal (a tmux pane in a slopyphus pod), so the default is the stdout of the container's PID 1, which
+   * outside a container cannot be opened and is skipped. "" turns it off. */
+  eventSink: string;
 }
 
 export const ENABLE_ENV = "PI_ED_BACKGROUND_COMPACTION";
@@ -99,6 +103,7 @@ export function defaultConfig(env: NodeJS.ProcessEnv = process.env): BackgroundC
     topUpMinTokens: 2048,
     pushLeadTokens: 8192,
     logFile: join(agentDir(env), "background-compaction.log"),
+    eventSink: "/proc/1/fd/1",
   };
 }
 
@@ -233,6 +238,14 @@ export interface Job {
   error?: string;
   /** Why a skipped job never started, as a short code for the swap path ("image"). */
   skipReason?: string;
+  /** The session the job was started for. */
+  sessionId?: string;
+  /** Why a failed or discarded job ended, as a short code for its `bc_job` event (`failureReason`, "pi_compacted_first"). */
+  reason?: string;
+  /** Why the warm summary was not used, as a short code ("export_failed", "compactor_busy", ...). */
+  warmFallback?: string;
+  /** The last reason the swap was refused at the swap line, as a code (`swapBlockerCode`). */
+  swapBlocker?: string;
 }
 
 export function newJob(init: Omit<Job, "state" | "history" | "timings" | "startedAt">, now = Date.now()): Job {
@@ -539,5 +552,93 @@ export function warmSummaryBody(livePayload: Record<string, unknown>, liveMessag
     tool_choice: "none",
     max_tokens: options.maxTokens,
     ...(options.thinkingBudget > 0 ? { thinking_budget: options.thinkingBudget } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The structured outcome of a job: one JSON line per job, for VictoriaLogs (LogsQL over `event:bc_job`).
+//
+// Counts, timings and short codes only. Never a message, a summary or an error text: an error can carry a server's
+// reply, and the sessions are private transcripts.
+
+export const JOB_EVENT = "bc_job";
+
+export type JobResult = "swapped" | "discarded" | "failed" | "skipped";
+
+/** The first request after a swap, as `message_end` saw it. */
+export interface SwapOutcome {
+  /** The session's context tokens when the compaction was appended. */
+  tokensAtSwap?: number;
+  /** From the swap to the end of the first reply, and from that reply's request to its first streamed token and end. */
+  swapToReplyMs?: number;
+  ttftMs?: number;
+  replyMs?: number;
+  promptTokens?: number;
+  cachedTokens?: number;
+}
+
+/** A failed job's reason, from the state it failed in. */
+export function failureReason(state: JobState, timedOut: boolean): string {
+  if (timedOut) return "timeout";
+  return { queued: "precheck_failed", summarizing: "summary_failed", prefilling: "prefill_failed", pushing: "push_failed" }[state as string] ?? `${state}_failed`;
+}
+
+/** `swapDecision`'s reason as a code: "not-ready (pushing)" -> "not_ready_pushing", "still-too-big (~12000 ...)" -> "still_too_big". */
+export function swapBlockerCode(reason: string): string {
+  const match = /^([a-z-]+)(?: \(([a-z]+)\))?/.exec(reason);
+  return (match ? [match[1], match[2]].filter(Boolean).join("_") : "unknown").replace(/-/g, "_");
+}
+
+const WARM_BLOCKER_CODES: Record<string, string> = {
+  "no live request": "no_live_request",
+  "the live request ends on an assistant turn": "ends_on_assistant",
+  "an image in the live history": "image",
+};
+/** `warmBlocker`'s reason as a code. */
+export const warmBlockerCode = (blocker: string): string => WARM_BLOCKER_CODES[blocker] ?? "blocked";
+
+const snake = (name: string): string => name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+
+/** The `bc_job` event for a job that just reached an outcome. Undefined fields are left out of the line. */
+export function jobEvent(
+  job: Job,
+  outcome: { result: JobResult; reason: string; host: string; compactorModel?: string; piReason?: string; swap?: SwapOutcome },
+  now = Date.now(),
+): Record<string, string | number | undefined> {
+  const swap = outcome.swap ?? {};
+  const prompt = swap.promptTokens;
+  const cached = swap.cachedTokens;
+  const ended = ["failed", "discarded"].includes(outcome.result) ? job.history.at(-2)?.state : undefined;
+  return {
+    ts: new Date(now).toISOString(),
+    msg: JOB_EVENT,
+    event: JOB_EVENT,
+    session: job.sessionId,
+    job: Number(job.id),
+    host: outcome.host,
+    model: job.model,
+    compactor_model: outcome.compactorModel,
+    thinking: job.thinkingLevel,
+    result: outcome.result,
+    reason: outcome.reason,
+    ended_in: ended,
+    pi_reason: outcome.piReason,
+    swap_blocker: job.swapBlocker,
+    path: job.summaryPath,
+    warm_fallback: job.warmFallback,
+    tokens_at_start: job.tokensAtStart,
+    prefill_tokens: job.prefillTokens,
+    unprefilled_tokens: job.unprefilledTokens,
+    top_ups: job.topUps ?? 0,
+    ...Object.fromEntries(Object.entries(job.timings).map(([name, ms]) => [`${snake(name)}_ms`, ms])),
+    total_ms: now - job.startedAt,
+    tokens_at_swap: swap.tokensAtSwap,
+    swap_to_reply_ms: swap.swapToReplyMs,
+    ttft_ms: swap.ttftMs,
+    reply_ms: swap.replyMs,
+    prompt_tokens: prompt,
+    cached_tokens: cached,
+    uncached_tokens: prompt !== undefined && cached !== undefined ? prompt - cached : undefined,
+    cached_ratio: prompt && cached !== undefined ? Math.round((cached / prompt) * 1000) / 1000 : undefined,
   };
 }

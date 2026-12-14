@@ -17,8 +17,13 @@ import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { createFakePi } from "./harness.ts";
 import { createBackgroundCompaction } from "../extensions/background-compaction.ts";
 import {
+  JOB_EVENT,
   acquireSlot,
   cutAtLastUserTurn,
+  failureReason,
+  jobEvent,
+  swapBlockerCode,
+  warmBlockerCode,
   defaultConfig,
   describeDifference,
   firstDifference,
@@ -269,7 +274,7 @@ async function setUpFixture(
   mkdirSync(path.join(home, ".pi"), { recursive: true });
   // Pi compacts at 20000 - 8000 = 12000 tokens and keeps ~1500 recent ones.
   writeFileSync(path.join(home, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 8000, keepRecentTokens: 1500 } }));
-  const cfg = config({ startTokens: 6000, swapMarginTokens: 1000, logFile: path.join(home, "bgc.log"), ...overrides });
+  const cfg = config({ startTokens: 6000, swapMarginTokens: 1000, logFile: path.join(home, "bgc.log"), eventSink: path.join(home, "container.log"), ...overrides });
 
   const fakeSummary = (prep: any) => ({ summary: "## Goal\nKeep going.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] } });
   const prefills: Array<Record<string, any>> = [];
@@ -345,6 +350,22 @@ async function setUpFixture(
     }
     throw new Error(`no log line matching ${pattern}:\n${logLines().join("\n")}`);
   };
+  /** The `bc_job` events, as the container log got them. */
+  const events = (): Array<Record<string, any>> => {
+    try {
+      return readFileSync(cfg.eventSink, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    } catch {
+      return [];
+    }
+  };
+  const waitForEvent = async (): Promise<Record<string, any>> => {
+    const until = Date.now() + 5000;
+    while (Date.now() < until) {
+      if (events().length) return events()[0]!;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`no bc_job event:\n${logLines().join("\n")}`);
+  };
   const extend = (n: number, words: number) => {
     branch = [...branch, ...exchange(branch.at(-1)?.id ?? null, n, words)];
   };
@@ -352,7 +373,7 @@ async function setUpFixture(
   const extendToToolResult = (n: number, words: number) => {
     branch = [...branch, ...exchange(branch.at(-1)?.id ?? null, n, words).slice(0, 3)];
   };
-  return { fire, request, turnEnd, waitForLog, logLines, extend, extendToToolResult, prefills, pushes, compacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
+  return { fire, request, turnEnd, waitForLog, logLines, events, waitForEvent, extend, extendToToolResult, prefills, pushes, compacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
 }
 
 describe("background compaction, end to end against Pi's own projection and provider", () => {
@@ -789,5 +810,185 @@ describe("top-up, end to end", () => {
     const result = await f.turnEnd(11500);
     await f.waitForLog(/job 1: at the swap line while still parked on the compactor; pushing now/);
     expect(result?.entries?.at(-1)).toMatchObject({ type: "compaction" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The `bc_job` event: one JSON line per job outcome, counts and timings only.
+
+describe("bc_job events", () => {
+  it("puts counts, timings and codes in the event, and never a message, the summary or an error text", () => {
+    const job = newJob({ id: "3", sessionId: "sess-1", epoch: "root", pathIds: [], firstKeptEntryId: "e1", tokensAtStart: 7000, model: "strata/q", thinkingLevel: "high" }, 1000);
+    transition(job, "summarizing", {}, 1100);
+    transition(job, "prefilling", { summary: "SECRET SUMMARY", messages: [{ role: "user", content: "SECRET MESSAGE" }], summaryPath: "warm", unprefilledTokens: 12 }, 2000);
+    transition(job, "parked", { stateId: "st1", prefillTokens: 4321, topUps: 2 }, 3000);
+    transition(job, "pushing", {}, 3100);
+    transition(job, "ready", {}, 3200);
+    transition(job, "swapped", {}, 3300);
+    Object.assign(job.timings, { warmSummary: 900, summary: 950, prefill: 400, topUp: 120, push: 80 });
+    const event = jobEvent(job, { result: "swapped", reason: "verified", host: "box", compactorModel: "q-mac", swap: { tokensAtSwap: 11500, swapToReplyMs: 2500, ttftMs: 300, replyMs: 2000, promptTokens: 5000, cachedTokens: 4000 } }, 5000);
+    expect(event).toEqual({
+      ts: new Date(5000).toISOString(),
+      msg: JOB_EVENT,
+      event: JOB_EVENT,
+      session: "sess-1",
+      job: 3,
+      host: "box",
+      model: "strata/q",
+      compactor_model: "q-mac",
+      thinking: "high",
+      result: "swapped",
+      reason: "verified",
+      ended_in: undefined,
+      pi_reason: undefined,
+      swap_blocker: undefined,
+      path: "warm",
+      warm_fallback: undefined,
+      tokens_at_start: 7000,
+      prefill_tokens: 4321,
+      unprefilled_tokens: 12,
+      top_ups: 2,
+      warm_summary_ms: 900,
+      summary_ms: 950,
+      prefill_ms: 400,
+      top_up_ms: 120,
+      push_ms: 80,
+      total_ms: 4000,
+      tokens_at_swap: 11500,
+      swap_to_reply_ms: 2500,
+      ttft_ms: 300,
+      reply_ms: 2000,
+      prompt_tokens: 5000,
+      cached_tokens: 4000,
+      uncached_tokens: 1000,
+      cached_ratio: 0.8,
+    });
+    const failed = newJob({ id: "4", epoch: "root", pathIds: [], firstKeptEntryId: "e1", tokensAtStart: 7000, model: "m", thinkingLevel: "off" });
+    transition(failed, "summarizing");
+    transition(failed, "failed", { error: "HTTP 500 SECRET REPLY", reason: "summary_failed" });
+    const line = JSON.stringify(jobEvent(failed, { result: "failed", reason: failed.reason!, host: "box" }));
+    expect(JSON.parse(line)).toMatchObject({ result: "failed", reason: "summary_failed", ended_in: "summarizing", top_ups: 0 });
+    expect(line + JSON.stringify(event)).not.toMatch(/SECRET/);
+  });
+
+  it("codes failures by the state they happened in, and the swap and warm blockers", () => {
+    expect(failureReason("summarizing", false)).toBe("summary_failed");
+    expect(failureReason("prefilling", false)).toBe("prefill_failed");
+    expect(failureReason("pushing", false)).toBe("push_failed");
+    expect(failureReason("queued", false)).toBe("precheck_failed");
+    expect(failureReason("pushing", true)).toBe("timeout");
+    expect(swapBlockerCode("not-ready (pushing)")).toBe("not_ready_pushing");
+    expect(swapBlockerCode("still-too-big (~12000 tokens after the swap)")).toBe("still_too_big");
+    expect(swapBlockerCode("model-changed (a/b -> c/d)")).toBe("model_changed");
+    expect(swapBlockerCode("branch-changed")).toBe("branch_changed");
+    expect(warmBlockerCode(warmBlocker([{ role: "user", content: "x" }, { role: "assistant", content: "y" }])!)).toBe("ends_on_assistant");
+    expect(warmBlockerCode(warmBlocker([])!)).toBe("no_live_request");
+  });
+
+  /** Six exchanges, a job built and pushed, then the swap appended and Pi's next request: the first reply is next. */
+  async function swapped(f: Awaited<ReturnType<typeof setUpFixture>>, system?: Record<string, unknown>) {
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    f.extend(7, 150);
+    await f.request();
+    const draft = (await f.turnEnd(11500))?.entries?.at(-1);
+    const branch = f.getBranch();
+    f.setBranch([...branch, { ...draft, id: "c1", parentId: branch.at(-1)!.id, timestamp: new Date().toISOString(), tokensBefore: 11500 }]);
+    f.extend(8, 10);
+    if (system) await f.fire("before_provider_request", { payload: await renderBranch(f.getBranch(), system) });
+    else await f.request();
+  }
+
+  it("reports a verified swap with the first reply's timings and cache counts, to the log file and the container log", async () => {
+    const f = await setUpFixture();
+    await swapped(f);
+    await f.fire("message_update", { message: { role: "assistant" } });
+    await f.fire("message_end", { message: { role: "assistant", usage: { input: 300, cacheRead: 4321, cacheWrite: 0 } } });
+    const event = await f.waitForEvent();
+    expect(event).toMatchObject({
+      event: "bc_job",
+      session: "sess-1234",
+      job: 1,
+      model: "strata/Qwen4-35B-A3B-UD-Q3_K_XL",
+      result: "swapped",
+      reason: "verified",
+      path: "cold",
+      warm_fallback: "ends_on_assistant",
+      tokens_at_swap: 11500,
+      prefill_tokens: 4321,
+      prompt_tokens: 4621,
+      cached_tokens: 4321,
+      uncached_tokens: 300,
+    });
+    for (const field of ["summary_ms", "prefill_ms", "push_ms", "swap_to_reply_ms", "ttft_ms", "reply_ms", "total_ms"]) expect(event[field], field).toBeTypeOf("number");
+    expect(f.events()).toHaveLength(1);
+    expect(f.logLines().filter((line) => line.includes('"event":"bc_job"')).map((line) => JSON.parse(line))).toEqual([event]);
+  });
+
+  it("reports a mismatch after the swap", async () => {
+    const f = await setUpFixture({}, "forced prompt v1");
+    await swapped(f, { ...SYSTEM, content: "forced prompt v2" });
+    await f.fire("message_end", { message: { role: "assistant", usage: { input: 5000, cacheRead: 0, cacheWrite: 0 } } });
+    expect(await f.waitForEvent()).toMatchObject({ result: "swapped", reason: "mismatch", cached_tokens: 0, uncached_tokens: 5000, cached_ratio: 0 });
+  });
+
+  it("reports a swap whose first reply never came when the session ends", async () => {
+    const f = await setUpFixture();
+    await swapped(f);
+    await f.fire("session_shutdown", {});
+    expect(await f.waitForEvent()).toMatchObject({ result: "swapped", reason: "unverified", tokens_at_swap: 11500 });
+  });
+
+  it("reports a job Pi compacted before, with what held the swap back", async () => {
+    const f = await setUpFixture();
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 pushing/);
+    f.extend(7, 150);
+    await f.turnEnd(11500);
+    await f.fire("session_compact", { reason: "threshold", compactionEntry: { id: "pi1" } });
+    expect(await f.waitForEvent()).toMatchObject({ result: "discarded", reason: "pi_compacted_first", pi_reason: "threshold", swap_blocker: "not_ready_pushing", ended_in: "pushing" });
+  });
+
+  it("reports a skipped job", async () => {
+    const f = await setUpFixture();
+    for (let n = 1; n <= 5; n++) f.extend(n, 150);
+    f.extend(6, 10);
+    f.setBranch(withImage(f.getBranch(), 6));
+    await f.request();
+    await f.turnEnd(7000);
+    expect(await f.waitForEvent()).toMatchObject({ result: "skipped", reason: "image", job: 1 });
+  });
+
+  it("reports a failed prefill on the compactor, without the error text", async () => {
+    const f = await setUpFixture({}, undefined, {
+      server: (url) => {
+        if (url === `${COMPACTOR}/v1/state/prefill`) throw new Error("HTTP 500 SECRET REPLY");
+        return undefined;
+      },
+    });
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    const event = await f.waitForEvent();
+    expect(event).toMatchObject({ result: "failed", reason: "prefill_failed", ended_in: "prefilling", path: "cold" });
+    expect(JSON.stringify(event)).not.toMatch(/SECRET/);
+  });
+
+  it("reports a failed push", async () => {
+    const f = await setUpFixture({}, undefined, {
+      server: (url) => {
+        if (url.endsWith("/v1/state/st1/push")) throw new Error("connection reset");
+        return undefined;
+      },
+    });
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    expect(await f.waitForEvent()).toMatchObject({ result: "failed", reason: "push_failed", ended_in: "pushing" });
   });
 });

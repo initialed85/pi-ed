@@ -33,12 +33,14 @@
  *    should show the prefilled tokens as cached.
  *
  * Nothing waits on the compactor: every step runs off the event handlers, and a job that is not ready in time is
- * simply not used. One line per state change goes to `~/.pi/agent/background-compaction.log` (and to the UI).
+ * simply not used. One line per state change goes to `~/.pi/agent/background-compaction.log` (and to the UI), and one
+ * JSON line per job outcome (`"event":"bc_job"`, counts and timings only: `jobEvent`) to the log and to `eventSink`.
  */
 import { buildSessionProjection, compact, convertToLlm, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -54,12 +56,15 @@ import {
   summaryPromptText,
   topUpDue,
   warmBlocker,
+  warmBlockerCode,
   warmInstruction,
   warmSummaryBody,
   describeDifference,
   describeJob,
+  failureReason,
   firstDifference,
   hasImage,
+  jobEvent,
   loadConfig,
   newJob,
   prefillBody,
@@ -68,13 +73,16 @@ import {
   resolveCompactionSettings,
   servesModel,
   shouldStart,
+  swapBlockerCode,
   swapDecision,
   thresholds,
   transition,
   withLiveSystemMessage,
   type BackgroundCompactionConfig,
   type Job,
+  type JobResult,
   type JobState,
+  type SwapOutcome,
   type Thresholds,
 } from "../lib/background-compaction.ts";
 
@@ -210,8 +218,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
     let lastLive: AnyRecord | undefined;
     let lastNote: string | undefined;
     let compactorModelId: string | undefined;
-    /** What the first request after a swap is checked against. */
-    let pendingCheck: { fields: AnyRecord; prefixChecked: boolean } | undefined;
+    /** What the first request after a swap is checked against, and when its steps happened (for the `bc_job` event). */
+    let pendingCheck:
+      | { fields: AnyRecord; prefixChecked: boolean; matched?: boolean; swappedAt: number; tokensAtSwap?: number; requestAt?: number; firstTokenAt?: number }
+      | undefined;
     let shuttingDown = false;
     /** The session's context tokens and thresholds at the last boundary, for a job that finishes between two. */
     let latest: { tokens: number | null | undefined; thresholds: Thresholds } | undefined;
@@ -241,6 +251,23 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         // No UI (print/json mode).
       }
     };
+    /** The job's `bc_job` event: one JSON line to the log file and to `eventSink` (the container log in a pod). */
+    const emit = (target: Job, result: JobResult, reason: string, extra: { piReason?: string; swap?: SwapOutcome } = {}): void => {
+      const line = `${JSON.stringify(jobEvent(target, { result, reason, host: hostname(), compactorModel: compactorModelId, ...extra }))}\n`;
+      for (const file of [config.logFile, config.eventSink]) {
+        if (!file) continue;
+        try {
+          appendFileSync(file, line);
+        } catch {
+          // No container log here (not in a container, or not ours to write): the log file has it.
+        }
+      }
+    };
+    /** A swapped job whose first reply never came (the session ended, or the next job started first). */
+    const emitUnverified = (target: Job | undefined): void => {
+      if (target?.state !== "swapped") return;
+      emit(target, "swapped", "unverified", { swap: { tokensAtSwap: pendingCheck?.tokensAtSwap } });
+    };
     /** Logged once until it changes: a reason that holds for twenty turns is one fact, not twenty. */
     const note = (line: string): void => {
       if (line === lastNote) return;
@@ -248,7 +275,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       log(line);
     };
     /** False when the job was replaced or has already moved somewhere this cannot follow (a discard mid-flight). */
-    const move = (target: Job, to: JobState, patch: Partial<Job> = {}): boolean => {
+    const move = (target: Job, to: JobState, patch: Partial<Job> = {}, piReason?: string): boolean => {
       if (job !== target) return false;
       try {
         transition(target, to, patch);
@@ -256,6 +283,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         return false;
       }
       log(describeJob(target));
+      if (to === "failed" || to === "discarded" || to === "skipped") emit(target, to, target.reason ?? target.skipReason ?? to, { piReason });
       return true;
     };
 
@@ -356,9 +384,12 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
      */
     const exportLive = async (target: Job, live: AnyRecord): Promise<WarmExport | undefined> => {
       const messages = (live.messages ?? []) as AnyRecord[];
-      const skip = (why: string): undefined => void log(`job ${target.id}: warm summary not possible (${why}); writing it cold`);
+      const skip = (why: string, code: string): undefined => {
+        target.warmFallback = code;
+        log(`job ${target.id}: warm summary not possible (${why}); writing it cold`);
+      };
       const blocker = warmBlocker(messages);
-      if (blocker) return skip(blocker);
+      if (blocker) return skip(blocker, warmBlockerCode(blocker));
       const at = Date.now();
       try {
         const parked = await postJson(`${config.mainUrl}/v1/state/prefill`, config.mainKey, prefillBody(live, messages), AbortSignal.timeout(config.warmExportTimeoutMs));
@@ -366,10 +397,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         const tokens = Number(parked.tokens);
         const reused = Number(parked.reused ?? 0);
         log(`job ${target.id}: exported the session's state on the main server: ${tokens} tokens, ${reused} of them from its cache, in ${(target.timings.export / 1000).toFixed(1)}s`);
-        if (parked.trimmed) return skip(`the main server trimmed the export by ${parked.trimmed} tokens`);
+        if (parked.trimmed) return skip(`the main server trimmed the export by ${parked.trimmed} tokens`, "export_trimmed");
         return { stateId: String(parked.id), tokens, reused, messages };
       } catch (error) {
-        return skip(`exporting from the main server failed after ${((Date.now() - at) / 1000).toFixed(1)}s: ${error instanceof Error ? error.message : String(error)}`);
+        return skip(`exporting from the main server failed after ${((Date.now() - at) / 1000).toFixed(1)}s: ${error instanceof Error ? error.message : String(error)}`, "export_failed");
       }
     };
 
@@ -451,8 +482,8 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         if (!onMain.some((state) => state.id === target.stateId && state.tokens === target.prefillTokens)) throw new Error(`state ${target.stateId} is not parked on the main server after the push`);
         move(target, "ready");
       } catch (error) {
-        if (shuttingDown) return void move(target, "discarded", { error: "the session ended" });
-        move(target, "failed", { error: error instanceof Error ? error.message : String(error) });
+        if (shuttingDown) return void move(target, "discarded", { error: "the session ended", reason: "session_ended" });
+        move(target, "failed", { error: error instanceof Error ? error.message : String(error), reason: failureReason("pushing", signal.aborted && !controller?.signal.aborted) });
       }
     };
 
@@ -517,6 +548,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
             target.summaryPath = "warm";
           } catch (error) {
             if (signal.aborted) throw error;
+            target.warmFallback = "warm_summary_failed";
             log(`job ${target.id}: warm summary failed (${error instanceof Error ? error.message : String(error)}); writing it cold`);
           }
         }
@@ -562,9 +594,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         Object.assign(target, parkedPatch);
         await pushJob(target, signal);
       } catch (error) {
-        if (shuttingDown) return void move(target, "discarded", { error: "the session ended" });
-        const message = signal.aborted && !controller?.signal.aborted ? `timed out after ${config.timeoutMs / 1000}s` : error instanceof Error ? error.message : String(error);
-        move(target, "failed", { error: message });
+        if (shuttingDown) return void move(target, "discarded", { error: "the session ended", reason: "session_ended" });
+        const timedOut = signal.aborted && !controller?.signal.aborted;
+        const message = timedOut ? `timed out after ${config.timeoutMs / 1000}s` : error instanceof Error ? error.message : String(error);
+        move(target, "failed", { error: message, reason: failureReason(target.state, timedOut) });
       } finally {
         releaseSlot(slot);
         slot = undefined;
@@ -587,8 +620,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       if (job && sameCut && job.pathIds.every((id, i) => String(v.branch[i]?.id) === id)) {
         return note(`not starting: the cut from entry ${job.firstKeptEntryId} still keeps an image (job ${job.id} skipped); Pi compacts as usual`);
       }
+      emitUnverified(job);
       const target = newJob({
         id: String(++jobCount),
+        sessionId: v.sessionId,
         epoch: v.epoch,
         pathIds: v.branch.map((entry) => String(entry.id)),
         firstKeptEntryId: String(prep.firstKeptEntryId),
@@ -608,7 +643,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         const kept = await prefillMessages(target, v, snapshot, { summary: "(summary pending)", firstKeptEntryId: String(prep.firstKeptEntryId), tokensBefore: prep.tokensBefore, details: undefined });
         if (hasImage(kept.messages)) return void move(target, "skipped", { skipReason: "image", error: "an image in the kept messages (RustingStrata can't prefill images into a state)" });
       } catch (error) {
-        return void move(target, "failed", { error: error instanceof Error ? error.message : String(error) });
+        return void move(target, "failed", { error: error instanceof Error ? error.message : String(error), reason: failureReason("queued", false) });
       }
       // The warm summary needs the compactor now (its export holds this session's next request, so it must not then
       // wait minutes for another job to finish): only when a slot is free, else the cold summary queues as before.
@@ -619,6 +654,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         if (job !== target) return releaseSlot(held);
         void run(target, v, snapshot, { slot: held, exported });
       } else {
+        target.warmFallback = config.warmSummary ? "compactor_busy" : "disabled";
         if (config.warmSummary) log(`job ${target.id}: the compactor is busy with another job; writing the summary cold once it is free`);
         void run(target, v, snapshot);
       }
@@ -651,10 +687,11 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         const target = job;
         transition(target, "swapped");
         log(`${describeJob(target)}, at ${v.tokens} tokens (Pi compacts at ${v.thresholds.pi}): appending the pre-built compaction`);
-        pendingCheck = { fields: Object.fromEntries(RENDER_FIELDS.map((field) => [field, lastLive?.[field]])), prefixChecked: false };
+        pendingCheck = { fields: Object.fromEntries(RENDER_FIELDS.map((field) => [field, lastLive?.[field]])), prefixChecked: false, swappedAt: Date.now(), tokensAtSwap: v.tokens ?? undefined };
         const details = { ...(target.details as AnyRecord | undefined), backgroundCompaction: { job: target.id, stateId: target.stateId, prefillTokens: target.prefillTokens, tokensAtStart: target.tokensAtStart, summaryPath: target.summaryPath, topUps: target.topUps ?? 0, timings: target.timings } };
         return { entries: [...event.entries, { type: "compaction", summary: target.summary, firstKeptEntryId: target.firstKeptEntryId, details, usage: target.usage }] };
       }
+      if (!decision.swap && !decision.quiet && job) job.swapBlocker = swapBlockerCode(decision.reason);
       if (!decision.swap && !decision.quiet) note(`not swapping at ${v.tokens} tokens: ${decision.reason}; Pi compacts as usual`);
       if (job && job.epoch === v.epoch && job.model === v.modelKey && job.pathIds.every((id, i) => String(v.branch[i]?.id) === id)) {
         const due = topUpDue({ config, job, tokens: v.tokens, thresholds: v.thresholds });
@@ -684,8 +721,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       lastLive = payload;
       if (job?.state !== "swapped" || !pendingCheck || pendingCheck.prefixChecked || !job.messages) return;
       pendingCheck.prefixChecked = true;
+      pendingCheck.requestAt = Date.now();
       const at = firstDifference(job.messages, payload.messages);
       const fields = renderFieldsDiffer(payload, pendingCheck.fields);
+      pendingCheck.matched = at === -1 && !fields.length;
       if (at === -1 && !fields.length) log(`job ${job.id}: the first request after the swap starts with the ${job.messages.length} prefilled messages, byte for byte`);
       else {
         log(`job ${job.id}: MISMATCH after the swap: ${at === -1 ? "messages match" : `message ${at} differs`}${fields.length ? `, render fields differ: ${fields.join(", ")}` : ""}; expect a cache miss`);
@@ -695,25 +734,42 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       }
     }) as never);
 
+    pi.on("message_update", ((event: AnyRecord) => {
+      if (event.message?.role === "assistant" && pendingCheck?.requestAt !== undefined) pendingCheck.firstTokenAt ??= Date.now();
+    }) as never);
+
     pi.on("message_end", ((event: AnyRecord, ctx: AnyRecord) => {
       latestCtx = ctx;
       if (event.message?.role !== "assistant" || job?.state !== "swapped" || !pendingCheck?.prefixChecked) return;
       const usage = (event.message.usage ?? {}) as AnyRecord;
       const prompt = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+      const check = pendingCheck;
+      const now = Date.now();
       pendingCheck = undefined;
       move(job, "verified", {});
       log(`job ${job.id}: ${usage.cacheRead ?? 0} of ${prompt} prompt tokens came from cache; ${job.prefillTokens ?? "no"} tokens were prefilled on the compactor`);
+      emit(job, "swapped", check.matched ? "verified" : "mismatch", {
+        swap: {
+          tokensAtSwap: check.tokensAtSwap,
+          swapToReplyMs: now - check.swappedAt,
+          ttftMs: check.firstTokenAt !== undefined && check.requestAt !== undefined ? check.firstTokenAt - check.requestAt : undefined,
+          replyMs: check.requestAt !== undefined ? now - check.requestAt : undefined,
+          promptTokens: prompt,
+          cachedTokens: usage.cacheRead ?? 0,
+        },
+      });
     }) as never);
 
     pi.on("session_compact", ((event: AnyRecord) => {
       if (!job || TERMINAL.has(job.state) || job.state === "swapped") return;
       pushWanted = false;
       controller?.abort();
-      move(job, "discarded", { error: `Pi compacted first (${event.reason ?? "unknown"})` });
+      move(job, "discarded", { error: `Pi compacted first (${event.reason ?? "unknown"})`, reason: "pi_compacted_first" }, event.reason ?? "unknown");
     }) as never);
 
     pi.on("session_shutdown", (() => {
       shuttingDown = true;
+      emitUnverified(job);
       controller?.abort();
       releaseSlot(slot);
     }) as never);

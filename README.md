@@ -203,6 +203,15 @@ lock files under `~/.pi/agent/background-compaction/slots/`. One line per state 
 `~/.pi/agent/background-compaction.log` and the UI. RustingStrata has no route to delete a parked state; they are
 evicted LRU under `--cache-ram`.
 
+Each job also ends in one JSON line, `"event":"bc_job"`, in the log and in `eventSink`: the session, job number,
+`result` (`swapped`, `discarded`, `failed`, `skipped`) and a `reason` code (`verified`, `mismatch`, `unverified`,
+`pi_compacted_first`, `session_ended`, `image`, `timeout`, `summary_failed`, `prefill_failed`, `push_failed`,
+`precheck_failed`), the summary `path` (`warm`/`cold`) and `warm_fallback` code, the timings (`*_ms`), the prefilled,
+cached and uncached token counts of the first reply after the swap, the model and the host. Counts, timings and codes
+only: never a message, the summary or an error text. Pi's stdout and stderr are its terminal (a tmux pane in a
+slopyphus pod), so `eventSink` defaults to `/proc/1/fd/1`, the container log, where vlagent picks it up; outside a
+container it cannot be opened and is skipped (`"eventSink": ""` turns it off).
+
 ### `idle-compaction.ts` — the housekeeping runs while nobody is waiting for it
 
 The complaint this answers: a compaction sits in the middle of a run and takes about five minutes, so the session
