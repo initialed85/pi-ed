@@ -154,6 +154,23 @@ entry at the turn boundary, so the next request starts from the imported state i
 summary is written on the main box. A job that is not ready, or no longer matches the branch, epoch, model or
 thinking level, is ignored and Pi compacts as it always did. Nothing waits on the compactor.
 
+Two things cut the job's time and the main box's work at the swap (both on by default, both fall back to the plain
+path above on any failure):
+
+- **Warm summary** (`warmSummary`). Instead of re-serialising the dropped history as text and prefilling it cold on
+  the compactor, the job parks the session's own KV on the main box with `/v1/state/prefill` of the live request (a
+  cache hit on the session's slot: 26.6k tokens in 1.4 s on 2026-12-14), pushes it to the compactor, and asks for the
+  summary as one more user turn of the real conversation carrying Pi's own summarisation prompt, through Pi's
+  `compact()` (so the split-turn handling, file lists and entry are Pi's). The export runs before the session's next
+  request (the boundary waits for it, `warmExportTimeoutMs`), because that request would extend the state in place.
+  The summary decodes with the live request's reasoning effort, since that is in the prompt's first line;
+  `warmThinkingBudget` caps its thinking. It relies on the servers' `--preserve-thinking` (the default): a history
+  renders the same whatever follows it. Skipped while another job holds the compactor.
+- **Top-up** (`topUp`). The compacted state stays on the compactor and follows the session: every `topUpMinTokens` of
+  growth, the post-swap context as it now stands is prefilled there (only the delta), and it is pushed once,
+  `pushLeadTokens` before the swap line, so the main box only prefills the last turn or two after the swap. Pushing
+  every top-up would put a stale copy in the main box's `--cache-ram` each time, evicting other sessions' states.
+
 The swap is a `compaction` entry from `turn_end` / `agent_before_settle`, not a `session_before_compact` answer,
 because every handler of that event runs and the last wins (pi-vcc would overwrite it). The first request after a
 swap is checked against the prefill (`byte for byte` or `MISMATCH` in the log), and its `cacheRead` is logged next to
@@ -170,7 +187,9 @@ Off by default. Turn it on with `PI_ED_BACKGROUND_COMPACTION=1` or `~/.pi/agent/
   "modelBaseUrls": ["http://192.168.11.128:8088/v1", "https://rooter.dev.initialed85.cc/v1"],
   "startPercent": 70, "swapMarginTokens": 2048,
   "maxConcurrent": 1, "timeoutMs": 1200000,
-  "summaryThinking": "off", "useSummaryWithoutState": false
+  "summaryThinking": "off", "useSummaryWithoutState": false,
+  "warmSummary": true, "warmExportTimeoutMs": 30000, "warmThinkingBudget": 2048,
+  "topUp": true, "topUpMinTokens": 2048, "pushLeadTokens": 8192
 }
 ```
 

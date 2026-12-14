@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { buildSessionProjection, convertToLlm } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, compact as realCompact, convertToLlm } from "@earendil-works/pi-coding-agent";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { createFakePi } from "./harness.ts";
 import { createBackgroundCompaction } from "../extensions/background-compaction.ts";
@@ -33,6 +33,15 @@ import {
   thresholds,
   transition,
   withLiveSystemMessage,
+  WARM_HEADER,
+  messageSnippet,
+  pushLine,
+  splitSummaryPrompt,
+  summaryPromptText,
+  topUpDue,
+  warmBlocker,
+  warmInstruction,
+  warmSummaryBody,
   type BackgroundCompactionConfig,
   type Job,
 } from "../lib/background-compaction.ts";
@@ -248,7 +257,13 @@ async function loadRealPrepare() {
  * text onto the request after the context handlers, so `context_with_system` still sees the transcript's structured
  * system message while the provider sends the forced one.
  */
-async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {}, forcedSystem?: string) {
+/** `options.server`: answers a request before the default fakes do (return undefined to fall through); `options.realCompact`:
+ * Pi's own `compact()` (it then sends its summarisation requests through the stream function the warm path passes). */
+async function setUpFixture(
+  overrides: Partial<BackgroundCompactionConfig> = {},
+  forcedSystem?: string,
+  options: { server?: (url: string, body: any) => Promise<unknown> | unknown; realCompact?: boolean } = {},
+) {
   const home = tempDir();
   process.env.PI_CODING_AGENT_DIR = home;
   mkdirSync(path.join(home, ".pi"), { recursive: true });
@@ -256,6 +271,7 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {},
   writeFileSync(path.join(home, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 8000, keepRecentTokens: 1500 } }));
   const cfg = config({ startTokens: 6000, swapMarginTokens: 1000, logFile: path.join(home, "bgc.log"), ...overrides });
 
+  const fakeSummary = (prep: any) => ({ summary: "## Goal\nKeep going.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] } });
   const prefills: Array<Record<string, any>> = [];
   const pushes: Array<Record<string, any>> = [];
   const compacts: unknown[] = [];
@@ -266,8 +282,14 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {},
   createBackgroundCompaction({
     config: cfg,
     prepareCompaction: await loadRealPrepare(),
-    compact: (async (prep: any) => (compacts.push(prep), { summary: "## Goal\nKeep going.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] } })) as never,
+    compact: (options.realCompact
+      ? // Pi's own compact() when the warm path hands it a stream function; the cold path (no stream function) would
+        // reach a real server, so it gets the fake below.
+        (async (prep: any, ...rest: any[]) => (compacts.push(prep), rest[6] ? (realCompact as any)(prep, ...rest) : fakeSummary(prep)))
+      : async (prep: any) => (compacts.push(prep), fakeSummary(prep))) as never,
     postJson: async (url, _key, body) => {
+      const answer = await options.server?.(url, body);
+      if (answer !== undefined) return answer as Record<string, any>;
       if (url.endsWith("/v1/state/prefill")) {
         prefills.push(body as Record<string, any>);
         return parked;
@@ -326,7 +348,11 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {},
   const extend = (n: number, words: number) => {
     branch = [...branch, ...exchange(branch.at(-1)?.id ?? null, n, words)];
   };
-  return { fire, request, turnEnd, waitForLog, logLines, extend, prefills, pushes, compacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
+  /** Exchange `n` up to its tool result: the branch as it stands at the turn_end of a tool call, mid-loop. */
+  const extendToToolResult = (n: number, words: number) => {
+    branch = [...branch, ...exchange(branch.at(-1)?.id ?? null, n, words).slice(0, 3)];
+  };
+  return { fire, request, turnEnd, waitForLog, logLines, extend, extendToToolResult, prefills, pushes, compacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
 }
 
 describe("background compaction, end to end against Pi's own projection and provider", () => {
@@ -485,5 +511,283 @@ describe("background compaction, end to end against Pi's own projection and prov
     await f.waitForLog(/job 1 pushing/);
     expect(f.compacts).toHaveLength(1);
     expect(hasImage(f.prefills[0]!.messages)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The warm summary and the top-up.
+
+const MAIN = "http://192.168.11.128:8088";
+const COMPACTOR = "http://192.168.137.111:8088";
+
+describe("warm summary and top-up helpers", () => {
+  it("knows Pi's two summarisation prompt shapes, taken from Pi's own compact()", async () => {
+    // Pi's real compact(), with a stream function that records what it was asked and answers like a model.
+    const prompts: string[] = [];
+    const streamFn = async (_model: unknown, context: any) => ({
+      result: async () => {
+        prompts.push(summaryPromptText(context));
+        return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      },
+    });
+    const user = (text: string) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+    const prep = { firstKeptEntryId: "k", messagesToSummarize: [user("history")], turnPrefixMessages: [user("turn start")], isSplitTurn: true, tokensBefore: 10, previousSummary: "## Goal\nold", fileOps: { read: new Set(), written: new Set(), edited: new Set() }, settings: {} };
+    const result = await realCompact(prep as never, MODEL as never, "k", undefined, undefined, undefined, undefined, streamFn as never);
+    expect(prompts).toHaveLength(2);
+    const history = splitSummaryPrompt(prompts[0]!);
+    expect(history?.kind).toBe("history");
+    expect(history?.instructions).toMatch(/^<previous-summary>\n## Goal\nold\n<\/previous-summary>\n\nThe messages above are NEW conversation messages/);
+    expect(history?.instructions).toContain("## Next Steps");
+    const prefix = splitSummaryPrompt(prompts[1]!);
+    expect(prefix?.kind).toBe("turn-prefix");
+    expect(prefix?.instructions).toMatch(/^The messages above are earlier context/);
+    expect(result.summary).toContain("**Turn Context (split turn):**");
+    expect(splitSummaryPrompt("something else")).toBeUndefined();
+  });
+
+  it("puts the scope and Pi's instructions in one user turn after the live messages, with the live render fields", () => {
+    const instruction = warmInstruction("history", "PI PROMPT", { until: 'the user message that begins "fix it"' });
+    expect(instruction.startsWith(WARM_HEADER)).toBe(true);
+    expect(instruction).toContain('up to, but not including, the user message that begins "fix it"');
+    expect(instruction.endsWith("PI PROMPT")).toBe(true);
+    expect(warmInstruction("turn-prefix", "P", { from: "the user message A", until: "the assistant message B" })).toContain("from the user message A up to, but not including, the assistant message B");
+    const live = { model: "q", stream: true, stream_options: {}, tools: [1], reasoning_effort: "xhigh", messages: [{ role: "system" }] };
+    const body = warmSummaryBody(live, [{ role: "system" }, { role: "tool" }], "do it", { maxTokens: 100, thinkingBudget: 512 });
+    expect(body).toEqual({ model: "q", tools: [1], reasoning_effort: "xhigh", messages: [{ role: "system" }, { role: "tool" }, { role: "user", content: "do it" }], stream: false, tool_choice: "none", max_tokens: 100, thinking_budget: 512 });
+    expect(warmSummaryBody(live, [], "x", { maxTokens: 1, thinkingBudget: 0 }).thinking_budget).toBeUndefined();
+  });
+
+  it("names a message by its role and first words", () => {
+    expect(messageSnippet({ role: "user", content: [{ type: "text", text: "fix   the\nbuild" }] })).toBe('the user message that begins "fix the build"');
+    expect(messageSnippet({ role: "toolResult", toolName: "read", content: [{ type: "text", text: "x".repeat(200) }] }, 5)).toBe('the tool result (read) that begins "xxxxx…"');
+    expect(messageSnippet({ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "a" } }] })).toBe('the assistant message that begins "read({"path":"a"})"');
+  });
+
+  it("only exports a live history the compactor can continue", () => {
+    expect(warmBlocker([{ role: "system" }, { role: "user", content: "x" }])).toBeUndefined();
+    expect(warmBlocker([{ role: "system" }, { role: "tool", content: "x" }])).toBeUndefined();
+    expect(warmBlocker([{ role: "system" }, { role: "assistant", content: "x" }])).toMatch(/assistant turn/);
+    expect(warmBlocker([{ role: "user", content: [{ type: "image_url", image_url: { url: "data:" } }] }])).toMatch(/image/);
+    expect(warmBlocker([])).toBeTruthy();
+  });
+
+  it("tops up a parked job as the context grows, and pushes it at the push line", () => {
+    const t = { pi: 100_000, start: 70_000, swap: 98_000 };
+    const cfg = { topUpMinTokens: 2000, pushLeadTokens: 8000 };
+    expect(pushLine(cfg, t)).toBe(90_000);
+    expect(pushLine({ pushLeadTokens: 50_000 }, t)).toBe(70_000);
+    const job = Object.assign(newJob({ id: "1", epoch: "root", pathIds: [], firstKeptEntryId: "a", tokensAtStart: 72_000, model: "m", thinkingLevel: "high" }), { state: "parked" as const, tokensAtSnapshot: 75_000 });
+    expect(topUpDue({ config: cfg, job, tokens: 76_000, thresholds: t })).toBeUndefined();
+    expect(topUpDue({ config: cfg, job, tokens: 77_000, thresholds: t })).toBe("top-up");
+    expect(topUpDue({ config: cfg, job, tokens: 90_000, thresholds: t })).toBe("push");
+    expect(topUpDue({ config: cfg, job: { ...job, state: "ready" }, tokens: 90_000, thresholds: t })).toBeUndefined();
+  });
+
+  it("counts only what was added since the last top-up toward the size after the swap", () => {
+    const t = { pi: 10000, start: 6000, swap: 9000 };
+    const base = { config: { useSummaryWithoutState: false }, branchIds: ["a"], epoch: "root", model: "m", thinkingLevel: "high", thresholds: t };
+    const job = Object.assign(newJob({ id: "1", epoch: "root", pathIds: ["a"], firstKeptEntryId: "a", tokensAtStart: 6000, model: "m", thinkingLevel: "high" }), { state: "ready" as const, summary: "s", prefillTokens: 5000, unprefilledTokens: 0 });
+    // From the start: 5000 + (10500 - 6000) is past the line; from a top-up at 8000: 5000 + 2500 is not.
+    expect(swapDecision({ ...base, job, tokens: 10500 })).toMatchObject({ swap: false, reason: expect.stringMatching(/^still-too-big/) });
+    expect(swapDecision({ ...base, job: { ...job, tokensAtSnapshot: 8000 }, tokens: 10500 })).toEqual({ swap: true });
+  });
+});
+
+/** A fake pair of servers for the warm path: the export on the main server, its push, and the summary on the compactor. */
+function warmServer(options: { chat?: (body: any) => unknown; exportFails?: boolean } = {}) {
+  const calls: Array<{ url: string; body: any }> = [];
+  const server = (url: string, body: any) => {
+    if (url === `${MAIN}/v1/state/prefill`) {
+      calls.push({ url, body });
+      if (options.exportFails) throw new Error("HTTP 503");
+      return { id: "live000000000001", tokens: 9000, reused: 9000, bytes: 9e7 };
+    }
+    if (url === `${MAIN}/v1/state/live000000000001/push`) {
+      calls.push({ url, body });
+      return { bytes: 9e7, remote: { id: "live000000000001", tokens: 9000 }, timings: { transfer_ms: 900 } };
+    }
+    if (url === `${COMPACTOR}/v1/chat/completions`) {
+      calls.push({ url, body });
+      return (
+        options.chat?.(body) ?? {
+          choices: [{ message: { role: "assistant", content: "## Goal\nWarm summary.", reasoning_content: "thinking" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 9100, prompt_tokens_details: { cached_tokens: 9000 }, completion_tokens: 40 },
+          timings: { prompt_ms: 300, predicted_ms: 1200 },
+        }
+      );
+    }
+    return undefined;
+  };
+  return { server, calls };
+}
+
+/** Six full exchanges, then a seventh up to its tool result; the live request is the one that asked for that call. */
+async function midLoop(f: Awaited<ReturnType<typeof setUpFixture>>) {
+  for (let n = 1; n <= 6; n++) f.extend(n, 150);
+  f.extendToToolResult(7, 150);
+  const branch = f.getBranch();
+  f.setBranch(branch.slice(0, -2));
+  const live = await f.request();
+  f.setBranch(branch);
+  return live;
+}
+
+describe("warm summary, end to end against Pi's own compact()", () => {
+  it("exports the live state before the next request, and writes the summary as a continuation of it", async () => {
+    const warm = warmServer();
+    const f = await setUpFixture({ warmThinkingBudget: 777 }, undefined, { server: warm.server, realCompact: true });
+    const live = await midLoop(f);
+    await f.turnEnd(7000);
+    // The boundary returned only after the export: the session's next request cannot overtake it.
+    expect(warm.calls[0]).toMatchObject({ url: `${MAIN}/v1/state/prefill` });
+    expect(warm.calls[0]!.body).toEqual(prefillBody(live, live.messages));
+    await f.waitForLog(/job 1 pushing/);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+
+    expect(warm.calls[1]).toMatchObject({ url: `${MAIN}/v1/state/live000000000001/push`, body: { to: COMPACTOR } });
+    const chats = warm.calls.filter((c) => c.url.endsWith("/v1/chat/completions"));
+    expect(chats.length).toBeGreaterThanOrEqual(1);
+    for (const chat of chats) {
+      // The live request, unchanged, then one instruction turn: the prompt starts with the exported history.
+      expect(chat.body.messages.slice(0, -1)).toEqual(live.messages);
+      expect(chat.body.tools).toEqual(live.tools);
+      expect(chat.body.reasoning_effort).toEqual(live.reasoning_effort);
+      expect(chat.body).toMatchObject({ stream: false, tool_choice: "none", thinking_budget: 777 });
+      const turn = chat.body.messages.at(-1);
+      expect(turn.role).toBe("user");
+      expect(turn.content.startsWith(WARM_HEADER)).toBe(true);
+      expect(turn.content).toMatch(/up to, but not including, the (user|assistant|tool result).* that begins "/);
+    }
+    // Pi's own prompt and format, from its own compact().
+    expect(chats[0]!.body.messages.at(-1).content).toContain("## Constraints & Preferences");
+    await f.waitForLog(/job 1: exported the session's state on the main server: 9000 tokens, 9000 of them from its cache/);
+    await f.waitForLog(/job 1: warm summary \(history\): 9100 prompt tokens, 9000 from the imported state, 40 out/);
+    await f.waitForLog(/job 1: summary written warm/);
+
+    // The swap appends Pi's result built from the warm reply.
+    f.extend(8, 150);
+    await f.request();
+    const draft = (await f.turnEnd(11500))?.entries?.at(-1);
+    expect(draft.summary.startsWith("## Goal\nWarm summary.")).toBe(true);
+    expect(draft.details.backgroundCompaction.summaryPath).toBe("warm");
+  });
+
+  it("writes the summary cold when the export fails", async () => {
+    const warm = warmServer({ exportFails: true });
+    const f = await setUpFixture({}, undefined, { server: warm.server });
+    await midLoop(f);
+    await f.turnEnd(7000);
+    await f.waitForLog(/warm summary not possible \(exporting from the main server failed after [\d.]+s: HTTP 503\); writing it cold/);
+    await f.waitForLog(/summary written cold/);
+    expect(f.compacts).toHaveLength(1);
+    expect(warm.calls.some((c) => c.url.endsWith("/v1/chat/completions"))).toBe(false);
+  });
+
+  it("falls back to the cold summary when the warm one calls a tool", async () => {
+    const warm = warmServer({ chat: () => ({ choices: [{ message: { content: "<tool_call>\n<function=read>" }, finish_reason: "stop" }], usage: {} }) });
+    const f = await setUpFixture({}, undefined, { server: warm.server, realCompact: true });
+    await midLoop(f);
+    await f.turnEnd(7000);
+    await f.waitForLog(/warm summary failed \(the warm summary called a tool\); writing it cold/);
+    await f.waitForLog(/summary written cold/);
+  });
+
+  it("writes it cold, without exporting, while another job holds the compactor", async () => {
+    const warm = warmServer();
+    const f = await setUpFixture({}, undefined, { server: warm.server });
+    // Another Pi process on this machine holds the only slot.
+    const other = acquireSlot(path.join(process.env.PI_CODING_AGENT_DIR!, "slots"), 1, process.ppid, () => true);
+    await midLoop(f);
+    await f.turnEnd(7000);
+    await f.waitForLog(/the compactor is busy with another job; writing the summary cold once it is free/);
+    expect(warm.calls).toHaveLength(0);
+    releaseSlot(other);
+    await f.waitForLog(/summary written cold/);
+  });
+});
+
+describe("top-up, end to end", () => {
+  it("follows the session on the compactor, pushes once at the push line, and the request after the swap starts with it", async () => {
+    // Pi compacts at 12000, the swap is at 11000, the push line at 10000.
+    const f = await setUpFixture({ warmSummary: false, topUpMinTokens: 500, pushLeadTokens: 1000 });
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 parked, .*topping up until the push line/);
+    expect(f.pushes).toHaveLength(0);
+    const initial = f.prefills[0]!.messages;
+
+    // Two more exchanges: a top-up, which extends what is parked.
+    f.extend(7, 150);
+    await f.request();
+    await f.turnEnd(8000);
+    await f.waitForLog(/job 1: topped up at 8000 tokens/);
+    const topped = f.prefills[1]!;
+    expect(firstDifference(initial, topped.messages)).toBe(-1);
+    expect(topped.messages.length).toBeGreaterThan(initial.length);
+    expect(f.pushes).toHaveLength(0);
+
+    // The push line: one more top-up, then the push.
+    f.extend(8, 150);
+    await f.request();
+    await f.turnEnd(10200);
+    await f.waitForLog(/job 1 pushing/);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    expect(f.pushes).toHaveLength(1);
+    const pushed = f.prefills.at(-1)!.messages;
+
+    f.extend(9, 20);
+    await f.request();
+    const draft = (await f.turnEnd(11200))?.entries?.at(-1);
+    expect(draft).toMatchObject({ type: "compaction" });
+    const branch = f.getBranch();
+    f.setBranch([...branch, { ...draft, id: "c1", parentId: branch.at(-1)!.id, timestamp: new Date().toISOString(), tokensBefore: 11200 }]);
+    f.extend(10, 10);
+    const after = await f.request();
+    expect(firstDifference(pushed, after.messages)).toBe(-1);
+    await f.waitForLog(new RegExp(`first request after the swap starts with the ${pushed.length} prefilled messages, byte for byte`));
+  });
+
+  it("pushes straight after a top-up that was still running when the push line came", async () => {
+    let releaseTopUp: () => void = () => {};
+    const topUpGate = new Promise<void>((resolve) => (releaseTopUp = resolve));
+    let compactorPrefills = 0;
+    const server = async (url: string) => {
+      if (url !== `${COMPACTOR}/v1/state/prefill`) return undefined;
+      if (++compactorPrefills === 2) await topUpGate; // the first top-up hangs
+      return undefined; // then the default fake answers
+    };
+    const f = await setUpFixture({ warmSummary: false, topUpMinTokens: 500, pushLeadTokens: 1000 }, undefined, { server });
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 parked/);
+    f.extend(7, 150);
+    await f.request();
+    await f.turnEnd(8000); // a top-up starts and hangs
+    f.extend(8, 150);
+    await f.request();
+    await f.turnEnd(10200); // the push line, while it runs
+    expect(f.pushes).toHaveLength(0);
+    f.releasePush();
+    releaseTopUp();
+    await f.waitForLog(/job 1 ready/); // with no further boundary
+    expect(f.pushes).toHaveLength(1);
+  });
+
+  it("pushes at once when the context jumps past the swap line while the job is parked", async () => {
+    const f = await setUpFixture({ warmSummary: false, topUpMinTokens: 100000, pushLeadTokens: 1000 });
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 parked/);
+    f.releasePush();
+    f.extend(7, 150);
+    await f.request();
+    const result = await f.turnEnd(11500);
+    await f.waitForLog(/job 1: at the swap line while still parked on the compactor; pushing now/);
+    expect(result?.entries?.at(-1)).toMatchObject({ type: "compaction" });
   });
 });

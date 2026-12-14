@@ -10,13 +10,21 @@
  * 1. At `turn_end`, once the context passes the start threshold (default 70% of the window), a job takes a snapshot
  *    of the branch and runs Pi's own `prepareCompaction` on it (same cut point, same file lists).
  * 2. On the compactor (the Mac) it writes the summary with Pi's own `compact()`: the same prompt and format as Pi's
- *    compaction, sent to a copy of the session's model pointed at the compactor.
+ *    compaction, sent to a copy of the session's model pointed at the compactor. With `warmSummary` (the default) the
+ *    summary is a continuation of the session itself rather than the history re-serialised as text and prefilled cold:
+ *    before the session's next request, `POST /v1/state/prefill` of the live request on the main box parks the
+ *    session's own state (a cache hit there, see `exportLive`), `/push` sends it to the compactor, and each of Pi's
+ *    summarisation requests becomes the live messages plus one user turn carrying Pi's own prompt (`warmSummary`),
+ *    which the compactor starts from that state. Any failure falls back to the cold summary.
  * 3. It builds the context Pi would have after that compaction (`buildSessionProjection` over the branch plus a
  *    preview compaction entry), renders it through the session's own provider (`onPayload`, thrown before anything
  *    leaves), so the messages are byte for byte what Pi will send, puts the live request's system message first (a
  *    forced prompt from `before_agent_start` reaches only the provider payload), and cuts it at its last user turn.
  * 4. `POST /v1/state/prefill` on the compactor with the live request's own tools, reasoning_effort and template flags,
- *    then `POST /v1/state/{id}/push` to the main box.
+ *    then `POST /v1/state/{id}/push` to the main box. With `topUp` (the default) the state stays on the compactor and
+ *    follows the session: every `topUpMinTokens` of growth, the post-swap context as it now stands is prefilled there
+ *    (only what was added; `topUp`), and it is pushed once, `pushLeadTokens` before the swap line, so the main box has
+ *    little left to prefill after the swap.
  * 5. At the `turn_end` (or `agent_before_settle`) where the context reaches Pi's threshold less a margin, if the job is
  *    ready and still valid (same branch prefix, no compaction since, same model and thinking level, small enough after),
  *    it appends the compaction entry itself. Pi's own threshold check then finds nothing to do, so no other compactor
@@ -40,6 +48,14 @@ import {
   acquireSlot,
   agentDir,
   cutAtLastUserTurn,
+  messageSnippet,
+  pushLine,
+  splitSummaryPrompt,
+  summaryPromptText,
+  topUpDue,
+  warmBlocker,
+  warmInstruction,
+  warmSummaryBody,
   describeDifference,
   describeJob,
   firstDifference,
@@ -197,6 +213,12 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
     /** What the first request after a swap is checked against. */
     let pendingCheck: { fields: AnyRecord; prefixChecked: boolean } | undefined;
     let shuttingDown = false;
+    /** The session's context tokens and thresholds at the last boundary, for a job that finishes between two. */
+    let latest: { tokens: number | null | undefined; thresholds: Thresholds } | undefined;
+    /** A top-up (or the push after it) is in flight: one at a time. */
+    let topUpBusy = false;
+    /** The push line was reached while a top-up was in flight: push as soon as it finishes. */
+    let pushWanted = false;
 
     /** `fileOnly` keeps a long diagnostic out of the UI. */
     const log = (line: string, fileOnly = false): void => {
@@ -296,13 +318,15 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
     };
 
     type Snapshot = { prep: AnyRecord; system: unknown; live: AnyRecord; branch: AnyRecord[] };
+    /** The session's live state, exported from the main server for a warm summary. */
+    type WarmExport = { stateId: string; tokens: number; reused: number; messages: AnyRecord[] };
     type Compaction = { summary: string; firstKeptEntryId: string; tokensBefore: unknown; details: unknown };
 
     /** The messages a job prefills for `compaction`: the context Pi will build once it is appended (Pi's own
      * projection), rendered by the session's provider, led by the live request's own system message (see
      * `withLiveSystemMessage`) and cut at its last user turn. The pre-check before the summary and the prefill after it
      * both come through here, so the check sees exactly what would be sent. */
-    const prefillMessages = async (target: Job, v: View, snapshot: Snapshot, compaction: Compaction) => {
+    const prefillMessages = async (target: Job, v: View, snapshot: Pick<Snapshot, "branch" | "system" | "live">, compaction: Compaction) => {
       const preview = {
         type: "compaction",
         id: `background-compaction-${target.id}`,
@@ -314,27 +338,196 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       const projection = buildSessionProjection([...snapshot.branch, preview] as never, preview.id);
       const rendered = await render(v, [snapshot.system, ...convertToLlm(projection.messages)]);
       const renderedSystem = (rendered.messages as AnyRecord[])[0];
-      const messages = cutAtLastUserTurn(withLiveSystemMessage(rendered.messages as AnyRecord[], snapshot.live.messages));
+      const full = withLiveSystemMessage(rendered.messages as AnyRecord[], snapshot.live.messages);
+      const messages = cutAtLastUserTurn(full);
       if (!messages) throw new Error("the compacted context has no user turn to end on");
-      return { rendered, messages, renderedSystem };
+      return { rendered, messages, renderedSystem, full };
     };
 
-    const run = async (target: Job, v: View, snapshot: Snapshot): Promise<void> => {
+    const compactionOf = (target: Job): Compaction => ({ summary: target.summary ?? "", firstKeptEntryId: target.firstKeptEntryId, tokensBefore: (target.details as AnyRecord | undefined)?.tokensBefore, details: target.details });
+
+    /**
+     * The warm summary's first step, run before the session's next request (the boundary awaits it): park the session's
+     * own state on the main server with `/v1/state/prefill` of the live request itself. Its history is exactly what the
+     * session's slot saved, so this is a cache hit there: no prefill, a host copy of the state. It has to run before the
+     * next request, which would extend that state in place.
+     * If the state was evicted it prefills it, which is the work the next request would have done anyway, and the next
+     * request then starts from it.
+     */
+    const exportLive = async (target: Job, live: AnyRecord): Promise<WarmExport | undefined> => {
+      const messages = (live.messages ?? []) as AnyRecord[];
+      const skip = (why: string): undefined => void log(`job ${target.id}: warm summary not possible (${why}); writing it cold`);
+      const blocker = warmBlocker(messages);
+      if (blocker) return skip(blocker);
+      const at = Date.now();
+      try {
+        const parked = await postJson(`${config.mainUrl}/v1/state/prefill`, config.mainKey, prefillBody(live, messages), AbortSignal.timeout(config.warmExportTimeoutMs));
+        target.timings.export = Date.now() - at;
+        const tokens = Number(parked.tokens);
+        const reused = Number(parked.reused ?? 0);
+        log(`job ${target.id}: exported the session's state on the main server: ${tokens} tokens, ${reused} of them from its cache, in ${(target.timings.export / 1000).toFixed(1)}s`);
+        if (parked.trimmed) return skip(`the main server trimmed the export by ${parked.trimmed} tokens`);
+        return { stateId: String(parked.id), tokens, reused, messages };
+      } catch (error) {
+        return skip(`exporting from the main server failed after ${((Date.now() - at) / 1000).toFixed(1)}s: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+
+    /** The first message of the entry the compaction keeps from, as Pi's projection holds it. */
+    const firstKeptMessage = (branch: AnyRecord[], firstKeptEntryId: string): unknown => {
+      const projection = buildSessionProjection(branch as never) as unknown as { entries?: Array<{ sourceEntry?: AnyRecord; messages?: unknown[] }> };
+      return projection.entries?.find((e) => String(e.sourceEntry?.id) === firstKeptEntryId)?.messages?.[0];
+    };
+
+    /**
+     * The summary as one more turn of the session itself: the exported state pushed to the compactor, then Pi's own
+     * `compact()` with a stream function that replaces each of its summarisation requests (the history, and the split
+     * turn's prefix) with the live conversation plus an instruction turn carrying Pi's own prompt. Pi still merges the
+     * parts, adds the file lists and builds the result, so the entry is Pi's.
+     */
+    const warmSummary = async (target: Job, v: View, snapshot: Snapshot, exported: WarmExport, compactor: AnyRecord, signal: AbortSignal) => {
+      let at = Date.now();
+      const pushed = await postJson(`${config.mainUrl}/v1/state/${exported.stateId}/push`, config.mainKey, { to: config.compactorUrl, api_key: config.compactorKey }, signal);
+      target.timings.exportPush = Date.now() - at;
+      const remote = (pushed.remote ?? {}) as AnyRecord;
+      if (Number(remote.tokens) !== exported.tokens) throw new Error(`the compactor did not import the exported state: ${JSON.stringify(remote).slice(0, 200)}`);
+      log(`job ${target.id}: pushed the session's state to the compactor: ${(Number(pushed.bytes) / 1e6).toFixed(0)} MB in ${(target.timings.exportPush / 1000).toFixed(1)}s`);
+
+      const prep = snapshot.prep;
+      const kept = messageSnippet(firstKeptMessage(snapshot.branch, String(prep.firstKeptEntryId)));
+      const turnStart = prep.isSplitTurn && prep.turnPrefixMessages?.length ? messageSnippet(prep.turnPrefixMessages[0]) : undefined;
+      at = Date.now();
+      const streamFn = async (model: AnyRecord, context: AnyRecord) => ({
+        result: async () => {
+          const split = splitSummaryPrompt(summaryPromptText(context));
+          if (!split) throw new Error("Pi's summarisation prompt is not in a shape the warm summary knows");
+          const scope = split.kind === "history" ? { until: turnStart ?? kept } : { from: turnStart, until: kept };
+          const body = warmSummaryBody(snapshot.live, exported.messages, warmInstruction(split.kind, split.instructions, scope), {
+            maxTokens: Number(v.model.maxTokens) || 32768,
+            thinkingBudget: config.warmThinkingBudget,
+          });
+          const t0 = Date.now();
+          const reply = await postJson(`${config.compactorUrl}/v1/chat/completions`, config.compactorKey, body, signal);
+          const choice = (reply.choices ?? [])[0] ?? {};
+          const content = String(choice.message?.content ?? "").trim();
+          if (choice.message?.tool_calls?.length || content.includes("<tool_call>")) throw new Error("the warm summary called a tool");
+          if (!content) throw new Error(`the warm summary came back empty (finish ${choice.finish_reason})`);
+          const usage = (reply.usage ?? {}) as AnyRecord;
+          const prompt = Number(usage.prompt_tokens ?? 0);
+          const cached = Number(usage.prompt_tokens_details?.cached_tokens ?? 0);
+          const output = Number(usage.completion_tokens ?? 0);
+          const timings = (reply.timings ?? {}) as AnyRecord;
+          log(
+            `job ${target.id}: warm summary (${split.kind}): ${prompt} prompt tokens, ${cached} from the imported state, ${output} out (${String(choice.message?.reasoning_content ?? "").length} chars of reasoning) in ${((Date.now() - t0) / 1000).toFixed(1)}s` +
+              (timings.prompt_ms !== undefined ? ` (prompt ${(Number(timings.prompt_ms) / 1000).toFixed(1)}s, decode ${(Number(timings.predicted_ms ?? 0) / 1000).toFixed(1)}s)` : ""),
+          );
+          if (cached < exported.tokens) log(`job ${target.id}: the warm summary did not start from all of the imported state (${cached} of ${exported.tokens} tokens cached)`);
+          const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+          return {
+            role: "assistant",
+            content: [{ type: "text", text: content }],
+            stopReason: choice.finish_reason === "length" ? "length" : "stop",
+            usage: { input: Math.max(0, prompt - cached), output, cacheRead: cached, cacheWrite: 0, totalTokens: prompt + output, cost: zero },
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            timestamp: Date.now(),
+          };
+        },
+      });
+      const result = await runCompact(prep as never, compactor as never, config.compactorKey, undefined, undefined, signal, config.summaryThinking as never, streamFn as never);
+      target.timings.warmSummary = Date.now() - at;
+      return result;
+    };
+
+    /** Push the job's parked state to the main server, and check it arrived. */
+    const pushJob = async (target: Job, signal: AbortSignal): Promise<void> => {
+      if (!move(target, "pushing")) return;
+      try {
+        const at = Date.now();
+        await postJson(`${config.compactorUrl}/v1/state/${target.stateId}/push`, config.compactorKey, { to: config.mainUrl, api_key: config.mainKey }, signal);
+        target.timings.push = Date.now() - at;
+        const onMain = ((await getJson(`${config.mainUrl}/v1/state`, config.mainKey, signal)).states ?? []) as AnyRecord[];
+        if (!onMain.some((state) => state.id === target.stateId && state.tokens === target.prefillTokens)) throw new Error(`state ${target.stateId} is not parked on the main server after the push`);
+        move(target, "ready");
+      } catch (error) {
+        if (shuttingDown) return void move(target, "discarded", { error: "the session ended" });
+        move(target, "failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+    };
+
+    /**
+     * Bring a parked job's state up to the session as it stands: the context Pi will have after the swap (the summary,
+     * the kept turns and everything since), rendered as the provider renders it, prefilled on the compactor, which starts
+     * from the longest state it holds that this extends and prefills only the rest. Then, at the push line, push it.
+     * Nothing is cut at the last user turn: with `--preserve-thinking` the request after the swap renders all of it the
+     * same way (see `warmBlocker`), and a `trimmed` answer means a server without it, where top-ups stop.
+     */
+    const topUp = async (target: Job, v: View, thenPush: boolean): Promise<void> => {
+      topUpBusy = true;
+      const signal = AbortSignal.any([controller?.signal ?? new AbortController().signal, AbortSignal.timeout(config.timeoutMs)]);
+      try {
+        const live = lastLive;
+        if (!live || !lastSystem) return;
+        const drift = renderFieldsDiffer(live, (target as Job & { live?: AnyRecord }).live ?? live);
+        if (drift.length) return note(`job ${target.id}: not topping up: the live request's ${drift.join(", ")} changed`);
+        const { full } = await prefillMessages(target, v, { branch: v.branch, system: lastSystem, live }, compactionOf(target));
+        // A list ending on an assistant turn would be continued, not kept as a history: park up to its last user turn.
+        const messages = full.at(-1)?.role === "assistant" ? cutAtLastUserTurn(full) : full;
+        if (!messages) return;
+        if (hasImage(messages)) return note(`job ${target.id}: not topping up: an image since the cut`);
+        const at = Date.now();
+        const parked = await postJson(`${config.compactorUrl}/v1/state/prefill`, config.compactorKey, prefillBody(live, messages), signal);
+        const ms = Date.now() - at;
+        if (parked.trimmed) return note(`job ${target.id}: not topping up: the compactor trimmed the top-up by ${parked.trimmed} tokens`);
+        if (job !== target || target.state !== "parked") return;
+        const before = target.prefillTokens ?? 0;
+        const unprefilledTokens = Math.ceil(JSON.stringify(full.slice(messages.length)).length / 4);
+        Object.assign(target, { stateId: String(parked.id), prefillTokens: Number(parked.tokens), messages, unprefilledTokens, tokensAtSnapshot: v.tokens ?? target.tokensAtSnapshot });
+        target.topUps = (target.topUps ?? 0) + 1;
+        target.timings.topUp = (target.timings.topUp ?? 0) + ms;
+        log(
+          `job ${target.id}: topped up at ${v.tokens} tokens: state ${parked.id}, ${parked.tokens} tokens (was ${before}), ${Number(parked.tokens) - Number(parked.reused ?? 0)} prefilled on the compactor in ${(ms / 1000).toFixed(1)}s`,
+          true,
+        );
+      } catch (error) {
+        if (!shuttingDown) log(`job ${target.id}: top-up failed: ${error instanceof Error ? error.message : String(error)}; keeping the state from before`);
+      } finally {
+        topUpBusy = false;
+      }
+      if ((thenPush || pushWanted) && job === target && target.state === "parked") {
+        pushWanted = false;
+        await pushJob(target, signal);
+      }
+    };
+
+    const run = async (target: Job, v: View, snapshot: Snapshot, warm?: { slot: string; exported?: WarmExport }): Promise<void> => {
       controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeoutMs)]);
       try {
-        // The summary only replaces what is cut; the kept messages are already known, so check them before spending
-        // minutes of the compactor on a summary for a prefill RustingStrata would refuse.
-        const kept = await prefillMessages(target, v, snapshot, { summary: "(summary pending)", firstKeptEntryId: String(snapshot.prep.firstKeptEntryId), tokensBefore: snapshot.prep.tokensBefore, details: undefined });
-        if (hasImage(kept.messages)) return void move(target, "skipped", { skipReason: "image", error: "an image in the kept messages (RustingStrata can't prefill images into a state)" });
-
-        slot = await waitForSlot(signal);
+        slot = warm?.slot ?? (await waitForSlot(signal));
         let at = Date.now();
         if (!move(target, "summarizing")) return;
         compactorModelId ??= String(((await getJson(`${config.compactorUrl}/v1/models`, config.compactorKey, signal)).data ?? [])[0]?.id ?? v.model.id);
         const compactor = { ...v.model, baseUrl: `${config.compactorUrl}/v1`, id: compactorModelId };
-        const result = await runCompact(snapshot.prep as never, compactor as never, config.compactorKey, undefined, undefined, signal, config.summaryThinking as never);
+        let result: Awaited<ReturnType<typeof compact>> | undefined;
+        if (warm?.exported) {
+          try {
+            result = await warmSummary(target, v, snapshot, warm.exported, compactor, signal);
+            target.summaryPath = "warm";
+          } catch (error) {
+            if (signal.aborted) throw error;
+            log(`job ${target.id}: warm summary failed (${error instanceof Error ? error.message : String(error)}); writing it cold`);
+          }
+        }
+        if (!result) {
+          const coldAt = Date.now();
+          result = await runCompact(snapshot.prep as never, compactor as never, config.compactorKey, undefined, undefined, signal, config.summaryThinking as never);
+          target.timings.coldSummary = Date.now() - coldAt;
+          target.summaryPath = "cold";
+        }
         target.timings.summary = Date.now() - at;
+        log(`job ${target.id}: summary written ${target.summaryPath} in ${(target.timings.summary / 1000).toFixed(1)}s`);
 
         const { rendered, messages, renderedSystem } = await prefillMessages(target, v, snapshot, {
           summary: result.summary,
@@ -357,14 +550,17 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         const parked = await postJson(`${config.compactorUrl}/v1/state/prefill`, config.compactorKey, prefillBody(snapshot.live, messages), signal);
         target.timings.prefill = Date.now() - at;
         if (parked.trimmed || parked.note) log(`job ${target.id}: the compactor trimmed the parked prefix: ${JSON.stringify({ trimmed: parked.trimmed, note: parked.note })}`);
-        if (!move(target, "pushing", { stateId: String(parked.id), prefillTokens: Number(parked.tokens) })) return;
-
-        at = Date.now();
-        await postJson(`${config.compactorUrl}/v1/state/${parked.id}/push`, config.compactorKey, { to: config.mainUrl, api_key: config.mainKey }, signal);
-        target.timings.push = Date.now() - at;
-        const onMain = ((await getJson(`${config.mainUrl}/v1/state`, config.mainKey, signal)).states ?? []) as AnyRecord[];
-        if (!onMain.some((state) => state.id === parked.id && state.tokens === parked.tokens)) throw new Error(`state ${parked.id} is not parked on the main server after the push`);
-        move(target, "ready");
+        const parkedPatch = { stateId: String(parked.id), prefillTokens: Number(parked.tokens), tokensAtSnapshot: target.tokensAtStart };
+        releaseSlot(slot); // the compactor's own work for this job is done; top-ups are short and queue there like any request
+        slot = undefined;
+        if (config.topUp) {
+          if (!move(target, "parked", parkedPatch)) return;
+          // Already at the push line (a slow job): push what there is, the swap is near.
+          if (latest && typeof latest.tokens === "number" && latest.tokens >= pushLine(config, latest.thresholds)) await pushJob(target, signal);
+          return;
+        }
+        Object.assign(target, parkedPatch);
+        await pushJob(target, signal);
       } catch (error) {
         if (shuttingDown) return void move(target, "discarded", { error: "the session ended" });
         const message = signal.aborted && !controller?.signal.aborted ? `timed out after ${config.timeoutMs / 1000}s` : error instanceof Error ? error.message : String(error);
@@ -375,7 +571,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       }
     };
 
-    const start = (v: View): void => {
+    const start = async (v: View): Promise<void> => {
       if (!prepare) {
         note(prepareMissing ? "Pi's prepareCompaction could not be found next to the running CLI; standing down" : "still loading Pi's prepareCompaction");
         return;
@@ -402,16 +598,45 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       });
       job = target;
       lastNote = undefined;
+      pushWanted = false;
       log(describeJob(target));
-      void run(target, v, { prep, system: clone(lastSystem), live: clone(lastLive), branch: v.branch });
+      const snapshot: Snapshot = { prep, system: clone(lastSystem), live: clone(lastLive), branch: v.branch };
+      (target as Job & { live?: AnyRecord }).live = snapshot.live;
+      try {
+        // The summary only replaces what is cut; the kept messages are already known, so check them before spending
+        // minutes of the compactor on a summary for a prefill RustingStrata would refuse.
+        const kept = await prefillMessages(target, v, snapshot, { summary: "(summary pending)", firstKeptEntryId: String(prep.firstKeptEntryId), tokensBefore: prep.tokensBefore, details: undefined });
+        if (hasImage(kept.messages)) return void move(target, "skipped", { skipReason: "image", error: "an image in the kept messages (RustingStrata can't prefill images into a state)" });
+      } catch (error) {
+        return void move(target, "failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+      // The warm summary needs the compactor now (its export holds this session's next request, so it must not then
+      // wait minutes for another job to finish): only when a slot is free, else the cold summary queues as before.
+      const held = config.warmSummary ? acquireSlot(slotDir, config.maxConcurrent) : undefined;
+      if (held) {
+        slot = held;
+        const exported = await exportLive(target, snapshot.live);
+        if (job !== target) return releaseSlot(held);
+        void run(target, v, snapshot, { slot: held, exported });
+      } else {
+        if (config.warmSummary) log(`job ${target.id}: the compactor is busy with another job; writing the summary cold once it is free`);
+        void run(target, v, snapshot);
+      }
     };
 
-    const boundary = (event: AnyRecord, ctx: AnyRecord) => {
+    const boundary = async (event: AnyRecord, ctx: AnyRecord) => {
       latestCtx = ctx;
       if (event.outcome !== "completed") return undefined;
       if ((event.entries as AnyRecord[] | undefined)?.some((entry) => entry.type === "compaction")) return undefined;
       const v = view(ctx);
       if (!v) return undefined;
+      latest = { tokens: v.tokens, thresholds: v.thresholds };
+      // The context jumped past the push line and the swap line in one turn: push now, holding this boundary for the
+      // transfer (seconds), rather than let Pi write the whole compaction itself.
+      if (job?.state === "parked" && typeof v.tokens === "number" && v.tokens >= v.thresholds.swap) {
+        log(`job ${job.id}: at the swap line while still parked on the compactor; pushing now`);
+        await pushJob(job, AbortSignal.any([controller?.signal ?? new AbortController().signal, AbortSignal.timeout(config.warmExportTimeoutMs)]));
+      }
       const decision = swapDecision({
         config,
         job,
@@ -427,11 +652,18 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         transition(target, "swapped");
         log(`${describeJob(target)}, at ${v.tokens} tokens (Pi compacts at ${v.thresholds.pi}): appending the pre-built compaction`);
         pendingCheck = { fields: Object.fromEntries(RENDER_FIELDS.map((field) => [field, lastLive?.[field]])), prefixChecked: false };
-        const details = { ...(target.details as AnyRecord | undefined), backgroundCompaction: { job: target.id, stateId: target.stateId, prefillTokens: target.prefillTokens, tokensAtStart: target.tokensAtStart, timings: target.timings } };
+        const details = { ...(target.details as AnyRecord | undefined), backgroundCompaction: { job: target.id, stateId: target.stateId, prefillTokens: target.prefillTokens, tokensAtStart: target.tokensAtStart, summaryPath: target.summaryPath, topUps: target.topUps ?? 0, timings: target.timings } };
         return { entries: [...event.entries, { type: "compaction", summary: target.summary, firstKeptEntryId: target.firstKeptEntryId, details, usage: target.usage }] };
       }
       if (!decision.swap && !decision.quiet) note(`not swapping at ${v.tokens} tokens: ${decision.reason}; Pi compacts as usual`);
-      if (shouldStart({ job, epoch: v.epoch, tokens: v.tokens, thresholds: v.thresholds })) start(v);
+      if (job && job.epoch === v.epoch && job.model === v.modelKey && job.pathIds.every((id, i) => String(v.branch[i]?.id) === id)) {
+        const due = topUpDue({ config, job, tokens: v.tokens, thresholds: v.thresholds });
+        if (due && !topUpBusy) void topUp(job, v, due === "push");
+        // A top-up is still running: push straight after it rather than wait for the next boundary, which may be past
+        // the swap line (then the push holds that boundary).
+        else if (due === "push") pushWanted = true;
+      }
+      if (shouldStart({ job, epoch: v.epoch, tokens: v.tokens, thresholds: v.thresholds })) await start(v);
       return undefined;
     };
 
@@ -475,6 +707,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
 
     pi.on("session_compact", ((event: AnyRecord) => {
       if (!job || TERMINAL.has(job.state) || job.state === "swapped") return;
+      pushWanted = false;
       controller?.abort();
       move(job, "discarded", { error: `Pi compacted first (${event.reason ?? "unknown"})` });
     }) as never);

@@ -8,8 +8,11 @@
  *
  * One job per session at a time:
  *
- *   queued -> summarizing -> prefilling -> pushing -> ready -> swapped -> verified
- *        \___________\____________\___________\________\-> failed | discarded
+ *   queued -> summarizing -> prefilling -> [parked] -> pushing -> ready -> swapped -> verified
+ *        \___________\____________\___________\__________\________\-> failed | discarded
+ *
+ * `parked` (with `topUp`): the compacted state sits on the compactor and follows the session, each top-up prefilling
+ * only what the session added, until the context nears the swap line; then it is pushed, once.
  *
  * A job is pinned to the branch it was started from: the ids of every entry on that path, and the compaction
  * entry the path ended in (its "epoch"). The swap is only sound while that path is still a prefix of the session's
@@ -46,6 +49,24 @@ export interface BackgroundCompactionConfig {
   /** Swap in a finished summary even when its state never reached the main server (the main box then prefills it,
    * which still skips writing the summary there). Off: such a job falls back to Pi's own compaction. */
   useSummaryWithoutState: boolean;
+  /** Write the summary as a continuation of the live conversation: the session's own KV is exported from the main
+   * server (`/v1/state/prefill` there, a cache hit on the session's slot), pushed to the compactor, and the summary is
+   * one more turn on top of it, instead of the history re-serialised as text and prefilled cold. Falls back to the
+   * cold summary on any failure. */
+  warmSummary: boolean;
+  /** The export on the main server holds the session's next request (it runs before it, so the session's state is
+   * still there); past this it is abandoned and the cold summary is used. */
+  warmExportTimeoutMs: number;
+  /** `thinking_budget` for the warm summary, which decodes with the live request's reasoning effort (it has to: the
+   * effort is in the prompt's first line). 0: no cap. */
+  warmThinkingBudget: number;
+  /** Keep the compacted state on the compactor following the session (prefill only what was added) until shortly
+   * before the swap, and push it to the main server once, then. Off: pushed as soon as it is built. */
+  topUp: boolean;
+  /** Top up once the context has grown this much since the last top-up. */
+  topUpMinTokens: number;
+  /** Push the parked state once the context is this close to the swap line. */
+  pushLeadTokens: number;
   /** One line per state change, for `tail -f`. */
   logFile: string;
 }
@@ -71,6 +92,12 @@ export function defaultConfig(env: NodeJS.ProcessEnv = process.env): BackgroundC
     timeoutMs: 20 * 60_000,
     summaryThinking: "off",
     useSummaryWithoutState: false,
+    warmSummary: true,
+    warmExportTimeoutMs: 30_000,
+    warmThinkingBudget: 2048,
+    topUp: true,
+    topUpMinTokens: 2048,
+    pushLeadTokens: 8192,
     logFile: join(agentDir(env), "background-compaction.log"),
   };
 }
@@ -156,12 +183,13 @@ export function thresholds(config: BackgroundCompactionConfig, contextWindow: nu
   return { pi, start: Math.min(asked, Math.floor(pi * 0.8)), swap: pi - config.swapMarginTokens };
 }
 
-export type JobState = "queued" | "summarizing" | "prefilling" | "pushing" | "ready" | "swapped" | "verified" | "failed" | "discarded" | "skipped";
+export type JobState = "queued" | "summarizing" | "prefilling" | "parked" | "pushing" | "ready" | "swapped" | "verified" | "failed" | "discarded" | "skipped";
 
 const TRANSITIONS: Record<JobState, JobState[]> = {
   queued: ["summarizing", "failed", "discarded", "skipped"],
   summarizing: ["prefilling", "failed", "discarded"],
-  prefilling: ["pushing", "failed", "discarded"],
+  prefilling: ["parked", "pushing", "failed", "discarded"],
+  parked: ["pushing", "failed", "discarded"], // on the compactor, topped up as the session grows, until the push line
   pushing: ["ready", "failed", "discarded"],
   ready: ["swapped", "discarded"],
   swapped: ["verified"],
@@ -191,6 +219,12 @@ export interface Job {
   usage?: unknown;
   /** The exact message list prefilled on the compactor, as the provider renders it. */
   messages?: unknown[];
+  /** The session's context tokens when `messages` were taken (the job's start, or the last top-up). */
+  tokensAtSnapshot?: number;
+  /** How the summary was written: "warm" (a continuation of the session's own KV) or "cold". */
+  summaryPath?: "warm" | "cold";
+  /** Top-ups of the parked state on the compactor (their total time is `timings.topUp`). */
+  topUps?: number;
   /** Estimated tokens of the compacted context that were left out of the prefill (after its last user turn). */
   unprefilledTokens?: number;
   stateId?: string;
@@ -245,7 +279,7 @@ export function swapDecision(input: {
   if (!job) return { swap: false, reason: "no-job", quiet: true };
   if (job.state === "skipped") return { swap: false, reason: `not-ready (${job.skipReason ?? "skipped"})` };
   if (TERMINAL.has(job.state) && job.state !== "failed") return { swap: false, reason: `job-${job.state}`, quiet: true };
-  const usable = job.state === "ready" || (input.config.useSummaryWithoutState && job.summary !== undefined && ["prefilling", "pushing", "failed"].includes(job.state));
+  const usable = job.state === "ready" || (input.config.useSummaryWithoutState && job.summary !== undefined && ["prefilling", "parked", "pushing", "failed"].includes(job.state));
   if (!usable) return { swap: false, reason: `not-ready (${job.state})` };
   if (input.epoch !== job.epoch) return { swap: false, reason: "compacted-since" };
   if (input.branchIds.length < job.pathIds.length || job.pathIds.some((id, i) => input.branchIds[i] !== id)) return { swap: false, reason: "branch-changed" };
@@ -253,7 +287,7 @@ export function swapDecision(input: {
   if (input.thinkingLevel !== job.thinkingLevel) return { swap: false, reason: `thinking-changed (${job.thinkingLevel} -> ${input.thinkingLevel})` };
   // What the context holds after the swap: the prefilled prefix, the compacted tail the prefill left out, and every
   // token the session has added since the job started. If that is still over the line, Pi has to compact for real.
-  const after = (job.prefillTokens ?? 0) + (job.unprefilledTokens ?? 0) + Math.max(0, tokens - job.tokensAtStart);
+  const after = (job.prefillTokens ?? 0) + (job.unprefilledTokens ?? 0) + Math.max(0, tokens - (job.tokensAtSnapshot ?? job.tokensAtStart));
   if (job.prefillTokens !== undefined && after >= t.swap) return { swap: false, reason: `still-too-big (~${after} tokens after the swap)` };
   return { swap: true };
 }
@@ -388,8 +422,122 @@ export function describeJob(job: Job): string {
   if (job.state !== "queued") parts.push(`t+${((job.history.at(-1)!.at - job.startedAt) / 1000).toFixed(1)}s`);
   if (job.state === "queued") parts.push(`at ${job.tokensAtStart} tokens, keeping from entry ${job.firstKeptEntryId}`);
   if (job.state === "prefilling") parts.push(`summary ${job.summary?.length ?? 0} chars`, `${job.messages?.length ?? 0} messages to prefill`);
+  if (job.state === "parked") parts.push(`state ${job.stateId} parked on the compactor: ${job.prefillTokens} tokens; topping up until the push line`);
   if (job.state === "pushing") parts.push(`state ${job.stateId} parked on the compactor: ${job.prefillTokens} tokens`);
   if (job.state === "ready") parts.push(Object.entries(job.timings).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)}s`).join(" "));
   if (job.error) parts.push(`error: ${job.error}`);
   return parts.join(", ");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Requests that continue a history.
+//
+// RustingStrata keeps a request's state after its history and reuses a parked state only when a prompt starts with all
+// of it (no partial reuse: the DeltaNet state is only valid at its own position). Both servers run with
+// `--preserve-thinking` (its default), so a history renders the same whatever follows it: every assistant turn keeps
+// its reasoning, and one more turn after the live messages - the warm summary's instruction, a top-up's new messages -
+// starts with exactly the live request's history. Under `--preserve-thinking false` the template drops the reasoning of
+// replies before the last user turn, `/v1/state/prefill` reports `trimmed`, and the extension falls back (the cold
+// summary; no top-up).
+
+/** The last message of a list as the provider rendered it, if it is an assistant turn: the server then continues that
+ * reply rather than keeping a history before a new one. */
+const endsOnAssistant = (messages: readonly unknown[]): boolean => (messages.at(-1) as { role?: unknown } | undefined)?.role === "assistant";
+
+/** Why a live message list cannot be exported for a warm summary, or undefined when it can. */
+export function warmBlocker(messages: readonly unknown[]): string | undefined {
+  if (!messages.length) return "no live request";
+  if (endsOnAssistant(messages)) return "the live request ends on an assistant turn";
+  if (hasImage(messages)) return "an image in the live history";
+  return undefined;
+}
+
+/** Where the push happens: `pushLeadTokens` before the swap line, never before the start line. */
+export function pushLine(config: Pick<BackgroundCompactionConfig, "pushLeadTokens">, t: Thresholds): number {
+  return Math.max(t.start, t.swap - config.pushLeadTokens);
+}
+
+/** Whether a top-up is due: the context grew `topUpMinTokens` since the last snapshot, or it reached the push line. */
+export function topUpDue(input: { config: Pick<BackgroundCompactionConfig, "topUpMinTokens" | "pushLeadTokens">; job: Job; tokens: number | null | undefined; thresholds: Thresholds }): "push" | "top-up" | undefined {
+  const { config, job, tokens, thresholds: t } = input;
+  if (job.state !== "parked" || typeof tokens !== "number") return undefined;
+  if (tokens >= pushLine(config, t)) return "push";
+  if (tokens - (job.tokensAtSnapshot ?? job.tokensAtStart) >= config.topUpMinTokens) return "top-up";
+  return undefined;
+}
+
+/**
+ * Pi's summarisation request split into the part that carries the history (which the warm path replaces with the live
+ * conversation itself) and the instructions after it. `history`: Pi's main summary (`<conversation>...</conversation>`,
+ * then an optional `<previous-summary>`, then the prompt); `turn-prefix`: the split-turn summary (`# Conversation`,
+ * then `# Instructions`). Undefined for a text in neither shape (a newer Pi): the caller falls back to the cold path.
+ */
+export function splitSummaryPrompt(text: string): { kind: "history" | "turn-prefix"; instructions: string } | undefined {
+  if (text.startsWith("<conversation>\n")) {
+    const end = text.lastIndexOf("\n</conversation>\n\n");
+    if (end < 0) return undefined;
+    return { kind: "history", instructions: text.slice(end + "\n</conversation>\n\n".length) };
+  }
+  if (text.startsWith("# Conversation\n")) {
+    const end = text.lastIndexOf("\n\n# Instructions\n");
+    if (end < 0) return undefined;
+    return { kind: "turn-prefix", instructions: text.slice(end + "\n\n# Instructions\n".length) };
+  }
+  return undefined;
+}
+
+/** The text of a summarisation request's user turn (Pi's context: its summariser system message, then that turn). */
+export function summaryPromptText(context: { messages?: unknown[] } | undefined): string {
+  const messages = (context?.messages ?? []) as Array<{ role?: unknown; content?: unknown }>;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) return m.content.map((part: any) => (part?.type === "text" ? String(part.text ?? "") : "")).join("");
+  }
+  return "";
+}
+
+/** A message named for the model by its role and its first words, to mark where the summary stops. */
+export function messageSnippet(message: unknown, chars = 160): string {
+  const m = message as { role?: unknown; content?: unknown; toolName?: unknown } | null;
+  const role = String(m?.role ?? "message");
+  let text = "";
+  if (typeof m?.content === "string") text = m.content;
+  else if (Array.isArray(m?.content)) {
+    text = m.content
+      .map((part: any) => (part?.type === "text" ? part.text : part?.type === "toolCall" ? `${part.name}(${JSON.stringify(part.arguments ?? {})})` : ""))
+      .filter(Boolean)
+      .join(" ");
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  const label = role === "toolResult" ? `tool result${m?.toolName ? ` (${String(m.toolName)})` : ""}` : role === "assistant" ? "assistant message" : `${role} message`;
+  return `the ${label} that begins "${text.slice(0, chars)}${text.length > chars ? "…" : ""}"`;
+}
+
+export const WARM_HEADER =
+  "[Context compaction, not a message from the user. Do NOT continue the task, do NOT call any tools and do NOT answer questions from the conversation: ONLY write the summary described below.]";
+
+/**
+ * The final user turn of a warm summary: the scope (which part of the conversation above the summary covers, since the
+ * rest stays in the context verbatim after it) and Pi's own instructions, unchanged, so the summary keeps Pi's format.
+ */
+export function warmInstruction(kind: "history" | "turn-prefix", instructions: string, scope: { from?: string; until: string }): string {
+  const range =
+    kind === "history"
+      ? `Summarize the conversation above from its start up to, but not including, ${scope.until}. That message and everything after it stays in the context verbatim after your summary, so leave it out.`
+      : `Summarize only the messages above from ${scope.from ?? "the start of the current turn"} up to, but not including, ${scope.until}. They are the start of a turn that is being cut: everything before them is summarized separately, everything from ${scope.until.replace(/^the /, "that ")} on stays verbatim.`;
+  return `${WARM_HEADER}\n\n${range}\n\n${instructions}`;
+}
+
+/** The warm summary request: the live request's render fields and messages, plus the instruction turn. `tool_choice: "none"` only stops the server parsing calls; the tools stay in the prompt. */
+export function warmSummaryBody(livePayload: Record<string, unknown>, liveMessages: unknown[], instruction: string, options: { maxTokens: number; thinkingBudget: number }): Record<string, unknown> {
+  const body = prefillBody(livePayload, [...liveMessages, { role: "user", content: instruction }]);
+  return {
+    ...body,
+    stream: false,
+    tool_choice: "none",
+    max_tokens: options.maxTokens,
+    ...(options.thinkingBudget > 0 ? { thinking_budget: options.thinkingBudget } : {}),
+  };
 }
