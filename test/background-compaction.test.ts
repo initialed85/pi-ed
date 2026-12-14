@@ -20,6 +20,7 @@ import {
   acquireSlot,
   cutAtLastUserTurn,
   defaultConfig,
+  describeDifference,
   firstDifference,
   hasImage,
   loadConfig,
@@ -31,6 +32,7 @@ import {
   swapDecision,
   thresholds,
   transition,
+  withLiveSystemMessage,
   type BackgroundCompactionConfig,
   type Job,
 } from "../lib/background-compaction.ts";
@@ -146,6 +148,19 @@ describe("state machine and policy", () => {
     expect(prefillBody({ model: "q", stream: true, stream_options: {}, tools: [1], reasoning_effort: "high", messages: [0] }, [9])).toEqual({ model: "q", tools: [1], reasoning_effort: "high", messages: [9] });
   });
 
+  it("leads with the live system message, and only replaces a system message with a system message", () => {
+    const rendered = [{ role: "system", content: "transcript order" }, { role: "user", content: "u" }];
+    expect(withLiveSystemMessage(rendered, [{ role: "system", content: "forced" }, { role: "user", content: "old" }])).toEqual([{ role: "system", content: "forced" }, { role: "user", content: "u" }]);
+    expect(withLiveSystemMessage(rendered, [{ role: "user", content: "no system prompt" }])).toEqual(rendered);
+    expect(withLiveSystemMessage(rendered, undefined)).toEqual(rendered);
+    expect(withLiveSystemMessage([{ role: "user", content: "u" }], [{ role: "system", content: "s" }])).toEqual([{ role: "user", content: "u" }]);
+  });
+
+  it("describes where two messages first differ", () => {
+    const line = describeDifference({ content: "abcdef" }, { content: "abcXef" }, 3);
+    expect(line).toBe(`expected 20 chars, actual 20 chars, first difference at 15: expected "abcdef" actual "abcXef"`);
+  });
+
   it("hands out at most maxConcurrent slots across processes, and takes over a dead owner's", () => {
     const dir = tempDir();
     const first = acquireSlot(dir, 1, 101, () => true);
@@ -203,9 +218,9 @@ function withImage(branch: Array<Record<string, any>>, n: number): Array<Record<
 }
 
 /** What the session's provider sends for this branch: the system message, then Pi's projection, rendered. */
-async function renderBranch(branch: Array<Record<string, any>>): Promise<Record<string, any>> {
+async function renderBranch(branch: Array<Record<string, any>>, system: Record<string, unknown> = SYSTEM): Promise<Record<string, any>> {
   let payload: Record<string, any> | undefined;
-  const stream = streamSimple(MODEL as never, { messages: [{ ...SYSTEM, toolsAdded: TOOLS }, ...convertToLlm(buildSessionProjection(branch as never).messages)] } as never, {
+  const stream = streamSimple(MODEL as never, { messages: [{ ...system, toolsAdded: TOOLS }, ...convertToLlm(buildSessionProjection(branch as never).messages)] } as never, {
     reasoning: "high",
     apiKey: "k",
     onPayload: (built: unknown) => {
@@ -228,7 +243,12 @@ async function loadRealPrepare() {
   return ((await import(file)) as { prepareCompaction: (entries: unknown[], settings: unknown) => any }).prepareCompaction;
 }
 
-async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {}) {
+/**
+ * `forcedSystem`: what a `before_agent_start` handler returning `systemPrompt` does (pi-team-room). Pi projects that
+ * text onto the request after the context handlers, so `context_with_system` still sees the transcript's structured
+ * system message while the provider sends the forced one.
+ */
+async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {}, forcedSystem?: string) {
   const home = tempDir();
   process.env.PI_CODING_AGENT_DIR = home;
   mkdirSync(path.join(home, ".pi"), { recursive: true });
@@ -279,7 +299,7 @@ async function setUpFixture(overrides: Partial<BackgroundCompactionConfig> = {})
   };
   /** A provider request as the agent makes it: both witness hooks, from the branch as it stands. */
   const request = async () => {
-    const payload = await renderBranch(branch);
+    const payload = await renderBranch(branch, forcedSystem === undefined ? SYSTEM : { ...SYSTEM, content: forcedSystem });
     await fire("context_with_system", { messages: [{ ...SYSTEM, toolsAdded: TOOLS }] });
     await fire("before_provider_request", { payload });
     return payload;
@@ -349,6 +369,56 @@ describe("background compaction, end to end against Pi's own projection and prov
     await f.fire("message_end", { message: { role: "assistant", usage: { input: 300, cacheRead: 4321, cacheWrite: 0 } } });
     await f.waitForLog(/4321 of 4621 prompt tokens came from cache; 4321 tokens were prefilled/);
     await f.waitForLog(/job 1 verified/);
+  });
+
+  it("prefills the live system message when a before_agent_start handler forces the prompt", async () => {
+    const forced = `${SYSTEM.content}\n\n## Shared team room\nUse team_room only for meaningful updates.`;
+    const f = await setUpFixture({}, forced);
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    const live = await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 pushing/);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+
+    const body = f.prefills[0]!;
+    expect(body.messages[0]).toEqual(live.messages[0]);
+    expect(body.messages[0].content).toContain("## Shared team room");
+    await f.waitForLog(/job 1: the rendered system message differs from the live one; prefilling with the live one/);
+    await f.waitForLog(/job 1: system message, rendered vs live: expected \d+ chars, actual \d+ chars, first difference at \d+: .*Shared team room/);
+    expect(f.logLines().some((line) => /the prefill does not start with the live system message/.test(line))).toBe(false);
+
+    f.extend(7, 150);
+    await f.request();
+    const draft = (await f.turnEnd(11500))?.entries?.at(-1);
+    expect(draft).toMatchObject({ type: "compaction" });
+    const branch = f.getBranch();
+    f.setBranch([...branch, { ...draft, id: "c1", parentId: branch.at(-1)!.id, timestamp: new Date().toISOString(), tokensBefore: 11500 }]);
+    f.extend(8, 10);
+    const after = await f.request();
+    expect(firstDifference(body.messages, after.messages)).toBe(-1);
+    await f.waitForLog(/first request after the swap starts with the \d+ prefilled messages, byte for byte/);
+  });
+
+  it("logs where message 0 differs when the request after the swap does not start with the prefill", async () => {
+    const f = await setUpFixture({}, "forced prompt v1");
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 pushing/);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    f.extend(7, 150);
+    await f.request();
+    const draft = (await f.turnEnd(11500))?.entries?.at(-1);
+    const branch = f.getBranch();
+    f.setBranch([...branch, { ...draft, id: "c1", parentId: branch.at(-1)!.id, timestamp: new Date().toISOString(), tokensBefore: 11500 }]);
+    f.extend(8, 10);
+    // The prompt changed between the job's snapshot and the swap: a genuinely volatile system prompt.
+    const payload = await renderBranch(f.getBranch(), { ...SYSTEM, content: "forced prompt v2" });
+    await f.fire("before_provider_request", { payload });
+    await f.waitForLog(/job 1: MISMATCH after the swap: message 0 differs/);
+    await f.waitForLog(/job 1: message 0, prefilled vs sent: expected \d+ chars, actual \d+ chars, first difference at \d+: .*forced prompt v1.*forced prompt v2/);
   });
 
   it("falls back to Pi's compaction when the job is not ready at the swap line", async () => {

@@ -290,6 +290,38 @@ export function firstDifference(expected: readonly unknown[], actual: readonly u
   return -1;
 }
 
+const isSystemRole = (message: unknown): boolean => {
+  const role = (message as { role?: unknown } | null)?.role;
+  return role === "system" || role === "developer";
+};
+
+/**
+ * `rendered` with its leading system message replaced by the live request's.
+ *
+ * The extension renders the post-compaction context from the system message `context_with_system` saw, but that is
+ * not what the provider sends: a `before_agent_start` handler that returns `systemPrompt` (pi-team-room appends its
+ * "## Shared team room" block that way) makes Pi project a forced head onto the request after the context handlers
+ * run, and that forced text is built from freshly ordered sections, while the transcript's message replays them in
+ * the order they were first recorded. The live payload's message 0 is what the request after the swap carries too
+ * (Pi rebuilds the same head for it), so the prefill uses it, the same way it uses the live tools.
+ */
+export function withLiveSystemMessage<T>(rendered: readonly T[], liveMessages: readonly unknown[] | undefined): T[] {
+  const live = liveMessages?.[0];
+  if (!rendered.length || !isSystemRole(rendered[0]) || !isSystemRole(live)) return [...rendered];
+  return [JSON.parse(JSON.stringify(live)) as T, ...rendered.slice(1)];
+}
+
+/** Where two messages first differ, for the log: both lengths (as JSON), the offset and `radius` characters either
+ * side of it from each. Only ever called on system messages, whose text is not transcript content. */
+export function describeDifference(expected: unknown, actual: unknown, radius = 200): string {
+  const a = JSON.stringify(expected) ?? "undefined";
+  const b = JSON.stringify(actual) ?? "undefined";
+  let at = 0;
+  while (at < a.length && at < b.length && a[at] === b[at]) at++;
+  const around = (text: string) => JSON.stringify(text.slice(Math.max(0, at - radius), at + radius));
+  return `expected ${a.length} chars, actual ${b.length} chars, first difference at ${at}: expected ${around(a)} actual ${around(b)}`;
+}
+
 /** The fields of a provider body that change the rendered prompt (see compaction-summary-guard's RENDER_FIELDS). */
 export const RENDER_FIELDS = ["chat_template_kwargs", "chat_template_args", "reasoning_effort", "reasoning", "thinking", "thinking_budget", "thinking_token_budget", "tools"] as const;
 

@@ -13,7 +13,8 @@
  *    compaction, sent to a copy of the session's model pointed at the compactor.
  * 3. It builds the context Pi would have after that compaction (`buildSessionProjection` over the branch plus a
  *    preview compaction entry), renders it through the session's own provider (`onPayload`, thrown before anything
- *    leaves), so the messages are byte for byte what Pi will send, and cuts it at its last user turn.
+ *    leaves), so the messages are byte for byte what Pi will send, puts the live request's system message first (a
+ *    forced prompt from `before_agent_start` reaches only the provider payload), and cuts it at its last user turn.
  * 4. `POST /v1/state/prefill` on the compactor with the live request's own tools, reasoning_effort and template flags,
  *    then `POST /v1/state/{id}/push` to the main box.
  * 5. At the `turn_end` (or `agent_before_settle`) where the context reaches Pi's threshold less a margin, if the job is
@@ -39,6 +40,7 @@ import {
   acquireSlot,
   agentDir,
   cutAtLastUserTurn,
+  describeDifference,
   describeJob,
   firstDifference,
   hasImage,
@@ -53,6 +55,7 @@ import {
   swapDecision,
   thresholds,
   transition,
+  withLiveSystemMessage,
   type BackgroundCompactionConfig,
   type Job,
   type JobState,
@@ -195,7 +198,8 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
     let pendingCheck: { fields: AnyRecord; prefixChecked: boolean } | undefined;
     let shuttingDown = false;
 
-    const log = (line: string): void => {
+    /** `fileOnly` keeps a long diagnostic out of the UI. */
+    const log = (line: string, fileOnly = false): void => {
       let sid = "--------";
       try {
         sid = String(latestCtx?.sessionManager?.getSessionId?.() ?? sid).slice(0, 8);
@@ -208,6 +212,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       } catch {
         // Logging is not worth failing a turn for.
       }
+      if (fileOnly) return;
       try {
         latestCtx?.ui?.notify?.(`Background compaction: ${line}`, "info");
       } catch {
@@ -294,8 +299,9 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
     type Compaction = { summary: string; firstKeptEntryId: string; tokensBefore: unknown; details: unknown };
 
     /** The messages a job prefills for `compaction`: the context Pi will build once it is appended (Pi's own
-     * projection), rendered by the session's provider and cut at its last user turn. The pre-check before the summary
-     * and the prefill after it both come through here, so the check sees exactly what would be sent. */
+     * projection), rendered by the session's provider, led by the live request's own system message (see
+     * `withLiveSystemMessage`) and cut at its last user turn. The pre-check before the summary and the prefill after it
+     * both come through here, so the check sees exactly what would be sent. */
     const prefillMessages = async (target: Job, v: View, snapshot: Snapshot, compaction: Compaction) => {
       const preview = {
         type: "compaction",
@@ -307,9 +313,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       };
       const projection = buildSessionProjection([...snapshot.branch, preview] as never, preview.id);
       const rendered = await render(v, [snapshot.system, ...convertToLlm(projection.messages)]);
-      const messages = cutAtLastUserTurn(rendered.messages as AnyRecord[]);
+      const renderedSystem = (rendered.messages as AnyRecord[])[0];
+      const messages = cutAtLastUserTurn(withLiveSystemMessage(rendered.messages as AnyRecord[], snapshot.live.messages));
       if (!messages) throw new Error("the compacted context has no user turn to end on");
-      return { rendered, messages };
+      return { rendered, messages, renderedSystem };
     };
 
     const run = async (target: Job, v: View, snapshot: Snapshot): Promise<void> => {
@@ -329,7 +336,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         const result = await runCompact(snapshot.prep as never, compactor as never, config.compactorKey, undefined, undefined, signal, config.summaryThinking as never);
         target.timings.summary = Date.now() - at;
 
-        const { rendered, messages } = await prefillMessages(target, v, snapshot, {
+        const { rendered, messages, renderedSystem } = await prefillMessages(target, v, snapshot, {
           summary: result.summary,
           firstKeptEntryId: result.firstKeptEntryId,
           tokensBefore: result.tokensBefore,
@@ -337,7 +344,12 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         });
         const drift = renderFieldsDiffer(rendered, snapshot.live);
         if (drift.length) log(`job ${target.id}: the rendered request differs from the live one in ${drift.join(", ")}; prefilling with the live values`);
-        if (firstDifference([snapshot.live.messages?.[0]], messages) !== -1) log(`job ${target.id}: the rendered system message differs from the live one; the swap will be checked`);
+        const liveSystem = snapshot.live.messages?.[0];
+        if (firstDifference([liveSystem], [renderedSystem]) !== -1) {
+          log(`job ${target.id}: the rendered system message differs from the live one; prefilling with the live one`);
+          log(`job ${target.id}: system message, rendered vs live: ${describeDifference(renderedSystem, liveSystem)}`, true);
+        }
+        if (firstDifference([liveSystem], messages) !== -1) log(`job ${target.id}: the prefill does not start with the live system message; the swap will be checked`);
         const unprefilledTokens = Math.ceil(JSON.stringify((rendered.messages as unknown[]).slice(messages.length)).length / 4);
         if (!move(target, "prefilling", { summary: result.summary, details: result.details, usage: result.usage, messages, unprefilledTokens })) return;
 
@@ -443,7 +455,12 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       const at = firstDifference(job.messages, payload.messages);
       const fields = renderFieldsDiffer(payload, pendingCheck.fields);
       if (at === -1 && !fields.length) log(`job ${job.id}: the first request after the swap starts with the ${job.messages.length} prefilled messages, byte for byte`);
-      else log(`job ${job.id}: MISMATCH after the swap: ${at === -1 ? "messages match" : `message ${at} differs`}${fields.length ? `, render fields differ: ${fields.join(", ")}` : ""}; expect a cache miss`);
+      else {
+        log(`job ${job.id}: MISMATCH after the swap: ${at === -1 ? "messages match" : `message ${at} differs`}${fields.length ? `, render fields differ: ${fields.join(", ")}` : ""}; expect a cache miss`);
+        // The system message's text is fine in the log; any other message is the session's own content, so only its size.
+        if (at === 0) log(`job ${job.id}: message 0, prefilled vs sent: ${describeDifference(job.messages[0], payload.messages[0])}`, true);
+        else if (at > 0) log(`job ${job.id}: message ${at}, prefilled ${JSON.stringify(job.messages[at]).length} chars vs sent ${JSON.stringify(payload.messages[at] ?? null).length} chars`, true);
+      }
     }) as never);
 
     pi.on("message_end", ((event: AnyRecord, ctx: AnyRecord) => {
