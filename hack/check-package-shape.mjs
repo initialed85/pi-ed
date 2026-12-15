@@ -35,6 +35,17 @@ const EXPECTED_EXTENSIONS = [
   // The guard retries a summarisation; this is what makes the compaction happen while nobody is waiting for it.
   // Both are in the load path and the idle path depends on the guard honouring the marker the scheduler asks for.
   "idle-compaction.ts",
+  // Compaction as a turn-boundary swap rather than an answer to `session_before_compact`: the last handler of that
+  // event wins, so a pod running pi-vcc would overwrite anything answering it. Its prefill has to match the live
+  // request byte for byte, which is why it also watches `context_with_system` and `before_provider_request`.
+  "background-compaction.ts",
+  // The two ends of a compaction's clock. `session_before_compact` stamps the start and returns nothing, so whoever
+  // actually produces the summary keeps doing it; `session_compact_failed` clears the stamp so a later success is not
+  // measured from a start that belonged to something else. It reports duration, which nothing else measures.
+  "compaction-timing.ts",
+  // Applies the deterministic prep to live sessions as `context_edit` entries, and `/prep` is its status, dry run and
+  // per-session switch. Context edits can only be appended at a turn boundary, hence the same two events.
+  "context-prep.ts",
   "loop-guard.ts",
   "plan.ts",
   "queue-reload.ts",

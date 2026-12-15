@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -408,6 +409,27 @@ async function load(name: string): Promise<FakePi> {
 describe("extensions directory", () => {
   it("contains exactly the files this suite knows about", () => {
     expect(readdirSync(EXTENSIONS_DIR).sort()).toEqual(FILES.filter((name) => !PARKED.includes(name)).sort());
+  });
+
+  it("agrees with the package-shape guard that CI runs", () => {
+    // Two pinned lists of the same directory, one here and one in hack/check-package-shape.mjs, and the comment in that
+    // file claimed they "agree by being read together". Nothing asserted it, so they drifted: adding an extension here
+    // alone left CI's package-shape step failing on `unexpected ...` while this suite stayed green. The drift reached
+    // master and cost a round trip through Woodpecker to notice.
+    //
+    // So the guard is run rather than re-implemented here. It is the thing CI actually gates on, and running it means
+    // this suite fails for the same reason CI does instead of passing next to it.
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    let stdout = "";
+    let verdict = "";
+    try {
+      stdout = execFileSync("node", ["./hack/check-package-shape.mjs"], { cwd: root, encoding: "utf8" });
+    } catch (error: any) {
+      verdict = String(error.stderr ?? error.message ?? "");
+    }
+    // The stderr carries the missing/unexpected names, so a failure here says which extension to reconcile.
+    expect(verdict, `package-shape guard rejected the extensions directory: ${verdict.trim()}`).toBe("");
+    expect(stdout).toMatch(/ok: \d+ extensions discovered/);
   });
 
   it("keeps the parked directory explainable even when it holds nothing", () => {
