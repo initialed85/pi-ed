@@ -54,6 +54,9 @@ const EXPECTED_EXTENSIONS = [
   // transcript does not keep, so without this file a cache observation cannot be joined to a session at all.
   "rooter-route.ts",
   "schedule.ts",
+  // Ed's Slack bridge (slack-channel) reaches the session named "slack" through this. Inert unless PI_SLACK_HUB_URL and
+  // PI_SLACK_HUB_TOKEN are set: no tool, no connection, nothing in the prompt.
+  "slack-hub.ts",
   "searxng.ts",
   "session-commands.ts",
   "session-markers.ts",

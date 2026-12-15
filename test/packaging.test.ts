@@ -219,6 +219,17 @@ const EXPECTED: Record<string, Surface> = {
     messageRenderers: ["schedule-run"],
     entryRenderers: ["schedule"],
   },
+  "slack-hub.ts": {
+    // Connects when the session is (or is renamed to) the one the bridge talks to, and hangs up on shutdown.
+    events: ["session_start", "session_info_changed", "session_shutdown"],
+    tools: [],
+    // Only on a pod configured with PI_SLACK_HUB_URL and PI_SLACK_HUB_TOKEN.
+    conditionalTools: ["slack"],
+    commands: [],
+    flags: [],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
   "searxng.ts": {
     events: [],
     // The whole point of this file is that it replaces the built-in tool of the same name.
