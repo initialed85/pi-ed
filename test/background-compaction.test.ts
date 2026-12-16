@@ -7,19 +7,32 @@
  *     through the real openai-completions provider and Pi's real projection: the prefill from the job, and the first
  *     request after the compaction entry the swap appended. A cache hit needs the second to start with the first.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { buildSessionProjection, compact as realCompact, convertToLlm } from "@earendil-works/pi-coding-agent";
+
+/** compaction-summary-guard calls Pi's compact() directly; the order tests give it a summary of its own. */
+const guardCompact = vi.hoisted(() => ({ impl: undefined as undefined | ((...args: any[]) => unknown) }));
+vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, any>>();
+  return { ...actual, compact: (...args: any[]) => (guardCompact.impl ? guardCompact.impl(...args) : actual.compact(...args)) };
+});
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { createFakePi } from "./harness.ts";
 import { createBackgroundCompaction } from "../extensions/background-compaction.ts";
 import {
   JOB_EVENT,
   acquireSlot,
+  carryHookFileLists,
+  classifyReading,
   cutAtLastUserTurn,
+  resolveRetrySettings,
+  decisionTokens,
+  shouldHold,
+  staleReason,
   failureReason,
   jobEvent,
   swapBlockerCode,
@@ -52,6 +65,12 @@ import {
 } from "../lib/background-compaction.ts";
 
 let dirs: string[] = [];
+// vitest.config turns pi-ed's compaction experiments on for the whole suite; here they mean "the summary guard answers
+// session_before_compact too", which only the tests about that ask for.
+beforeEach(() => {
+  delete process.env.PI_ED_COMPACTION_EXPERIMENTS;
+  guardCompact.impl = undefined;
+});
 afterEach(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   dirs = [];
@@ -267,62 +286,92 @@ async function loadRealPrepare() {
 async function setUpFixture(
   overrides: Partial<BackgroundCompactionConfig> = {},
   forcedSystem?: string,
-  options: { server?: (url: string, body: any) => Promise<unknown> | unknown; realCompact?: boolean } = {},
+  options: {
+    server?: (url: string, body: any) => Promise<unknown> | unknown;
+    realCompact?: boolean;
+    /** Pi's own summary in the race: a fake, or "real" for Pi's own compact() over the registry's stream function. */
+    piCompact?: ((prep: any, signal: AbortSignal) => Promise<unknown>) | "real";
+    /** The model registry's streamSimple (the runtime's), for the race's real compact(). */
+    registryStream?: (model: any, context: any, options: any) => unknown;
+    /** The session's model (a custom provider such as rooter/auto). */
+    model?: Record<string, unknown>;
+    settings?: Record<string, unknown>;
+    /** Load compaction-summary-guard into the same Pi, before or after this extension. */
+    guard?: "before" | "after";
+  } = {},
 ) {
   const home = tempDir();
   process.env.PI_CODING_AGENT_DIR = home;
   mkdirSync(path.join(home, ".pi"), { recursive: true });
   // Pi compacts at 20000 - 8000 = 12000 tokens and keeps ~1500 recent ones.
-  writeFileSync(path.join(home, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 8000, keepRecentTokens: 1500 } }));
+  writeFileSync(path.join(home, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 8000, keepRecentTokens: 1500 }, ...options.settings }));
   const cfg = config({ startTokens: 6000, swapMarginTokens: 1000, logFile: path.join(home, "bgc.log"), eventSink: path.join(home, "container.log"), ...overrides });
 
   const fakeSummary = (prep: any) => ({ summary: "## Goal\nKeep going.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] } });
   const prefills: Array<Record<string, any>> = [];
   const pushes: Array<Record<string, any>> = [];
   const compacts: unknown[] = [];
+  /** Pi's own summary, as session_before_compact writes it for the race: (preparation, its signal). */
+  const piCompacts: Array<{ prep: any; signal: AbortSignal; args: any[] }> = [];
   const parked = { id: "st1", tokens: 4321 };
   let releasePush: () => void = () => {};
   const pushGate = new Promise<void>((resolve) => (releasePush = resolve));
   const pi = createFakePi();
+  const guard = options.guard ? (await import("../extensions/compaction-summary-guard.ts")).default : undefined;
+  if (options.guard === "before") guard!(pi as never);
   createBackgroundCompaction({
     config: cfg,
     prepareCompaction: await loadRealPrepare(),
-    compact: (options.realCompact
-      ? // Pi's own compact() when the warm path hands it a stream function; the cold path (no stream function) would
-        // reach a real server, so it gets the fake below.
-        (async (prep: any, ...rest: any[]) => (compacts.push(prep), rest[6] ? (realCompact as any)(prep, ...rest) : fakeSummary(prep)))
-      : async (prep: any) => (compacts.push(prep), fakeSummary(prep))) as never,
-    postJson: async (url, _key, body) => {
+    compact: (async (prep: any, ...rest: any[]) => {
+      // Pi's own summary (the race in session_before_compact) goes to the session's model; the job's to the compactor.
+      if (rest[0]?.baseUrl === MODEL.baseUrl) {
+        piCompacts.push({ prep, signal: rest[4], args: rest });
+        if (options.piCompact === "real") return (realCompact as any)(prep, ...rest);
+        return options.piCompact ? options.piCompact(prep, rest[4]) : { ...fakeSummary(prep), summary: "## Goal\nPi's own.\n" };
+      }
+      compacts.push(prep);
+      // Pi's own compact() when the warm path hands it a stream function; the cold path (no stream function) would
+      // reach a real server, so it gets the fake.
+      return options.realCompact && rest[6] ? (realCompact as any)(prep, ...rest) : fakeSummary(prep);
+    }) as never,
+    postJson: async (url, _key, body, signal) => {
       const answer = await options.server?.(url, body);
       if (answer !== undefined) return answer as Record<string, any>;
       if (url.endsWith("/v1/state/prefill")) {
         prefills.push(body as Record<string, any>);
         return parked;
       }
-      pushes.push({ url, body });
+      pushes.push({ url, body, signal });
       await pushGate;
       return { imported: true };
     },
     getJson: async (url) => (url.endsWith("/v1/models") ? { data: [{ id: MODEL.id }] } : { states: [parked] }),
     slotDir: path.join(home, "slots"),
     slotPollMs: 5,
+    waitPollMs: 5,
   })(pi as never);
+  if (options.guard === "after") guard!(pi as never);
 
   let branch: Array<Record<string, any>> = [];
   let tokens = 0;
   const ctx: Record<string, any> = {
     cwd: home,
-    model: MODEL,
+    model: options.model ?? MODEL,
     thinkingLevel: "high",
     ui: { notify: () => {} },
     getContextUsage: () => ({ tokens, contextWindow: MODEL.contextWindow, percent: (tokens / MODEL.contextWindow) * 100 }),
     sessionManager: { getBranch: () => branch, getSessionId: () => "sess-1234" },
-    modelRegistry: { streamSimple: (model: unknown, context: unknown, options: unknown) => streamSimple(model as never, context as never, options as never) },
+    modelRegistry: {
+      streamSimple: (model: unknown, context: unknown, streamOptions: unknown) =>
+        options.registryStream?.(model, context, streamOptions) ?? streamSimple(model as never, context as never, streamOptions as never),
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: {} }),
+    },
   };
   const fire = async (event: string, payload: Record<string, any>) => {
     const results = [];
     for (const handler of pi.handlersFor(event)) results.push(await handler(payload, ctx));
-    return results.find((r) => r !== undefined);
+    // Pi keeps the last answer (ExtensionRunner.emit); every other event here has one answering handler.
+    return results.filter((r) => r !== undefined).at(-1);
   };
   /** A provider request as the agent makes it: both witness hooks, from the branch as it stands. */
   const request = async () => {
@@ -373,7 +422,13 @@ async function setUpFixture(
   const extendToToolResult = (n: number, words: number) => {
     branch = [...branch, ...exchange(branch.at(-1)?.id ?? null, n, words).slice(0, 3)];
   };
-  return { fire, request, turnEnd, waitForLog, logLines, events, waitForEvent, extend, extendToToolResult, prefills, pushes, compacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
+  const prepare = await loadRealPrepare();
+  /** Pi's threshold compaction starting: session_before_compact as `_runAutoCompaction` emits it, at `at` tokens. */
+  const piCompaction = (at: number, signal: AbortSignal = new AbortController().signal) => {
+    tokens = at;
+    return fire("session_before_compact", { reason: "threshold", preparation: prepare(branch, { enabled: true, reserveTokens: 8000, keepRecentTokens: 1500 }), branchEntries: branch, willRetry: false, signal });
+  };
+  return { fire, request, turnEnd, piCompaction, waitForLog, logLines, events, waitForEvent, extend, extendToToolResult, prefills, pushes, compacts, piCompacts, releasePush, getBranch: () => branch, setBranch: (b: typeof branch) => (branch = b) };
 }
 
 describe("background compaction, end to end against Pi's own projection and provider", () => {
@@ -990,5 +1045,284 @@ describe("bc_job events", () => {
     await f.request();
     await f.turnEnd(7000);
     expect(await f.waitForEvent()).toMatchObject({ result: "failed", reason: "push_failed", ended_in: "pushing" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pi's own compaction: handing it the job, racing it, and what a job nobody can use stops doing.
+
+describe("swap timing policy", () => {
+  const t = { pi: 10000, start: 6000, swap: 9000 };
+  const job = (patch: Partial<Job> = {}): Job =>
+    Object.assign(newJob({ id: "1", epoch: "root", pathIds: ["a", "b"], firstKeptEntryId: "b", tokensAtStart: 6500, model: "strata/q", thinkingLevel: "high" }), patch);
+  const here = { branchIds: ["a", "b", "c"], epoch: "root", model: "strata/q", thinkingLevel: "high" };
+
+  it("knows when a job can no longer be swapped in, whatever it finishes as", () => {
+    expect(staleReason(job(), here)).toBeUndefined();
+    expect(staleReason(job(), { ...here, branchIds: ["a", "x"] })).toBe("branch-changed");
+    expect(staleReason(job(), { ...here, epoch: "c1" })).toBe("compacted-since");
+    expect(staleReason(job(), { ...here, model: "strata/other" })).toMatch(/^model-changed/);
+    expect(staleReason(job(), { ...here, thinkingLevel: "off" })).toMatch(/^thinking-changed/);
+  });
+
+  it("holds Pi only for a job whose summary is written, inside the window, until its deadline", () => {
+    const config = { waitMs: 90_000 };
+    expect(shouldHold({ config, job: job({ state: "summarizing" }), tokens: 9500, contextWindow: 12000 })).toBe(false);
+    for (const state of ["prefilling", "parked", "pushing"] as const) expect(shouldHold({ config, job: job({ state }), tokens: 9500, contextWindow: 12000 })).toBe(true);
+    expect(shouldHold({ config, job: job({ state: "pushing" }), tokens: 12000, contextWindow: 12000 })).toBe(false);
+    expect(shouldHold({ config: { waitMs: 0 }, job: job({ state: "pushing" }), tokens: 9500, contextWindow: 12000 })).toBe(false);
+    expect(shouldHold({ config, job: job({ state: "pushing", holdUntil: 1000 }), tokens: 9500, contextWindow: 12000, now: 2000 })).toBe(false);
+  });
+
+  it("tells Pi's whole-context estimate past the window from a genuine overflow, and decides on each accordingly", () => {
+    // Within the window: whatever its source, the reading is the size.
+    expect(classifyReading(11000, 12000, { usageTokens: 9000, wholeContextEstimate: false })).toBe("within-window");
+    expect(classifyReading(null, 12000, { wholeContextEstimate: true })).toBe("within-window");
+    // Past it, on Pi's chars/4 estimate of everything (a context edit or compaction since the measured reply, or none).
+    expect(classifyReading(1_289_438, 12000, { usageTokens: 9000, wholeContextEstimate: true })).toBe("estimate-past-window");
+    expect(classifyReading(1_289_438, 12000, { wholeContextEstimate: false })).toBe("estimate-past-window");
+    // Past it, on a measured reply plus what has been added since: that is what will be sent.
+    expect(classifyReading(25000, 12000, { usageTokens: 11000, wholeContextEstimate: false })).toBe("overflow");
+
+    expect(decisionTokens(1_289_438, t, "estimate-past-window")).toBe(t.pi);
+    expect(decisionTokens(1_289_438, t, "estimate-past-window", true)).toBe(t.pi);
+    expect(decisionTokens(25000, t, "overflow")).toBe(25000);
+    expect(decisionTokens(25000, t, "overflow", true)).toBe(25000);
+    expect(decisionTokens(8000, t, "within-window")).toBe(8000);
+    expect(decisionTokens(null, t, "within-window")).toBeNull();
+    // Pi has decided to compact: at least the swap line.
+    expect(decisionTokens(8000, t, "within-window", true)).toBe(t.swap);
+    expect(decisionTokens(9500, t, "within-window", true)).toBe(9500);
+    expect(decisionTokens(null, t, "within-window", true)).toBe(t.pi);
+
+    // The invariant this buys: an estimate never refuses a ready job as too big; a genuine overflow still can.
+    const ready = job({ state: "ready", prefillTokens: 2000, tokensAtSnapshot: 7000 });
+    const at = (tokens: number | null | undefined) => swapDecision({ config: { useSummaryWithoutState: false }, job: ready, ...here, tokens, thresholds: t });
+    expect(at(decisionTokens(1_289_438, t, "estimate-past-window"))).toEqual({ swap: true });
+    expect(at(decisionTokens(25000, t, "overflow"))).toMatchObject({ swap: false, reason: expect.stringMatching(/still-too-big/) });
+  });
+
+  it("resolves Pi's summarisation retry policy from the settings over Pi's defaults", () => {
+    expect(resolveRetrySettings([])).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60_000 });
+    expect(resolveRetrySettings([{ retry: { maxRetries: 5 } }, { retry: { enabled: false, baseDelayMs: 10 } }])).toEqual({ enabled: false, maxRetries: 5, baseDelayMs: 10, maxAgentDelayMs: 60_000 });
+  });
+
+  it("carries the file lists of a compaction a hook appended, which Pi drops", () => {
+    const ops = { read: new Set(["a.ts"]), edited: new Set<string>() };
+    carryHookFileLists([{ type: "compaction", fromHook: true, details: { readFiles: ["b.ts"], modifiedFiles: ["c.ts"] } }, { type: "message" }], ops);
+    expect([...ops.read]).toEqual(["a.ts", "b.ts"]);
+    expect([...ops.edited]).toEqual(["c.ts"]);
+    const pis = { read: new Set<string>(), edited: new Set<string>() };
+    carryHookFileLists([{ type: "compaction", fromHook: false, details: { readFiles: ["b.ts"] } }], pis);
+    expect(pis.read.size).toBe(0); // Pi carries its own
+  });
+});
+
+describe("Pi's own compaction with compaction-summary-guard on, in both load orders", () => {
+  const guardSummary = (prep: any) => ({ summary: "## Goal\nGuard.\n", firstKeptEntryId: prep.firstKeptEntryId, tokensBefore: prep.tokensBefore, details: { readFiles: [], modifiedFiles: [] }, usage: { input: 1, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 11 } });
+
+  for (const order of ["before", "after"] as const) {
+    it(`hands over a ready job, and the guard (loaded ${order}) writes nothing`, async () => {
+      process.env.PI_ED_COMPACTION_EXPERIMENTS = "1";
+      let guardCalls = 0;
+      guardCompact.impl = async (prep: any) => (guardCalls++, guardSummary(prep));
+      const f = await setUpFixture({}, undefined, { guard: order });
+      for (let n = 1; n <= 7; n++) f.extend(n, 150);
+      await f.request();
+      await f.turnEnd(7000);
+      f.releasePush();
+      await f.waitForLog(/job 1 ready/);
+      const answer = await f.piCompaction(12500);
+      expect(answer?.compaction).toMatchObject({ details: { backgroundCompaction: { job: "1" } } });
+      expect(guardCalls).toBe(0);
+    });
+
+    it(`does not race a job in flight when the guard (loaded ${order}) answers: the guard's summary is the compaction`, async () => {
+      process.env.PI_ED_COMPACTION_EXPERIMENTS = "1";
+      guardCompact.impl = async (prep: any) => guardSummary(prep);
+      const f = await setUpFixture({ waitMs: 30 }, undefined, { guard: order });
+      for (let n = 1; n <= 7; n++) f.extend(n, 150);
+      await f.request();
+      await f.turnEnd(7000);
+      await f.waitForLog(/job 1 pushing/);
+      const answer = await f.piCompaction(12500);
+      expect(answer?.compaction.summary).toContain("Guard.");
+      expect(f.piCompacts, "no second Pi summary next to the guard's").toHaveLength(0);
+      await f.waitForLog(/not racing Pi's summary: compaction-summary-guard answers this compaction/);
+    });
+  }
+});
+
+describe("Pi's own compaction, end to end", () => {
+  /** Six exchanges and a job started; then the session grows to Pi's threshold. */
+  async function toThreshold(f: Awaited<ReturnType<typeof setUpFixture>>) {
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    await f.turnEnd(7000);
+    f.extend(7, 150);
+  }
+
+  it("hands Pi a job that became ready after the last boundary (Pi compacting before a prompt, with no boundary first)", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    expect(await f.turnEnd(11500)).toBeUndefined(); // not ready at the boundary
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    const answer = await f.piCompaction(12500);
+    expect(answer?.compaction).toMatchObject({ summary: "## Goal\nKeep going.\n", details: { backgroundCompaction: { job: "1" } } });
+    expect(answer.compaction.tokensBefore).toBeTypeOf("number");
+    expect(f.piCompacts).toHaveLength(0); // ready: no Pi summary written at all
+    await f.waitForLog(/job 1 swapped.*handing Pi the pre-built compaction/);
+    // Pi appends it and reports it: still ours.
+    await f.fire("session_compact", { reason: "threshold", compactionEntry: { id: "c1", details: answer.compaction.details } });
+    expect(f.logLines().some((line) => /job 1 discarded/.test(line))).toBe(false);
+  });
+
+  it("aborts Pi's own summary and swaps the job in when the job becomes ready first", async () => {
+    const f = await setUpFixture({}, undefined, {
+      piCompact: (_prep, signal) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")))),
+    });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    const answer = f.piCompaction(12500);
+    await f.waitForLog(/writing Pi's summary here and racing the job/);
+    expect(f.piCompacts).toHaveLength(1);
+    f.releasePush();
+    expect((await answer)?.compaction).toMatchObject({ details: { backgroundCompaction: { job: "1" } } });
+    expect(f.piCompacts[0]!.signal.aborted).toBe(true);
+    await f.waitForLog(/Pi's own summary aborted after/);
+  });
+
+  it("uses Pi's summary when it is done first, then discards the job and aborts what it has in flight", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    const answer = await f.piCompaction(12500);
+    expect(answer?.compaction.summary).toBe("## Goal\nPi's own.\n");
+    // Pi's preparation, so Pi's cut point and file lists.
+    expect(answer.compaction.firstKeptEntryId).toBe(f.piCompacts[0]!.prep.firstKeptEntryId);
+    await f.fire("session_compact", { reason: "threshold", compactionEntry: { id: "c1", details: answer.compaction.details } });
+    await f.waitForLog(/job 1 discarded.*Pi compacted first/);
+    expect(f.pushes[0]!.signal.aborted, "the push to the main box is aborted").toBe(true);
+  });
+
+  it("does not race when told not to: holds Pi for a job whose summary is written, then hands it over", async () => {
+    const f = await setUpFixture({ racePiCompaction: false, waitMs: 5000 });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    const answer = f.piCompaction(12500);
+    await f.waitForLog(/holding Pi's compaction up to 5s/);
+    f.releasePush();
+    expect((await answer)?.compaction).toMatchObject({ details: { backgroundCompaction: { job: "1" } } });
+    expect(f.piCompacts).toHaveLength(0);
+  });
+
+  it("lets Pi compact once the hold runs out", async () => {
+    const f = await setUpFixture({ racePiCompaction: false, waitMs: 50 });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    expect(await f.piCompaction(12500)).toBeUndefined();
+    // The deadline is spent: a second compaction attempt does not wait again.
+    const at = Date.now();
+    expect(await f.piCompaction(12500)).toBeUndefined();
+    expect(Date.now() - at).toBeLessThan(50);
+  });
+
+  it("records a handover another extension's answer replaced (pi-vcc, last handler wins) as discarded, not swapped", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    expect((await f.piCompaction(12500))?.compaction).toBeDefined();
+    await f.fire("session_compact", { reason: "threshold", compactionEntry: { id: "vcc1", details: { vcc: true } } });
+    expect(await f.waitForEvent()).toMatchObject({ result: "discarded", reason: "overridden", ended_in: "swapped" });
+  });
+
+  it("does not count a later Pi compaction against a job a boundary swapped in", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    await f.request();
+    expect((await f.turnEnd(11500))?.entries?.at(-1)).toMatchObject({ type: "compaction" });
+    await f.fire("session_compact", { reason: "threshold", compactionEntry: { id: "pi2", details: {} } });
+    expect(f.logLines().some((line) => /job 1 discarded/.test(line))).toBe(false);
+  });
+
+  it("discards a job the session moved away from at the next boundary, aborting its requests", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    f.setBranch(f.getBranch().slice(0, 16)); // /tree back
+    f.extend(70, 150);
+    await f.turnEnd(8000);
+    await f.waitForLog(/job 1 discarded.*no longer usable: branch-changed/);
+    expect(f.pushes[0]!.signal.aborted).toBe(true);
+    expect(await f.waitForEvent()).toMatchObject({ result: "discarded", reason: "branch_changed" });
+  });
+
+  it("swaps on Pi's whole-context estimate past the window instead of calling the job too big, and logs where it came from", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    await f.request();
+    const draft = (await f.turnEnd(1_289_438))?.entries?.at(-1); // no reply on this branch carries usage
+    expect(draft).toMatchObject({ type: "compaction", details: { backgroundCompaction: { job: "1" } } });
+    await f.waitForLog(/Pi's context reading is 1289438 tokens, past the 20000-token window: Pi's chars\/4 estimate of the whole context, not a size; taken as Pi's threshold\. no reply with usage on the branch; .*messages since it/);
+  });
+
+  it("keeps a genuine overflow as the size: a measured reply plus what came after it", async () => {
+    const f = await setUpFixture();
+    await toThreshold(f);
+    f.releasePush();
+    await f.waitForLog(/job 1 ready/);
+    const branch = f.getBranch();
+    const last = branch.at(-1)!;
+    f.setBranch([...branch.slice(0, -1), { ...last, message: { ...last.message, usage: { input: 19000, output: 500, cacheRead: 0, cacheWrite: 0, totalTokens: 19500, cost: last.message.usage.cost } } }]);
+    await f.request();
+    expect(await f.turnEnd(26000)).toBeUndefined();
+    await f.waitForLog(/past the 20000-token window: a genuine overflow .*the last reply's provider usage is 19500 tokens/);
+    await f.waitForLog(/not swapping at 26000 tokens: still-too-big/);
+  });
+
+  it("writes Pi's summary for the race the way Pi does: the session's model through the runtime's stream function, with Pi's retry on a transient drop", async () => {
+    const ROOTER = { ...MODEL, provider: "rooter", id: "auto" }; // a custom provider, routed by the server
+    const calls: Array<{ model: any; options: any }> = [];
+    const reply = (patch: Record<string, unknown>) => ({
+      role: "assistant", content: [], api: "openai-completions", provider: "rooter", model: "auto", timestamp: Date.now(),
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      ...patch,
+    });
+    const f = await setUpFixture({}, undefined, {
+      model: ROOTER,
+      settings: { retry: { baseDelayMs: 1 } },
+      piCompact: "real",
+      registryStream: (model, _context, options) => {
+        if (options?.onPayload) return undefined; // the extension's own render-only requests: the real provider
+        calls.push({ model, options });
+        const first = calls.length === 1;
+        return { result: async () => (first ? reply({ stopReason: "error", errorMessage: "terminated" }) : reply({ stopReason: "stop", content: [{ type: "text", text: "## Goal\nPi via rooter." }] })) };
+      },
+    });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/); // and stays there: Pi's summary wins
+    const answer = await f.piCompaction(12500);
+    expect(answer?.compaction.summary.startsWith("## Goal\nPi via rooter.")).toBe(true);
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.model).toMatchObject({ provider: "rooter", id: "auto" });
+      // Pi passes no key: the runtime resolves auth and the base URL itself (#11520).
+      expect(call.options.apiKey).toBeUndefined();
+      expect(call.options.signal).toBeInstanceOf(AbortSignal);
+    }
+    await f.waitForLog(/Pi's summary hit a transient error \(terminated\); retry 1 of 3/);
+    // compact()'s arguments: no pre-resolved key or headers, the stream function, Pi's retry policy.
+    const args = f.piCompacts[0]!.args;
+    expect(args[1]).toBeUndefined();
+    expect(args[2]).toBeUndefined();
+    expect(typeof args[6]).toBe("function");
+    expect(args[8]).toEqual({ enabled: true, maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 60_000 });
   });
 });

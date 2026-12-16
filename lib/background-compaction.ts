@@ -49,6 +49,15 @@ export interface BackgroundCompactionConfig {
   /** Swap in a finished summary even when its state never reached the main server (the main box then prefills it,
    * which still skips writing the summary there). Off: such a job falls back to Pi's own compaction. */
   useSummaryWithoutState: boolean;
+  /** When Pi starts its own threshold compaction while a job is still in flight, write Pi's summary from inside
+   * `session_before_compact` (the same `compact()` call Pi would make) and race it against the job: whichever is
+   * usable first is the compaction, and the other is aborted. Off: Pi compacts itself, and only a job whose summary is
+   * already written is waited for (`waitMs`). Turn it off on a pod where another extension answers
+   * `session_before_compact` (pi-vcc), whose summary would replace Pi's anyway: racing there writes one nobody uses. */
+  racePiCompaction: boolean;
+  /** With `racePiCompaction` off: hold Pi's threshold compaction up to this long for a job whose summary is written
+   * (prefilling, parked or pushing). 0: never hold. */
+  waitMs: number;
   /** Write the summary as a continuation of the live conversation: the session's own KV is exported from the main
    * server (`/v1/state/prefill` there, a cache hit on the session's slot), pushed to the compactor, and the summary is
    * one more turn on top of it, instead of the history re-serialised as text and prefilled cold. Falls back to the
@@ -96,6 +105,8 @@ export function defaultConfig(env: NodeJS.ProcessEnv = process.env): BackgroundC
     timeoutMs: 20 * 60_000,
     summaryThinking: "off",
     useSummaryWithoutState: false,
+    racePiCompaction: true,
+    waitMs: 90_000,
     warmSummary: true,
     warmExportTimeoutMs: 30_000,
     warmThinkingBudget: 2048,
@@ -197,7 +208,7 @@ const TRANSITIONS: Record<JobState, JobState[]> = {
   parked: ["pushing", "failed", "discarded"], // on the compactor, topped up as the session grows, until the push line
   pushing: ["ready", "failed", "discarded"],
   ready: ["swapped", "discarded"],
-  swapped: ["verified"],
+  swapped: ["verified", "discarded"], // discarded: handed to Pi, and another session_before_compact handler replaced it
   verified: [],
   failed: ["swapped", "discarded"], // swapped only with useSummaryWithoutState and a summary in hand
   discarded: [],
@@ -246,6 +257,8 @@ export interface Job {
   warmFallback?: string;
   /** The last reason the swap was refused at the swap line, as a code (`swapBlockerCode`). */
   swapBlocker?: string;
+  /** Until when Pi's compaction may be held for this job (set by the first hold, so a later one does not wait again). */
+  holdUntil?: number;
 }
 
 export function newJob(init: Omit<Job, "state" | "history" | "timings" | "startedAt">, now = Date.now()): Job {
@@ -294,15 +307,142 @@ export function swapDecision(input: {
   if (TERMINAL.has(job.state) && job.state !== "failed") return { swap: false, reason: `job-${job.state}`, quiet: true };
   const usable = job.state === "ready" || (input.config.useSummaryWithoutState && job.summary !== undefined && ["prefilling", "parked", "pushing", "failed"].includes(job.state));
   if (!usable) return { swap: false, reason: `not-ready (${job.state})` };
-  if (input.epoch !== job.epoch) return { swap: false, reason: "compacted-since" };
-  if (input.branchIds.length < job.pathIds.length || job.pathIds.some((id, i) => input.branchIds[i] !== id)) return { swap: false, reason: "branch-changed" };
-  if (input.model !== job.model) return { swap: false, reason: `model-changed (${job.model} -> ${input.model})` };
-  if (input.thinkingLevel !== job.thinkingLevel) return { swap: false, reason: `thinking-changed (${job.thinkingLevel} -> ${input.thinkingLevel})` };
+  const stale = staleReason(job, input);
+  if (stale) return { swap: false, reason: stale };
   // What the context holds after the swap: the prefilled prefix, the compacted tail the prefill left out, and every
   // token the session has added since the job started. If that is still over the line, Pi has to compact for real.
   const after = (job.prefillTokens ?? 0) + (job.unprefilledTokens ?? 0) + Math.max(0, tokens - (job.tokensAtSnapshot ?? job.tokensAtStart));
   if (job.prefillTokens !== undefined && after >= t.swap) return { swap: false, reason: `still-too-big (~${after} tokens after the swap)` };
   return { swap: true };
+}
+
+/** Why a job can no longer be swapped into this session whatever it finishes as, or undefined while it still can. */
+export function staleReason(job: Job, input: { branchIds: string[]; epoch: string; model: string; thinkingLevel: string }): string | undefined {
+  if (input.epoch !== job.epoch) return "compacted-since";
+  if (input.branchIds.length < job.pathIds.length || job.pathIds.some((id, i) => input.branchIds[i] !== id)) return "branch-changed";
+  if (input.model !== job.model) return `model-changed (${job.model} -> ${input.model})`;
+  if (input.thinkingLevel !== job.thinkingLevel) return `thinking-changed (${job.thinkingLevel} -> ${input.thinkingLevel})`;
+  return undefined;
+}
+
+/** A job still working toward a swap: not finished, not swapped, not given up on. */
+export const IN_FLIGHT: ReadonlySet<JobState> = new Set(["queued", "summarizing", "prefilling", "parked", "pushing", "ready"]);
+
+/** The states after the summary is written: what is left is seconds to a couple of minutes of prefill and push. */
+export const FINAL_PHASES: ReadonlySet<JobState> = new Set(["prefilling", "parked", "pushing"]);
+
+/**
+ * Whether Pi's threshold compaction, just starting, should be held for this job (with `racePiCompaction` off).
+ *
+ * Only once the summary is written: a job still summarising has minutes left, and holding Pi for it would add them to
+ * Pi's own. Never once the context reading is past the window, and never past the job's `holdUntil`. The swap after
+ * the hold is still `swapDecision`'s call.
+ */
+export function shouldHold(input: { config: Pick<BackgroundCompactionConfig, "waitMs">; job: Job | undefined; tokens: number | null | undefined; contextWindow: number; now?: number }): boolean {
+  const { config, job, tokens } = input;
+  if (!job || config.waitMs <= 0 || !FINAL_PHASES.has(job.state)) return false;
+  if (typeof tokens === "number" && tokens >= input.contextWindow) return false;
+  return job.holdUntil === undefined || job.holdUntil > (input.now ?? Date.now());
+}
+
+/**
+ * Where Pi's context reading comes from. `getContextUsage()` is the last valid reply's provider usage plus chars/4 of
+ * every message after it, or, when a context edit or compaction is newer than that reply (or there is no such reply),
+ * chars/4 of the whole projected context.
+ */
+export interface ReadingSource {
+  /** The last valid reply's provider-reported context tokens, or undefined when there is none. */
+  usageTokens?: number;
+  /** A context edit or compaction is newer than that reply: Pi estimates the whole context, the usage is not used. */
+  wholeContextEstimate: boolean;
+}
+
+export type ReadingKind = "within-window" | "estimate-past-window" | "overflow";
+
+/**
+ * What a reading past the window means. Two different things read the same:
+ *
+ * - `estimate-past-window`: Pi is estimating the whole context at chars/4 (a context edit or compaction since the last
+ *   measured reply, or no measured reply at all). That estimate is not a size: it has read 1,289,438 against a 131,072
+ *   window, where no request that size was ever sent. It only says Pi is about to compact.
+ * - `overflow`: a measured reply plus what has been added since. The measured part was sent; the messages after it
+ *   (chars/4, conservative) will be. This is a genuine overflow: the context really is past the window, and a
+ *   compaction that keeps those messages does not fit either.
+ */
+export function classifyReading(tokens: number | null | undefined, contextWindow: number, source: ReadingSource): ReadingKind {
+  if (typeof tokens !== "number" || tokens <= contextWindow) return "within-window";
+  return source.wholeContextEstimate || source.usageTokens === undefined ? "estimate-past-window" : "overflow";
+}
+
+/**
+ * The context size to decide with. An estimate past the window is taken as Pi's threshold (Pi compacts now, the size is
+ * unknown); a genuine overflow is kept as it is, so a job too big to help is still refused. `atPiThreshold` (Pi has
+ * already decided to compact) also lifts a low or missing reading to the swap line.
+ */
+export function decisionTokens(tokens: number | null | undefined, t: Thresholds, kind: ReadingKind, atPiThreshold = false): number | null | undefined {
+  if (kind === "estimate-past-window") return t.pi;
+  if (!atPiThreshold || kind === "overflow") return tokens;
+  return typeof tokens === "number" ? Math.max(tokens, t.swap) : t.pi;
+}
+
+/**
+ * How compaction-summary-guard learns that background-compaction answers a compaction, in either load order (Pi keeps
+ * the last `session_before_compact` answer). After background-compaction's handler, the event carries
+ * `backgroundCompaction` (the job id); before it, the function background-compaction leaves on `globalThis` under this
+ * key says whether it is about to hand over a ready job. `globalThis` because extension modules do not reliably share
+ * module state.
+ */
+export const CLAIM_KEY = Symbol.for("pi-ed.background-compaction.claim");
+
+export function answeredByBackgroundCompaction(event: unknown, ctx: unknown): boolean {
+  if ((event as { backgroundCompaction?: unknown } | undefined)?.backgroundCompaction !== undefined) return true;
+  const claim = (globalThis as Record<symbol, unknown>)[CLAIM_KEY];
+  try {
+    return typeof claim === "function" && claim(event, ctx) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Pi's summarisation retry policy (`settingsManager.getRetrySettings()`): global then project `retry`, over Pi's
+ * defaults (SETTINGS_DEFAULTS.retry in pi-coding-agent). */
+export interface RetrySettings {
+  enabled: boolean;
+  maxRetries: number;
+  baseDelayMs: number;
+  maxAgentDelayMs: number;
+}
+
+export function resolveRetrySettings(settingsFiles: Array<unknown>): RetrySettings {
+  const resolved: RetrySettings = { enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60_000 };
+  for (const file of settingsFiles) {
+    const retry = (file as { retry?: Record<string, unknown> } | undefined)?.retry;
+    if (!retry) continue;
+    if (typeof retry.enabled === "boolean") resolved.enabled = retry.enabled;
+    for (const key of ["maxRetries", "baseDelayMs", "maxAgentDelayMs"] as const) if (typeof retry[key] === "number") resolved[key] = retry[key] as number;
+  }
+  return resolved;
+}
+
+/**
+ * Add the file lists of the newest compaction on `branch` to `fileOps` when it came from a hook (as every swap does):
+ * Pi carries a previous compaction's `readFiles`/`modifiedFiles` forward only from one it wrote itself, so without this
+ * the lists stop at the first background compaction. Sets, so a list Pi already carried is harmless.
+ */
+export function carryHookFileLists(branch: readonly unknown[], fileOps: { read: Set<string>; edited: Set<string> } | undefined): void {
+  if (!fileOps) return;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i] as { type?: unknown; fromHook?: unknown; details?: { readFiles?: unknown; modifiedFiles?: unknown } } | undefined;
+    if (entry?.type !== "compaction") continue;
+    if (!entry.fromHook) return;
+    for (const [files, into] of [
+      [entry.details?.readFiles, fileOps.read],
+      [entry.details?.modifiedFiles, fileOps.edited],
+    ] as const) {
+      if (Array.isArray(files)) for (const file of files) if (typeof file === "string") into.add(file);
+    }
+    return;
+  }
 }
 
 /**

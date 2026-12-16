@@ -278,12 +278,13 @@ const EXPECTED: Record<string, Surface> = {
     entryRenderers: ["turn-stats"],
   },
   "background-compaction.ts": {
-    // The swap is a `compaction` entry appended at a turn boundary (`turn_end`, `agent_before_settle`), not a
-    // `session_before_compact` answer: every handler of that event runs and the last one wins, so a pod running pi-vcc
-    // would overwrite it. `context_with_system` and `before_provider_request` are witnesses of the live request (the
-    // prefill has to match it byte for byte), `message_update` times the first token after a swap, `message_end` reads
-    // the cache hit after it, `session_compact` discards a job Pi beat, `session_shutdown` aborts one in flight.
-    events: ["turn_end", "agent_before_settle", "context_with_system", "before_provider_request", "message_update", "message_end", "session_compact", "session_shutdown"],
+    // The swap is a `compaction` entry appended at a turn boundary (`turn_end`, `agent_before_settle`), where no other
+    // compactor runs. `session_before_compact` is the fallback for wherever Pi compacts anyway: it hands Pi a ready job,
+    // or races Pi's summary against one in flight (the last handler of that event wins, so a later pi-vcc still
+    // overrides it, and `session_compact` records that). `context_with_system` and `before_provider_request` are
+    // witnesses of the live request (the prefill has to match it byte for byte), `message_update` times the first token
+    // after a swap, `message_end` reads the cache hit after it, `session_shutdown` aborts a job in flight.
+    events: ["turn_end", "agent_before_settle", "session_before_compact", "context_with_system", "before_provider_request", "message_update", "message_end", "session_compact", "session_shutdown"],
     tools: [],
     commands: [],
     flags: [],

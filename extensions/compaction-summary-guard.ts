@@ -55,6 +55,7 @@ import { join } from "node:path";
 
 import { isSingleAttemptRequest, ONE_ATTEMPT_PHRASE } from "../lib/compaction.ts";
 import { compactionExperimentsEnabled, standDownLine } from "../lib/compaction-experiments.ts";
+import { answeredByBackgroundCompaction } from "../lib/background-compaction.ts";
 import { RETRACTED_HEADING, RETRACTION_RULE, applyRetractions, citeOffenders, collectRetractions, findUncitedNumbers, type WindowMessage } from "../lib/retractions.ts";
 
 /** Ceiling for one summarization response (Pi clamps this to model.maxTokens too). */
@@ -537,6 +538,10 @@ export default function (pi: ExtensionAPI) {
 		// 2026-12-10: 40 s on the box inside a 120 s compaction, 79 s with nothing on the wire at all).
 		const handlerStarted = Date.now();
 		if (!model || signal.aborted) return;
+		// background-compaction hands this compaction a summary it already built on another box (in either load order:
+		// see answeredByBackgroundCompaction). Pi keeps the last answer, so writing one here would cost minutes and then
+		// either be thrown away or replace the better one.
+		if (answeredByBackgroundCompaction(event, ctx)) return;
 
 		// Carry the newest previous compaction's file lists into this one (sets, so
 		// duplicating what Pi already carried is harmless).
