@@ -55,6 +55,9 @@ export interface BackgroundCompactionConfig {
    * already written is waited for (`waitMs`). Turn it off on a pod where another extension answers
    * `session_before_compact` (pi-vcc), whose summary would replace Pi's anyway: racing there writes one nobody uses. */
   racePiCompaction: boolean;
+  /** When Pi's raced summary is done first while the job is pushing (or has just parked or become ready), wait up to
+   * this long more for the job before using Pi's. 0: no grace. */
+  raceGraceMs: number;
   /** With `racePiCompaction` off: hold Pi's threshold compaction up to this long for a job whose summary is written
    * (prefilling, parked or pushing). 0: never hold. */
   waitMs: number;
@@ -106,6 +109,7 @@ export function defaultConfig(env: NodeJS.ProcessEnv = process.env): BackgroundC
     summaryThinking: "off",
     useSummaryWithoutState: false,
     racePiCompaction: true,
+    raceGraceMs: 15_000,
     waitMs: 90_000,
     warmSummary: true,
     warmExportTimeoutMs: 30_000,
@@ -327,6 +331,9 @@ export function staleReason(job: Job, input: { branchIds: string[]; epoch: strin
 
 /** A job still working toward a swap: not finished, not swapped, not given up on. */
 export const IN_FLIGHT: ReadonlySet<JobState> = new Set(["queued", "summarizing", "prefilling", "parked", "pushing", "ready"]);
+
+/** The states a job is seconds from ready in: the grace after Pi's raced summary is done first applies to these. */
+export const GRACE_STATES: ReadonlySet<JobState> = new Set(["parked", "pushing", "ready"]);
 
 /** The states after the summary is written: what is left is seconds to a couple of minutes of prefill and push. */
 export const FINAL_PHASES: ReadonlySet<JobState> = new Set(["prefilling", "parked", "pushing"]);
