@@ -346,16 +346,82 @@ export function shouldHold(input: { config: Pick<BackgroundCompactionConfig, "wa
 }
 
 /**
- * The context size to decide with. Pi's `getContextUsage()` is an estimate (the last reply's provider usage plus chars/4
- * of everything after it, or chars/4 of the whole context once a context edit or compaction is newer than that reply),
- * and it has read 1,289,438 against a 131,072 window: no request that size was ever sent. A reading past the window is
- * not a size, only "Pi is about to compact", so it is taken as Pi's threshold; `atPiThreshold` (Pi has already decided to
- * compact) also lifts a low reading to the swap line.
+ * Where Pi's context reading comes from. `getContextUsage()` is the last valid reply's provider usage plus chars/4 of
+ * every message after it, or, when a context edit or compaction is newer than that reply (or there is no such reply),
+ * chars/4 of the whole projected context.
  */
-export function decisionTokens(tokens: number | null | undefined, t: Thresholds, contextWindow: number, atPiThreshold = false): number | null | undefined {
-  if (typeof tokens === "number" && tokens > contextWindow) return t.pi;
-  if (!atPiThreshold) return tokens;
+export interface ReadingSource {
+  /** The last valid reply's provider-reported context tokens, or undefined when there is none. */
+  usageTokens?: number;
+  /** A context edit or compaction is newer than that reply: Pi estimates the whole context, the usage is not used. */
+  wholeContextEstimate: boolean;
+}
+
+export type ReadingKind = "within-window" | "estimate-past-window" | "overflow";
+
+/**
+ * What a reading past the window means. Two different things read the same:
+ *
+ * - `estimate-past-window`: Pi is estimating the whole context at chars/4 (a context edit or compaction since the last
+ *   measured reply, or no measured reply at all). That estimate is not a size: it has read 1,289,438 against a 131,072
+ *   window, where no request that size was ever sent. It only says Pi is about to compact.
+ * - `overflow`: a measured reply plus what has been added since. The measured part was sent; the messages after it
+ *   (chars/4, conservative) will be. This is a genuine overflow: the context really is past the window, and a
+ *   compaction that keeps those messages does not fit either.
+ */
+export function classifyReading(tokens: number | null | undefined, contextWindow: number, source: ReadingSource): ReadingKind {
+  if (typeof tokens !== "number" || tokens <= contextWindow) return "within-window";
+  return source.wholeContextEstimate || source.usageTokens === undefined ? "estimate-past-window" : "overflow";
+}
+
+/**
+ * The context size to decide with. An estimate past the window is taken as Pi's threshold (Pi compacts now, the size is
+ * unknown); a genuine overflow is kept as it is, so a job too big to help is still refused. `atPiThreshold` (Pi has
+ * already decided to compact) also lifts a low or missing reading to the swap line.
+ */
+export function decisionTokens(tokens: number | null | undefined, t: Thresholds, kind: ReadingKind, atPiThreshold = false): number | null | undefined {
+  if (kind === "estimate-past-window") return t.pi;
+  if (!atPiThreshold || kind === "overflow") return tokens;
   return typeof tokens === "number" ? Math.max(tokens, t.swap) : t.pi;
+}
+
+/**
+ * How compaction-summary-guard learns that background-compaction answers a compaction, in either load order (Pi keeps
+ * the last `session_before_compact` answer). After background-compaction's handler, the event carries
+ * `backgroundCompaction` (the job id); before it, the function background-compaction leaves on `globalThis` under this
+ * key says whether it is about to hand over a ready job. `globalThis` because extension modules do not reliably share
+ * module state.
+ */
+export const CLAIM_KEY = Symbol.for("pi-ed.background-compaction.claim");
+
+export function answeredByBackgroundCompaction(event: unknown, ctx: unknown): boolean {
+  if ((event as { backgroundCompaction?: unknown } | undefined)?.backgroundCompaction !== undefined) return true;
+  const claim = (globalThis as Record<symbol, unknown>)[CLAIM_KEY];
+  try {
+    return typeof claim === "function" && claim(event, ctx) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Pi's summarisation retry policy (`settingsManager.getRetrySettings()`): global then project `retry`, over Pi's
+ * defaults (SETTINGS_DEFAULTS.retry in pi-coding-agent). */
+export interface RetrySettings {
+  enabled: boolean;
+  maxRetries: number;
+  baseDelayMs: number;
+  maxAgentDelayMs: number;
+}
+
+export function resolveRetrySettings(settingsFiles: Array<unknown>): RetrySettings {
+  const resolved: RetrySettings = { enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60_000 };
+  for (const file of settingsFiles) {
+    const retry = (file as { retry?: Record<string, unknown> } | undefined)?.retry;
+    if (!retry) continue;
+    if (typeof retry.enabled === "boolean") resolved.enabled = retry.enabled;
+    for (const key of ["maxRetries", "baseDelayMs", "maxAgentDelayMs"] as const) if (typeof retry[key] === "number") resolved[key] = retry[key] as number;
+  }
+  return resolved;
 }
 
 /**

@@ -50,14 +50,18 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { compactionExperimentsEnabled } from "../lib/compaction-experiments.ts";
 import {
+  CLAIM_KEY,
   FINAL_PHASES,
   IN_FLIGHT,
   RENDER_FIELDS,
   TERMINAL,
   acquireSlot,
   carryHookFileLists,
+  classifyReading,
   decisionTokens,
+  resolveRetrySettings,
   shouldHold,
   staleReason,
   agentDir,
@@ -94,6 +98,7 @@ import {
   type Job,
   type JobResult,
   type JobState,
+  type ReadingSource,
   type SwapOutcome,
   type Thresholds,
 } from "../lib/background-compaction.ts";
@@ -204,6 +209,8 @@ export interface BackgroundCompactionDeps {
 export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) {
   return function backgroundCompaction(pi: ExtensionAPI): void {
     const config = deps.config ?? loadConfig(process.cwd());
+    // A claim left by an earlier load in this process would answer for a job that no longer exists.
+    delete (globalThis as Record<symbol, unknown>)[CLAIM_KEY];
     if (!config.enabled) return;
 
     const postJson: PostJson = deps.postJson ?? ((url, key, body, signal) => httpJson("POST", url, key, body, signal));
@@ -317,10 +324,8 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       const model = ctx.model as AnyRecord | undefined;
       if (!model || !servesModel(config, model.baseUrl)) return undefined;
       const usage = ctx.getContextUsage?.() as { tokens: number | null; contextWindow: number } | undefined;
-      const settings = resolveCompactionSettings(
-        [readJson(join(agentDir(), "settings.json")), readJson(join(String(ctx.cwd ?? process.cwd()), ".pi", "settings.json"))],
-        `${model.provider}/${model.id}`,
-      );
+      const settingsFiles = [readJson(join(agentDir(), "settings.json")), readJson(join(String(ctx.cwd ?? process.cwd()), ".pi", "settings.json"))];
+      const settings = resolveCompactionSettings(settingsFiles, `${model.provider}/${model.id}`);
       if (!settings.enabled) return undefined; // Pi never compacts on its own here, so there is nothing to pre-empt.
       const branch = ctx.sessionManager.getBranch() as AnyRecord[];
       return {
@@ -331,6 +336,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         settings,
         branch,
         tokens: usage?.tokens,
+        retry: resolveRetrySettings(settingsFiles),
         contextWindow: Number(usage?.contextWindow ?? model.contextWindow),
         thresholds: thresholds(config, usage?.contextWindow ?? model.contextWindow, settings.reserveTokens) as Thresholds,
         epoch: latestCompactionId(branch),
@@ -721,11 +727,10 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
     };
 
     /**
-     * Where a context reading past the window came from, for the log: the reply whose provider usage Pi starts from, and
-     * the messages after it that Pi adds at chars/4 (or that a context edit or compaction since makes Pi estimate the
-     * whole context that way). Sizes and roles only: no content.
+     * Where Pi's context reading comes from (`ReadingSource`), and for the log: the reply whose provider usage Pi starts
+     * from and the messages after it that Pi adds at chars/4. Sizes and roles only: no content.
      */
-    const readingBreakdown = (branch: AnyRecord[]): string => {
+    const readingSource = (branch: AnyRecord[]): ReadingSource & { breakdown: string } => {
       let at = -1;
       for (let i = branch.length - 1; i >= 0 && at < 0; i--) {
         const m = branch[i]?.type === "message" ? (branch[i].message as AnyRecord) : undefined;
@@ -738,11 +743,24 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         .sort((a, b) => b.tokens - a.tokens);
       const usage = at >= 0 ? calculateContextTokens(branch[at].message.usage) : undefined;
       const edited = since.some((e) => e.type === "context_edit" || e.type === "compaction");
-      return [
+      const breakdown = [
         usage === undefined ? "no reply with usage on the branch" : `the last reply's provider usage is ${usage} tokens`,
         `${sized.length} messages since it, ~${sized.reduce((n, m) => n + m.tokens, 0)} tokens by chars/4 (largest: ${sized.slice(0, 3).map((m) => `${m.label} ~${m.tokens}`).join(", ") || "none"})`,
         ...(edited ? ["a context edit or compaction since that reply: Pi estimates the whole context by chars/4"] : []),
       ].join("; ");
+      return { usageTokens: usage, wholeContextEstimate: edited, breakdown };
+    };
+
+    /** The reading's kind, logged (file only) when it is past the window. */
+    const readingKind = (v: View, quiet = false) => {
+      if (typeof v.tokens !== "number" || v.tokens <= v.contextWindow) return "within-window" as const;
+      const source = readingSource(v.branch);
+      const kind = classifyReading(v.tokens, v.contextWindow, source);
+      if (!quiet) log(
+        `Pi's context reading is ${v.tokens} tokens, past the ${v.contextWindow}-token window: ${kind === "overflow" ? "a genuine overflow (a measured reply plus what was added since), kept as the size" : "Pi's chars/4 estimate of the whole context, not a size; taken as Pi's threshold"}. ${source.breakdown}`,
+        true,
+      );
+      return kind;
     };
 
     const boundary = async (event: AnyRecord, ctx: AnyRecord) => {
@@ -751,8 +769,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       if ((event.entries as AnyRecord[] | undefined)?.some((entry) => entry.type === "compaction")) return undefined;
       const v = view(ctx);
       if (!v) return undefined;
-      if (typeof v.tokens === "number" && v.tokens > v.contextWindow) log(`Pi's context reading is ${v.tokens} tokens, past the ${v.contextWindow}-token window; taking it as Pi's threshold. ${readingBreakdown(v.branch)}`, true);
-      const tokens = decisionTokens(v.tokens, v.thresholds, v.contextWindow);
+      const tokens = decisionTokens(v.tokens, v.thresholds, readingKind(v));
       latest = { tokens, thresholds: v.thresholds };
       // A job this session can no longer use: stop it now rather than let it hold the compactor until Pi compacts.
       if (job && IN_FLIGHT.has(job.state)) {
@@ -796,21 +813,31 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
      *   on the context, and `ctx.abort()` would end the turn), so the summary that can be aborted is written here.
      * - With `racePiCompaction` off, a job whose summary is written is waited for up to `waitMs`, then Pi compacts.
      *
-     * Pi runs every handler of this event in load order and keeps the last answer. A handler after this one that answers
-     * (pi-vcc, or the summary guard when enabled) replaces ours; `session_compact` sees that the appended compaction is
-     * not the job's and discards it rather than counting a swap. On such a pod set `racePiCompaction: false`, or the
-     * race writes a Pi summary that the other handler then throws away.
+     * Pi runs every handler of this event in load order and keeps the last answer. The summary guard (on with
+     * PI_ED_COMPACTION_EXPERIMENTS) defers to a handover in either order: after this handler it sees the event marked,
+     * before it it asks `CLAIM_KEY`; with it on there is no race (see below). Any other handler after this one that
+     * answers (pi-vcc, not installed anywhere today) replaces ours; `session_compact` then records the job as
+     * `overridden` rather than swapped. Set `racePiCompaction: false` on such a pod.
      */
+    // For compaction-summary-guard when it runs before this handler: would this compaction be handed a ready job?
+    (globalThis as Record<symbol, unknown>)[CLAIM_KEY] = (event: AnyRecord, ctx: AnyRecord): boolean => {
+      if (event?.reason !== "threshold" || job?.state !== "ready") return false;
+      const v = view(ctx);
+      return !!v && decide(job, v, decisionTokens(v.tokens, v.thresholds, readingKind(v, true), true)).swap;
+    };
+
     pi.on("session_before_compact", (async (event: AnyRecord, ctx: AnyRecord) => {
       latestCtx = ctx;
       const target = job;
       if (event.reason !== "threshold" || !target || !IN_FLIGHT.has(target.state)) return undefined;
       const v = view(ctx);
       if (!v) return undefined;
-      const tokens = decisionTokens(v.tokens, v.thresholds, v.contextWindow, true) as number;
+      const tokens = decisionTokens(v.tokens, v.thresholds, readingKind(v), true) as number;
       const handOver = (how: string) => {
         const { type: _type, ...compaction } = swapIn(target, v, tokens, how);
         handedOver = target;
+        // Read by compaction-summary-guard (`answeredByBackgroundCompaction`) when it runs after this handler.
+        event.backgroundCompaction = target.id;
         return { compaction: { ...compaction, tokensBefore: event.preparation?.tokensBefore ?? tokens } };
       };
       const first = decide(target, v, tokens);
@@ -819,7 +846,12 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       pushSoon(target, tokens, v);
       const signal = event.signal as AbortSignal | undefined;
 
-      if (!config.racePiCompaction) {
+      // The summary guard answers this event too when it is on, and Pi keeps the last answer. It defers to a handover
+      // (`answeredByBackgroundCompaction`, either load order), but a race would write a second Pi summary next to the
+      // guard's, so with the guard on this only holds for a job whose summary is written.
+      const guardAnswers = compactionExperimentsEnabled();
+      if (guardAnswers && config.racePiCompaction) log(`job ${target.id}: not racing Pi's summary: compaction-summary-guard answers this compaction (PI_ED_COMPACTION_EXPERIMENTS)`, true);
+      if (!config.racePiCompaction || guardAnswers) {
         if (!shouldHold({ config, job: target, tokens: v.tokens, contextWindow: v.contextWindow })) return undefined;
         target.holdUntil ??= Date.now() + config.waitMs;
         const at = Date.now();
@@ -831,9 +863,8 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       }
 
       const model = ctx.model as AnyRecord | undefined;
-      const auth = model ? await ctx.modelRegistry?.getApiKeyAndHeaders?.(model) : undefined;
-      if (!model || !auth?.ok || !event.preparation) return undefined;
-      const headers = Object.fromEntries(Object.entries((auth.headers ?? {}) as Record<string, unknown>).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
+      const registry = ctx.modelRegistry as AnyRecord | undefined;
+      if (!model || typeof registry?.streamSimple !== "function" || !event.preparation) return undefined;
       const piAbort = new AbortController();
       const piSignal = signal ? AbortSignal.any([signal, piAbort.signal]) : piAbort.signal;
       const preparation = { ...event.preparation };
@@ -841,7 +872,17 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       const at = Date.now();
       log(`job ${target.id}: Pi is compacting while the job is ${target.state}; writing Pi's summary here and racing the job`);
       let piDone = false;
-      const piSummary = runCompact(preparation as never, model as never, auth.apiKey, Object.keys(headers).length ? headers : undefined, undefined, piSignal, ctx.thinkingLevel, undefined, auth.env)
+      // Pi's own call (`_runDefaultCompaction`): its stream function is the model runtime's `streamSimple`, which resolves
+      // auth, base URL and a virtual model's route itself (so Pi passes no key, #11520), and so does the registry's,
+      // which is the same runtime. Its retry policy is the settings' `retry`, with the same retryAssistantCall. Not
+      // reachable from an extension: the agent's own request options (transport, idle timeout, thinking budgets, the
+      // payload and response hooks) and Pi's retry events to the UI, which are logged here instead.
+      const streamFn = (m: unknown, c: unknown, o: unknown) => registry.streamSimple(m, c, o);
+      const callbacks = {
+        onRetryScheduled: (attempt: number, max: number, delayMs: number, error: string) =>
+          log(`job ${target.id}: Pi's summary hit a transient error (${error}); retry ${attempt} of ${max} in ${(delayMs / 1000).toFixed(1)}s`),
+      };
+      const piSummary = runCompact(preparation as never, model as never, undefined, undefined, undefined, piSignal, ctx.thinkingLevel, streamFn as never, undefined, v.retry as never, callbacks as never)
         .then((result) => ({ result }), (error: unknown) => ({ error }))
         .finally(() => (piDone = true));
       const ours = usableSoon(target, v, tokens, () => piDone || piSignal.aborted);
@@ -851,7 +892,8 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
         return handOver(`handing Pi the pre-built compaction; Pi's own summary aborted after ${((Date.now() - at) / 1000).toFixed(1)}s`);
       }
       const outcome = "pi" in winner ? winner.pi : await piSummary;
-      if (signal?.aborted || !("result" in outcome)) return undefined; // Pi's own path reports its abort or failure
+      // Pi's own path then reports the abort, or tries once more and reports the failure.
+      if (signal?.aborted || !("result" in outcome)) return undefined;
       log(`job ${target.id}: Pi's summary was done first, in ${((Date.now() - at) / 1000).toFixed(1)}s (the job was ${target.state})`);
       return { compaction: outcome.result };
     }) as never);
