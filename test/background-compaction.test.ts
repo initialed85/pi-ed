@@ -1195,7 +1195,7 @@ describe("Pi's own compaction, end to end", () => {
   });
 
   it("uses Pi's summary when it is done first, then discards the job and aborts what it has in flight", async () => {
-    const f = await setUpFixture();
+    const f = await setUpFixture({ raceGraceMs: 0 });
     await toThreshold(f);
     await f.waitForLog(/job 1 pushing/);
     const answer = await f.piCompaction(12500);
@@ -1205,6 +1205,75 @@ describe("Pi's own compaction, end to end", () => {
     await f.fire("session_compact", { reason: "threshold", compactionEntry: { id: "c1", details: answer.compaction.details } });
     await f.waitForLog(/job 1 discarded.*Pi compacted first/);
     expect(f.pushes[0]!.signal.aborted, "the push to the main box is aborted").toBe(true);
+  });
+
+  it("gives a job that is mid-push a grace when Pi's summary is done first, and hands it over if it makes it", async () => {
+    const f = await setUpFixture({ raceGraceMs: 5000 });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/); // the push hangs; Pi's summary answers at once
+    const answer = f.piCompaction(12500);
+    await f.waitForLog(/Pi's summary was done first, in [\d.]+s, with the job pushing; giving the job up to 5s more/);
+    f.releasePush();
+    expect((await answer)?.compaction).toMatchObject({ details: { backgroundCompaction: { job: "1" } } });
+    await f.waitForLog(/into the grace; Pi's own summary set aside/);
+  });
+
+  it("uses Pi's summary once the grace runs out", async () => {
+    const f = await setUpFixture({ raceGraceMs: 50 });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 pushing/);
+    const answer = await f.piCompaction(12500);
+    expect(answer?.compaction.summary).toBe("## Goal\nPi's own.\n");
+    await f.waitForLog(/giving the job up to 0s more/);
+  });
+
+  it("gives no grace to a job still summarising", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const f = await setUpFixture({ raceGraceMs: 5000 }, undefined, { server: async (url) => (url.endsWith("/v1/state/prefill") ? (await gate, undefined) : undefined) });
+    await toThreshold(f);
+    await f.waitForLog(/job 1 prefilling/);
+    const at = Date.now();
+    expect((await f.piCompaction(12500))?.compaction.summary).toBe("## Goal\nPi's own.\n");
+    expect(Date.now() - at).toBeLessThan(1000);
+    release();
+  });
+
+  it("leads the prefill with the branch's own system message, as Pi's compaction entry does", async () => {
+    const f = await setUpFixture();
+    const system = { role: "system", content: "Branch prompt.", sections: { rules: "Be brief." }, toolsAdded: TOOLS, timestamp: 1_800_000_000_000 };
+    f.setBranch([{ type: "message", id: "sys0", parentId: null, timestamp: new Date(1_800_000_000_000).toISOString(), message: system }]);
+    f.extend(1, 150);
+    // A prompt patch early on (a tool loadout or prompt option change): the cut summarises it away, but Pi's entry
+    // keeps the system message it produced.
+    const patch = { role: "system", content: "", sections: { rules: "Be briefer." }, timestamp: 1_800_000_000_500 };
+    f.setBranch([...f.getBranch(), { type: "message", id: "sys1", parentId: f.getBranch().at(-1)!.id, timestamp: new Date(1_800_000_000_500).toISOString(), message: patch }]);
+    for (let n = 2; n <= 6; n++) f.extend(n, 150);
+    // The live request as Pi renders this branch: its own system message, no other.
+    let live: Record<string, any> | undefined;
+    const stream = streamSimple(MODEL as never, { messages: convertToLlm(buildSessionProjection(f.getBranch() as never).messages) } as never, {
+      reasoning: "high",
+      apiKey: "k",
+      onPayload: (built: unknown) => {
+        live = JSON.parse(JSON.stringify(built));
+        throw new Error("render only");
+      },
+    } as never);
+    try {
+      for await (const _ of stream) {
+        // drain
+      }
+    } catch {
+      // the render-only throw
+    }
+    // context_with_system hands over the transcript's first system message as it was recorded, patches after it.
+    await f.fire("context_with_system", { messages: [system] });
+    await f.fire("before_provider_request", { payload: live });
+    await f.turnEnd(7000);
+    await f.waitForLog(/job 1 pushing/);
+    expect(f.prefills[0]!.messages[0]).toEqual(live!.messages[0]);
+    expect(f.prefills[0]!.messages.filter((m: any) => m.role === live!.messages[0].role)).toHaveLength(1);
+    expect(f.logLines().some((line) => /the rendered system message differs/.test(line))).toBe(false);
   });
 
   it("does not race when told not to: holds Pi for a job whose summary is written, then hands it over", async () => {
@@ -1295,7 +1364,7 @@ describe("Pi's own compaction, end to end", () => {
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
       ...patch,
     });
-    const f = await setUpFixture({}, undefined, {
+    const f = await setUpFixture({ raceGraceMs: 0 }, undefined, {
       model: ROOTER,
       settings: { retry: { baseDelayMs: 1 } },
       piCompact: "real",

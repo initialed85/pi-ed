@@ -49,11 +49,13 @@ import { request as httpsRequest } from "node:https";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 
 import { compactionExperimentsEnabled } from "../lib/compaction-experiments.ts";
 import {
   CLAIM_KEY,
   FINAL_PHASES,
+  GRACE_STATES,
   IN_FLIGHT,
   RENDER_FIELDS,
   TERMINAL,
@@ -388,16 +390,23 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
      * `withLiveSystemMessage`) and cut at its last user turn. The pre-check before the summary and the prefill after it
      * both come through here, so the check sees exactly what would be sent. */
     const prefillMessages = async (target: Job, v: View, snapshot: Pick<Snapshot, "branch" | "system" | "live">, compaction: Compaction) => {
+      const timestamp = new Date().toISOString();
+      // Pi's appendCompaction stores the branch's current system message on the entry, and its projection leads with
+      // it; without it the preview led with the captured system message and then replayed every later system patch
+      // on top of it, which is what "the rendered system message differs" kept reporting.
+      const systemMessage = getCurrentSystemMessage(buildSessionProjection(snapshot.branch as never).messages as never);
       const preview = {
         type: "compaction",
         id: `background-compaction-${target.id}`,
         parentId: snapshot.branch.at(-1)?.id ?? null,
-        timestamp: new Date().toISOString(),
+        timestamp,
         ...compaction,
         fromHook: true,
+        ...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
       };
       const projection = buildSessionProjection([...snapshot.branch, preview] as never, preview.id);
-      const rendered = await render(v, [snapshot.system, ...convertToLlm(projection.messages)]);
+      const projected = convertToLlm(projection.messages);
+      const rendered = await render(v, systemMessage ? projected : [snapshot.system, ...projected]);
       const renderedSystem = (rendered.messages as AnyRecord[])[0];
       const full = withLiveSystemMessage(rendered.messages as AnyRecord[], snapshot.live.messages);
       const messages = cutAtLastUserTurn(full);
@@ -894,6 +903,17 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
       const outcome = "pi" in winner ? winner.pi : await piSummary;
       // Pi's own path then reports the abort, or tries once more and reports the failure.
       if (signal?.aborted || !("result" in outcome)) return undefined;
+      // Pi's summary is in hand, but a job seconds from ready (pushing, or just parked or ready) is still the better
+      // compaction: wait a bounded grace for it (a replay lost by 2 s, 2 s into a 5 s push).
+      if (config.raceGraceMs > 0 && GRACE_STATES.has(target.state)) {
+        const graceAt = Date.now();
+        const until = graceAt + config.raceGraceMs;
+        pushSoon(target, tokens, v);
+        log(`job ${target.id}: Pi's summary was done first, in ${((graceAt - at) / 1000).toFixed(1)}s, with the job ${target.state}; giving the job up to ${(config.raceGraceMs / 1000).toFixed(0)}s more`);
+        const usable = await usableSoon(target, v, tokens, () => Date.now() >= until || !!signal?.aborted);
+        if (usable && !signal?.aborted) return handOver(`handing Pi the pre-built compaction ${((Date.now() - graceAt) / 1000).toFixed(1)}s into the grace; Pi's own summary set aside`);
+        if (signal?.aborted) return undefined;
+      }
       log(`job ${target.id}: Pi's summary was done first, in ${((Date.now() - at) / 1000).toFixed(1)}s (the job was ${target.state})`);
       return { compaction: outcome.result };
     }) as never);
