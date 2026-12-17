@@ -45,6 +45,7 @@
  *
  * `.pi/idle-compaction.json`, with `IDLE_COMPACTION_*` environment overrides. `/idle-compact
  * status|on|off|dry-run|run [--force]|prune <off|report|on>`, and `--idle-compaction-off` for one session.
+ * Off unless opted in: `"enabled": true` in the file, or `IDLE_COMPACTION_ON=1` (the file can still say false).
  *
  * | key | default | why that number |
  * | --- | --- | --- |
@@ -282,7 +283,11 @@ interface Config {
 }
 
 const DEFAULT_CONFIG: Config = {
-  enabled: true,
+  // Off unless opted in (2026-12-17, Ed: background-compaction is a different answer to the same problem). Opt in per
+  // repository with `"enabled": true` in `.pi/idle-compaction.json` (`/idle-compact on` writes it) or per process with
+  // `IDLE_COMPACTION_ON=1` (a default the repository file can still overrule). The compaction-experiments switch only
+  // decides whether this file loads at all.
+  enabled: false,
   quietMs: 120000,
   urgentQuietMs: 20000,
   urgentPercent: 80,
@@ -423,6 +428,9 @@ function configMtimeMs(path: string): number | undefined {
 
 function readConfig(ctx: ExtensionContext): RuntimeConfig {
   const cfg: RuntimeConfig = { ...DEFAULT_CONFIG, problems: [] };
+  // IDLE_COMPACTION_ON moves the default, so a repository's own `"enabled": false` still wins; IDLE_COMPACTION_OFF
+  // (below) is the hard override.
+  if (truthy(process.env.IDLE_COMPACTION_ON)) cfg.enabled = true;
   const path = configPath(ctx);
 
   if (existsSync(path)) {

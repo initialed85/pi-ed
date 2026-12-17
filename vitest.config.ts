@@ -6,7 +6,9 @@ export default defineConfig({
     // the scheduler, the gate). Pinned here anyway so a developer's own `PI_ED_COMPACTION_EXPERIMENTS=0` cannot turn
     // the suite into a wall of stand-downs that look like a broken feature. The switch
     // itself is proven from the other direction in `test/compaction-experiments.test.ts`.
-    env: { PI_ED_COMPACTION_EXPERIMENTS: "1" },
+    // idle-compaction is off by default (its own opt-in, not the experiments switch); its tests are about the scheduler
+    // running, so the suite opts in, and `test/idle-compaction.test.ts` proves the default from the other direction.
+    env: { PI_ED_COMPACTION_EXPERIMENTS: "1", IDLE_COMPACTION_ON: "1" },
     include: ["test/**/*.test.ts"],
     environment: "node",
     // The extensions are singletons with module-level state (loop-guard's history, autopilot's arm

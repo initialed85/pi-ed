@@ -117,6 +117,11 @@ register no hooks, no commands and no tools at all, and each writes one line to 
 "this pod did not compact" has an answer that is not "the log was empty". `IDLE_COMPACTION_OFF` is a narrower
 statement (this scheduler does not fire) and does not imply this one.
 
+`idle-compaction.ts` loads with the others but is **off by default** (since 2026-12-17: `background-compaction.ts` is
+a different answer to the same problem). Opt in per repository with `"enabled": true` in `.pi/idle-compaction.json`
+(`/idle-compact on` writes it), or per process with `IDLE_COMPACTION_ON=1`, a default the repository file can still
+overrule. The experiments switch never turns it on; `=0` only keeps it from loading.
+
 ### `compaction-summary-guard.ts` — auto-compaction stops failing on the token cap
 
 The failure this fixes: `Auto-compaction failed: Summarization failed: generation hit the token cap and
@@ -214,6 +219,9 @@ slopyphus pod), so `eventSink` defaults to `/proc/1/fd/1`, the container log, wh
 container it cannot be opened and is skipped (`"eventSink": ""` turns it off).
 
 ### `idle-compaction.ts` — the housekeeping runs while nobody is waiting for it
+
+**Off by default since 2026-12-17**; opt in with `"enabled": true` in `.pi/idle-compaction.json` or `IDLE_COMPACTION_ON=1`
+(see "Compaction experiments are on unless switched off" above).
 
 The complaint this answers: a compaction sits in the middle of a run and takes about five minutes, so the session
 feels slow even though the model was never the problem.

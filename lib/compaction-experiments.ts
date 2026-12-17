@@ -1,7 +1,9 @@
 /**
  * One switch for pi-ed's own compaction experiments: the summariser (`compaction-summary-guard`, which owns
  * `session_before_compact` and replaces Pi's summary with a ladder of its own attempts) and the scheduler
- * (`idle-compaction`, which decides when a session is quiet enough to be compacted at all).
+ * (`idle-compaction`, which decides when a session is quiet enough to be compacted at all). The scheduler only loads
+ * under this switch; since 2026-12-17 it is off until opted in on its own (`IDLE_COMPACTION_ON=1`, or `"enabled": true`
+ * in `.pi/idle-compaction.json`), so this switch never turns it on.
  *
  * On unless `PI_ED_COMPACTION_EXPERIMENTS=0` (since 2026-12-17; 856e965 had them off unless `=1`, which left the
  * summary guard a no-op on every box nobody had set it on). An experiment that cannot be switched off is a liability: a pod

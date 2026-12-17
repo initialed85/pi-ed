@@ -730,6 +730,40 @@ describe("idle compaction", () => {
     expect(await status(h)).toContain("idle-compaction: off (--idle-compaction-off)");
   });
 
+  // vitest.config sets IDLE_COMPACTION_ON=1 for the suite; these two take it away to prove the default.
+  it("is off unless something opts in", async () => {
+    const suite = process.env.IDLE_COMPACTION_ON;
+    delete process.env.IDLE_COMPACTION_ON;
+    try {
+      const h = await setup();
+      await settle(h);
+      vi.advanceTimersByTime(QUIET_MS * 5);
+      expect(h.compacts).toHaveLength(0);
+      expect(await status(h)).toContain("idle-compaction: off");
+    } finally {
+      if (suite === undefined) delete process.env.IDLE_COMPACTION_ON;
+      else process.env.IDLE_COMPACTION_ON = suite;
+    }
+  });
+
+  it("is on in a repository whose settings file opts in", async () => {
+    const suite = process.env.IDLE_COMPACTION_ON;
+    delete process.env.IDLE_COMPACTION_ON;
+    try {
+      const cwd = mkdtempSync(path.join(tmpdir(), "idle-opt-in-"));
+      mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+      writeFileSync(path.join(cwd, ".pi", "idle-compaction.json"), JSON.stringify({ enabled: true }));
+      const h = await setup({ cwd });
+      await settle(h);
+      vi.advanceTimersByTime(QUIET_MS);
+      expect(h.compacts).toHaveLength(1);
+      rmSync(cwd, { recursive: true, force: true });
+    } finally {
+      if (suite === undefined) delete process.env.IDLE_COMPACTION_ON;
+      else process.env.IDLE_COMPACTION_ON = suite;
+    }
+  });
+
   it("writes a settings file that the next session reads back", async () => {
     const h = await setup();
     await runCommand(h.pi, "idle-compact", "off", h.context);
