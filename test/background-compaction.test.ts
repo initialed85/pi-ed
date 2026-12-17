@@ -65,10 +65,10 @@ import {
 } from "../lib/background-compaction.ts";
 
 let dirs: string[] = [];
-// vitest.config turns pi-ed's compaction experiments on for the whole suite; here they mean "the summary guard answers
-// session_before_compact too", which only the tests about that ask for.
+// pi-ed's compaction experiments are on by default (and vitest.config says so too); here they mean "the summary guard
+// answers session_before_compact too", which only the tests about that ask for.
 beforeEach(() => {
-  delete process.env.PI_ED_COMPACTION_EXPERIMENTS;
+  process.env.PI_ED_COMPACTION_EXPERIMENTS = "0";
   guardCompact.impl = undefined;
 });
 afterEach(() => {

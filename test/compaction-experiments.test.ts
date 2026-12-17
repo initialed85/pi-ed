@@ -39,13 +39,15 @@ describe("compaction experiments switch", () => {
     else process.env[COMPACTION_EXPERIMENTS_ENV] = SUITE_VALUE;
   });
 
-  it("is off unless the variable says otherwise", () => {
-    expect(compactionExperimentsEnabled({})).toBe(false);
-    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "" })).toBe(false);
-    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "0" })).toBe(false);
-    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "false" })).toBe(false);
+  it("is on unless the variable says off", () => {
+    expect(compactionExperimentsEnabled({})).toBe(true);
+    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "" })).toBe(true);
     expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "1" })).toBe(true);
     expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: " TRUE " })).toBe(true);
+    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "0" })).toBe(false);
+    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "false" })).toBe(false);
+    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: " OFF " })).toBe(false);
+    expect(compactionExperimentsEnabled({ [COMPACTION_EXPERIMENTS_ENV]: "no" })).toBe(false);
   });
 
   it("registers no hooks at all when it is off, and says so", async () => {
@@ -54,7 +56,7 @@ describe("compaction experiments switch", () => {
       [IDLE, "idle-compaction"],
       [WARM, "cache-warm-policy"],
     ] as const) {
-      const { pi, said } = await loadWith(module, undefined);
+      const { pi, said } = await loadWith(module, "0");
       // Not "registers no compaction hook": no hook of any kind, no command, no tool. `session_before_compact`
       // here replaces Pi's summary, and on a pod running another compactor that is the hook it would fight for.
       expect(pi.lifecycleEvents, name).toEqual([]);

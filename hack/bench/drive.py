@@ -100,7 +100,8 @@ env = dict(os.environ)
 env["PATH"] = "/root/.nvm/versions/node/v26.14.0/bin:" + env.get("PATH", "")
 env["PI_CODING_AGENT_DIR"] = AGENT_DIR
 # The switch stays off: this bench measures Pi's own compaction (and later another compactor), never pi-ed's.
-env.pop("PI_ED_COMPACTION_EXPERIMENTS", None)
+# Explicitly "0": since 2026-12-17 the experiments are on when the variable is unset.
+env["PI_ED_COMPACTION_EXPERIMENTS"] = "0"
 env["CACHE_WARM_MODE"] = "observe"
 
 # Arms are one setting apart. `pi-compaction-model` calls Pi's own compact() with the configured model, so the

@@ -15,7 +15,7 @@ runs/<name>/          workspace/, records.jsonl, summary.json - gitignored
 
 Memory is removed rather than configured off because it cannot be rolled back between runs and would put fleet-wide
 facts in a benchmark; every other extension stays, so goals, todos, plan, schedules, background jobs and search
-behave as they do in production. `PI_ED_COMPACTION_EXPERIMENTS` is unset and `CACHE_WARM_MODE=observe`, so none of
+behave as they do in production. `PI_ED_COMPACTION_EXPERIMENTS=0` and `CACHE_WARM_MODE=observe`, so none of
 pi-ed's compaction experiments can load; the compactor under test is whatever `settings.json` installs.
 
 The smoke task proves the harness end to end: 8.7 s, `hello.py` and `test_hello.py` written, both commands run,

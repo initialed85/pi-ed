@@ -6,7 +6,7 @@
  *
  * Why this exists: a compaction is the longest single thing Pi does to a session, and the two
  * clocks the fleet already had do not answer "how long did it take". `compaction-summary-guard`
- * records `handlerMs`, but that only runs when PI_ED_COMPACTION_EXPERIMENTS=1 and only measures
+ * records `handlerMs`, but that only runs when the compaction experiments are on and only measures
  * its own summariser attempts; pi-vcc owns compaction on this pod (`overrideDefaultCompaction`),
  * so in the normal case nobody was timing anything. The 2026-12-10 note in that extension - 40 s
  * on the box inside a 120 s compaction, 79 s with nothing on the wire - could only be assembled
