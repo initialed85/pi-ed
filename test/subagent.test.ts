@@ -433,3 +433,21 @@ describe("subagent panel", () => {
     await pi.shortcuts.get("shift+right")!.handler(context);
   });
 });
+
+describe("subagent panel empty state", () => {
+  it("opens the empty drawer on shift+right even with no subagent ever started", async () => {
+    process.env.PI_SUBAGENT_WATCH_MS = "250";
+    const { pi, context } = setup();
+    await pi.emit("session_start", { type: "session_start" }, context);
+    expect(renderedWidget(context.ui, "subagents")).toBeUndefined();
+    const shortcut = pi.shortcuts.get("shift+right")!;
+    await shortcut.handler(context);
+    expect(context.ui.overlays).toHaveLength(1);
+    const text = context.ui.overlays[0].component!.render(160).join("\n");
+    expect(text).toContain("Subagents");
+    expect(text).toContain("no subagents");
+    expect(renderedWidget(context.ui, "subagents")!.join("\n")).toContain("Subagents:");
+    await shortcut.handler(context);
+    await pi.emit("session_shutdown", { type: "session_shutdown" }, context);
+  });
+});

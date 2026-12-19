@@ -700,6 +700,10 @@ function openPanelOverlay(state: PanelState, ctx: ExtensionContext | any): void 
   state.overlayComponent = component;
   const overlay = ctx.ui.custom((tui: TUI, initialTheme: unknown, _keybindings: unknown, done: (value?: unknown) => void) => {
     state.overlayTui = tui;
+    // Install the trimmer here, not only off `state.widgetTui`: in a session that has never had a subagent the
+    // widget is mounted in the same paint that opens this overlay, so the old check could miss it and the
+    // non-capturing overlay would paint with Pi's full terminal-height padding instead of its own rows.
+    patchCompositor(state, tui);
     theme = initialTheme as PanelTheme;
     state.overlayDone = () => done(undefined);
     return component;
@@ -757,22 +761,29 @@ export default function activate(pi: ExtensionAPI) {
     }
     const widgetMode = (panel.widgetTui as (TUI & { mode?: string }) | undefined)?.mode;
     const regularMode = widgetMode === undefined ? true : widgetMode === "regular";
-    if (panelVisible && regularMode) openPanelOverlay(panel, ctx);
-    else closePanelOverlay(panel);
-
-    ctx.ui.setWidget(WIDGET_KEY, (tui: TUI, theme: unknown) => {
-      panel.widgetTui = tui;
-      const regular = (tui as TUI & { mode?: string }).mode === "regular";
-      const drawExpanded = panelVisible && !regular;
-      const panelTheme = theme as PanelTheme;
-      let box = buildSubagentBox(panel.data ?? records, panelTheme, drawExpanded);
-      return {
-        render: (width: number) => box.render(width),
-        invalidate: () => {
-          box = buildSubagentBox(panel.data ?? records, ctx.ui.theme as unknown as PanelTheme, drawExpanded);
-        },
-      };
-    }, { placement: "aboveEditor" });
+    const mountWidget = () =>
+      ctx.ui.setWidget(WIDGET_KEY, (tui: TUI, theme: unknown) => {
+        panel.widgetTui = tui;
+        const regular = (tui as TUI & { mode?: string }).mode === "regular";
+        const drawExpanded = panelVisible && !regular;
+        const panelTheme = theme as PanelTheme;
+        let box = buildSubagentBox(panel.data ?? records, panelTheme, drawExpanded);
+        return {
+          render: (width: number) => box.render(width),
+          invalidate: () => {
+            box = buildSubagentBox(panel.data ?? records, ctx.ui.theme as unknown as PanelTheme, drawExpanded);
+          },
+        };
+      }, { placement: "aboveEditor" });
+    if (panelVisible && regularMode) {
+      // Mount the compact line first: the overlay's geometry and compositor patch are anchored to that widget, and
+      // an empty session has never mounted one before this keypress.
+      mountWidget();
+      openPanelOverlay(panel, ctx);
+    } else {
+      closePanelOverlay(panel);
+      mountWidget();
+    }
   };
 
   const stopWatch = () => {
