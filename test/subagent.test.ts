@@ -97,6 +97,21 @@ afterEach(() => {
 });
 
 describe("subagent spawning", () => {
+  it("uses the team room's unnamed-session fallback (last 8 hex of the session id) as the parent name", async () => {
+    const pi = createFakePi();
+    activate(pi as any);
+    const record = createContext({
+      cwd: root,
+      sessionId: "01a28d17-690d-7417-8961-f34ff33d003b",
+      model: { provider: "rooter", id: "auto" },
+    });
+    const result: any = await callTool(pi, "subagent", { action: "start", task: "unnamed parent" }, record.context);
+    expect(result.details.name).toBe("pi-f33d003b-clean-subagent-1");
+    const spawned = loadRecords(root, "01a28d17-690d-7417-8961-f34ff33d003b")[0];
+    expect(spawned.parent_name).toBe("pi-f33d003b");
+    expect(readFileSync(spawned.script, "utf8")).toContain('agent="pi-f33d003b"');
+  });
+
   it("starts a clean subagent with the parent's model, thinking level and implicit name", async () => {
     const { pi, context } = setup();
     const result: any = await callTool(pi, "subagent", { action: "start", task: "Fix the widget", mode: "clean" }, context);

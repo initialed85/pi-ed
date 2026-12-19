@@ -144,11 +144,17 @@ function truncate(text: string, width: number): string {
   return singleLine.length <= width ? singleLine : `${singleLine.slice(0, Math.max(0, width - 1))}…`;
 }
 
+/** Matches pi-team-room's `idHexTail`: unnamed sessions are known by the *last* 8 hex digits of the UUID. */
+function idHexTail(id: string): string {
+  const hex = id.replace(/[^0-9a-fA-F]/g, "");
+  return (hex.length >= 8 ? hex.slice(-8) : id).toLowerCase();
+}
+
 function parentLabel(api: ExtensionAPI, ctx: any): string {
   const named =
     (typeof (api as any).getSessionName === "function" ? (api as any).getSessionName() : undefined) ??
     ctx.sessionManager.getSessionName?.();
-  const label = typeof named === "string" && named.trim() ? named.trim() : `pi-${sid(ctx).slice(0, 8)}`;
+  const label = typeof named === "string" && named.trim() ? named.trim() : `pi-${idHexTail(sid(ctx))}`;
   return label.slice(0, 80);
 }
 
