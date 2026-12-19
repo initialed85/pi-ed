@@ -35,6 +35,36 @@ finishing, or listing a job cannot churn the provider's cached system-prompt pre
 permissions, so it is an agent tool rather than a sandbox. Results are capped to 12,000 characters and persisted before
 the wake-up is sent.
 
+## Subagents
+
+### `subagent.ts` — child Pi sessions in tmux columns, talking over team room
+
+The `subagent` tool starts a real `pi` subprocess for a task. `mode: "clean"` (default) starts a fresh session in the
+same directory; `mode: "fork"` runs `pi --fork <this session's file>` so the child inherits the parent's history up to
+here plus the task brief. Both inherit the parent's model, thinking level, tools and `AGENTS.md`, and get an implicit
+`--name <parent>-<clean|fork>-subagent-<n>` (kept within the team room's 80-character name limit). The child's brief
+tells it the parent's team-room name and the protocol: talk over `team_room` either way, report
+`DONE: <summary>` (or `BLOCKED: ...`) back to the parent, then call `subagent action: "done"`.
+
+Inside tmux (`$TMUX` set) each child is a pane split off the rightmost pane of the parent's window and the window is
+laid out `even-horizontal`, so subagents line up as adjacent full-height columns and the session you are watching stays
+visible. A tmux pane inherits the tmux server's environment rather than this process's, so the parent environment is
+snapshotted to a mode-0600 file in the subagent's state directory for the launcher to source and delete (never put on
+the tmux command line where `ps` can read it). Outside tmux, or if a tmux split refuses, the child is a detached background
+process with stdout/stderr in a log file under `.pi/subagents/<session-id>/`. Subagents cannot start further
+subagents.
+
+The parent-side watchdog ticks while the session lives. The child extension stamps `last_activity_at` on its own
+turn/tool/agent-settled events (never from the team-room heartbeat, so an idle child stays idle while its session is
+still alive on the network). After `PI_SUBAGENT_IDLE_MS` (default 10 minutes) without activity and without
+`action: "done"`, or immediately if the process/tmux pane is gone or exits without reporting done, the parent gets a
+`pi-subagent-wake` message that triggers a turn and tells it to check on the child. One idle wake is sent per activity
+streak, persisted on the record (`.pi/subagents/<session-id>/sub-<n>.json`) so a restarted parent does not repeat it.
+The child's own `team_room` result message is what wakes the parent on normal completion; `action: "done"` is the
+bookkeeping the watchdog keys off. `shift+right` opens the drawer in the same `▌`-railed style as the plan and
+team-room panels (`shift+left`/`shift+down`/`shift+up` are the others); `/subagents` is the text list. `subagent
+action: "list" | "show" | "cancel" | "done"` manage them, and cancelling kills the pane or process group.
+
 ## Install
 
 Clone it where Pi discovers packages — a directory under `~/.pi/agent/extensions/` with a

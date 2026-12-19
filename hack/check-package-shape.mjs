@@ -56,6 +56,10 @@ const EXPECTED_EXTENSIONS = [
   "schedule.ts",
   "searxng.ts",
   "session-commands.ts",
+  // Spawns child Pi sessions (clean or forked) as tmux columns or detached processes and keeps them in
+  // team-room contact with the parent, with an idle/death watchdog on the parent side. It is in the load path
+  // in both roles: the child carries the same extension to stamp its own activity and report done.
+  "subagent.ts",
   "session-markers.ts",
   // Inside one streamed response, for the small quants that fall into a filler cycle and spend the whole output cap
   // saying "OK." - the case loop-guard cannot see, because the run never ends.

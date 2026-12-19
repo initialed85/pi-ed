@@ -54,6 +54,18 @@ const EXPECTED: Record<string, Surface> = {
     messageRenderers: [],
     entryRenderers: [],
   },
+  "subagent.ts": {
+    // Both sides of the parent/child bookkeeping are registered in one file: the child stamps activity on its
+    // own turn/tool boundaries (never the team-room heartbeat) so an idle subagent is measurable, and the parent
+    // watches for >10m idle or a dead process without done and wakes itself with a `pi-subagent-wake` message.
+    events: ["session_start", "turn_start", "tool_call", "turn_end", "agent_settled", "session_shutdown"],
+    tools: ["subagent"],
+    commands: ["subagents"],
+    flags: [],
+    shortcuts: ["shift+right"],
+    messageRenderers: [],
+    entryRenderers: [],
+  },
   "auto-resume.ts": {
     // It has to see a run begin, see each tool finish, see the run settle and see the process stop:
     // that is the evidence a later resume reads, and none of it can be reconstructed afterwards.

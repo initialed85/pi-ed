@@ -17,6 +17,11 @@ coverage/
 # session that started it, and its output log is runtime evidence, not something to commit.
 .pi/background/
 
+# Subagent state written by extensions/subagent.ts (`.pi/subagents/<session-id>/`): launcher scripts, exit
+# codes, logs and the short-lived environment snapshot a tmux child needs. Runtime evidence tied to one
+# session, and the environment snapshot can hold provider keys - never commit any of it.
+.pi/subagents/
+
 # Pi session artifacts: uploads and images the agent was shown. They belong to the session, not
 # to the repository, and `git add -A` will otherwise commit a screenshot of someone’s screen into a public repo -
 # which is exactly what happened in cdfbaa5.
