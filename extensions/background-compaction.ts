@@ -82,6 +82,7 @@ import {
   failureReason,
   firstDifference,
   hasImage,
+  isRooterModel,
   jobEvent,
   loadConfig,
   newJob,
@@ -324,7 +325,7 @@ export function createBackgroundCompaction(deps: BackgroundCompactionDeps = {}) 
 
     const view = (ctx: AnyRecord) => {
       const model = ctx.model as AnyRecord | undefined;
-      if (!model || !servesModel(config, model.baseUrl)) return undefined;
+      if (!model || !isRooterModel(model) || !servesModel(config, model.baseUrl)) return undefined;
       const usage = ctx.getContextUsage?.() as { tokens: number | null; contextWindow: number } | undefined;
       const settingsFiles = [readJson(join(agentDir(), "settings.json")), readJson(join(String(ctx.cwd ?? process.cwd()), ".pi", "settings.json"))];
       const settings = resolveCompactionSettings(settingsFiles, `${model.provider}/${model.id}`);

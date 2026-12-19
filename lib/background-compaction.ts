@@ -164,6 +164,13 @@ export function servesModel(config: BackgroundCompactionConfig, baseUrl: string 
   return config.modelBaseUrls.some((prefix) => url.startsWith(prefix.replace(/\/+$/, "")));
 }
 
+/** Background compaction's summary/state only belongs to RustingStrata's rooter path (`rooter/auto`, ...): a
+ * session on a direct provider such as OpenRouter (deepseek) is left to Pi's own compaction even if its baseUrl
+ * happens to be listed in `modelBaseUrls`. */
+export function isRooterModel(model: { provider?: unknown } | undefined): boolean {
+  return model?.provider === "rooter";
+}
+
 export interface PiCompactionSettings {
   enabled: boolean;
   reserveTokens: number;

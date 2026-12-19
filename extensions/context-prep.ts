@@ -74,7 +74,7 @@ export interface ContextPrepDeps {
 function backgroundStart(config: background.BackgroundCompactionConfig | undefined, ctx: AnyRecord): number | undefined {
   if (!config?.enabled) return undefined;
   const model = ctx.model as AnyRecord | undefined;
-  if (!model || !background.servesModel(config, model.baseUrl)) return undefined;
+  if (!model || !background.isRooterModel(model) || !background.servesModel(config, model.baseUrl)) return undefined;
   const settings = background.resolveCompactionSettings(
     [readJson(join(background.agentDir(), "settings.json")), readJson(join(String(ctx.cwd ?? process.cwd()), ".pi", "settings.json"))],
     `${model.provider}/${model.id}`,

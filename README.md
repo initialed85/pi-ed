@@ -181,7 +181,10 @@ summary that happened to be a bit long.
 
 ### `background-compaction.ts` — the next compaction is built on another box, and swapped in
 
-For sessions on the main RustingStrata box (the 9070 XT). At 70% of the window a background job on the compactor
+Only for sessions running on the **rooter** provider (`rooter/auto`, `rooter/strata`, ...): the summary and KV state
+belong to RustingStrata's rooter path, so a session on any other provider (e.g. deepseek via OpenRouter) is never
+handled even if its baseUrl is listed in `modelBaseUrls` — `context-prep` correspondingly does not yield to it there.
+Within rooter, sessions on the main RustingStrata box (the 9070 XT) are handled. At 70% of the window a background job on the compactor
 (the M2 Max) writes the summary with Pi's own `prepareCompaction` and `compact()`, so it has the same cut point and
 format as Pi's own. It then renders the compacted context exactly as the session's provider would send it, prefills
 that on the compactor (`POST /v1/state/prefill`) and pushes the KV state to the main box (`POST /v1/state/{id}/push`).

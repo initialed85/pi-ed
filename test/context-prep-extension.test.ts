@@ -52,7 +52,7 @@ function session(turns: number, lastUsage: number): SessionManager {
 function ctxFor(sm: SessionManager, notes: string[] = []) {
   return {
     sessionManager: sm,
-    model: { provider: "strata", id: "q", baseUrl: "http://main/v1", contextWindow: 131072 },
+    model: { provider: "rooter", id: "auto", baseUrl: "http://main/v1", contextWindow: 131072 },
     cwd: "/work",
     getContextUsage: () => ({ tokens: null, contextWindow: 131072 }),
     getSystemPrompt: () => "You are a coding agent.",
@@ -240,13 +240,22 @@ describe("context-prep extension, end to end through Pi's own projection", () =>
     expect(result?.entries[0]).toBe(custom);
   });
 
-  it("yields to background-compaction past its start threshold", async () => {
+  it("yields to background-compaction past its start threshold, but only on a rooter model", async () => {
     const bg = () => ({ ...backgroundDefaults({ PI_CODING_AGENT_DIR: "/nonexistent/x" }), enabled: true, modelBaseUrls: ["http://main/v1"] });
     const { fire, log } = load({}, bg);
     // 70% of 131072 is 91750: 95k is past it, 90k is not.
     expect(await fire(session(60, 95_000))).toBeUndefined();
     expect(log()).toMatch(/yielding to background-compaction/);
     expect((await fire(session(60, 90_000)))?.entries.length).toBeGreaterThan(0);
+
+    // A direct provider (deepseek via OpenRouter) with the same baseUrl is not background-compaction's session.
+    const { pi, fire: fire2, log: log2 } = load({}, bg);
+    const sm = session(60, 95_000);
+    const direct = ctxFor(sm);
+    direct.model = { ...direct.model, provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1214" };
+    const result = await pi.handlersFor("turn_end")[0](boundaryEvent(sm), direct);
+    expect(result?.entries.length).toBeGreaterThan(0);
+    expect(log2()).not.toContain("yielding to background-compaction");
   });
 
   it("/prep shows a dry run, /prep off stops it for the session, /prep now forces it under the trigger", async () => {

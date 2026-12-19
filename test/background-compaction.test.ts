@@ -41,11 +41,13 @@ import {
   describeDifference,
   firstDifference,
   hasImage,
+  isRooterModel,
   loadConfig,
   newJob,
   prefillBody,
   releaseSlot,
   resolveCompactionSettings,
+  servesModel,
   shouldStart,
   swapDecision,
   thresholds,
@@ -92,6 +94,14 @@ describe("config and thresholds", () => {
     const on = loadConfig(home, { PI_CODING_AGENT_DIR: home });
     expect(on).toMatchObject({ enabled: true, startPercent: 50, mainUrl: "http://m:1", modelBaseUrls: ["http://m:1/v1"] });
     expect(loadConfig(home, { PI_CODING_AGENT_DIR: home, PI_ED_BACKGROUND_COMPACTION: "0" }).enabled).toBe(false);
+  });
+
+  it("only treats the rooter provider as eligible, regardless of baseUrl", () => {
+    expect(isRooterModel({ provider: "rooter" })).toBe(true);
+    expect(isRooterModel({ provider: "openrouter" })).toBe(false);
+    expect(isRooterModel({ provider: "strata" })).toBe(false);
+    expect(isRooterModel(undefined)).toBe(false);
+    expect(servesModel(config({ modelBaseUrls: ["http://main/v1"] }), "http://main/v1")).toBe(true);
   });
 
   it("resolves Pi's compaction settings with model overrides winning", () => {
@@ -211,7 +221,7 @@ const MODEL = {
   id: "Qwen4-35B-A3B-UD-Q3_K_XL",
   name: "Qwen4",
   api: "openai-completions",
-  provider: "strata",
+  provider: "rooter",
   baseUrl: "http://main/v1",
   reasoning: true,
   input: ["text", "image"],
@@ -232,12 +242,12 @@ function exchange(parent: string | null, n: number, words: number): Array<Record
   const text = `${"lorem ipsum ".repeat(words)}${n}`;
   const user = entry({ role: "user", content: [{ type: "text", text: `request ${n}: ${text}` }] }, parent);
   const call = entry(
-    { role: "assistant", api: "openai-completions", provider: "strata", model: MODEL.id, stopReason: "toolUse", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, content: [{ type: "thinking", thinking: `thinking about ${n}` }, { type: "toolCall", id: `call${n}`, name: "read", arguments: { path: `f${n}.ts` } }] },
+    { role: "assistant", api: "openai-completions", provider: "rooter", model: MODEL.id, stopReason: "toolUse", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, content: [{ type: "thinking", thinking: `thinking about ${n}` }, { type: "toolCall", id: `call${n}`, name: "read", arguments: { path: `f${n}.ts` } }] },
     user.id,
   );
   const result = entry({ role: "toolResult", toolCallId: `call${n}`, toolName: "read", isError: false, content: [{ type: "text", text: `contents of f${n}: ${text}` }] }, call.id);
   const answer = entry(
-    { role: "assistant", api: "openai-completions", provider: "strata", model: MODEL.id, stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, content: [{ type: "thinking", thinking: `done ${n}` }, { type: "text", text: `answer ${n}` }] },
+    { role: "assistant", api: "openai-completions", provider: "rooter", model: MODEL.id, stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, content: [{ type: "thinking", thinking: `done ${n}` }, { type: "text", text: `answer ${n}` }] },
     result.id,
   );
   return [user, call, result, answer];
@@ -432,6 +442,19 @@ async function setUpFixture(
 }
 
 describe("background compaction, end to end against Pi's own projection and provider", () => {
+  it("never starts for a non-rooter model, even when its baseUrl is listed", async () => {
+    const f = await setUpFixture({}, undefined, {
+      model: { ...MODEL, provider: "openrouter", id: "deepseek/deepseek-v4.1-flash-1214", baseUrl: MODEL.baseUrl },
+    });
+    for (let n = 1; n <= 6; n++) f.extend(n, 150);
+    await f.request();
+    expect(await f.turnEnd(7000)).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(f.logLines()).toEqual([]);
+    expect(f.compacts).toHaveLength(0);
+    expect(f.prefills).toHaveLength(0);
+  });
+
   it("prefills exactly the messages the first request after the swap starts with", async () => {
     const f = await setUpFixture();
     for (let n = 1; n <= 6; n++) f.extend(n, 150);
@@ -967,7 +990,7 @@ describe("bc_job events", () => {
       event: "bc_job",
       session: "sess-1234",
       job: 1,
-      model: "strata/Qwen4-35B-A3B-UD-Q3_K_XL",
+      model: "rooter/Qwen4-35B-A3B-UD-Q3_K_XL",
       result: "swapped",
       reason: "verified",
       path: "cold",
