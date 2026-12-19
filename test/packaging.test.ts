@@ -46,7 +46,9 @@ interface Surface {
 
 const EXPECTED: Record<string, Surface> = {
   "background.ts": {
-    events: ["session_start"],
+    // session_shutdown retires the current session host so a late child close never notifies a stale ctx; the
+    // shared host/child map lets a same-session reload still cancel and wake jobs that outlive the old instance.
+    events: ["session_start", "session_shutdown"],
     tools: ["background"],
     commands: ["jobs"],
     flags: [],

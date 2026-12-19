@@ -27,9 +27,19 @@ const KEEP_FINISHED_JOBS = 40;
 const MAX_COMMAND = 4000;
 type JobState = "running" | "succeeded" | "failed" | "cancelled";
 type Job = { id: string; command: string; state: JobState; started_at: string; finished_at?: string; exit_code?: number | null; signal?: string; output?: string };
-const children = new Map<string, ChildProcess>();
+type Host = { notify: (job: Job) => void };
+/**
+ * Shared across extension reloads in this process. A background job outlives the extension instance that spawned it
+ * and the ctx captured with it: Pi invalidates that ctx on session replacement/reload, while the child's `close`
+ * handler still runs. Keeping the live child and the current session host here means the handler never touches a
+ * captured ctx, and a reloaded extension for the same session can still cancel the job and deliver its completion.
+ */
+const SHARED: { hosts: Map<string, Host>; children: Map<string, ChildProcess> } =
+  ((globalThis as any).__piEdBackgroundShared ??= { hosts: new Map(), children: new Map() });
 const WIDGET = "background-jobs";
 let expanded = false;
+const sharedKey = (cwd: string, session: string) => `${cwd}\0${session}`;
+const childKey = (cwd: string, session: string, id: string) => `${cwd}\0${session}\0${id}`;
 
 function dir(cwd: string, sid: string) { return join(cwd, ROOT, sid); }
 function file(cwd: string, sid: string, id: string) { return join(dir(cwd, sid), `${id}.json`); }
@@ -79,12 +89,31 @@ function paint(ctx: any) {
 }
 
 export default function activate(api: ExtensionAPI): void {
+  let currentHost: { key: string; host: Host } | undefined;
+  const adoptHost = (ctx: any): Host => {
+    const key = sharedKey(ctx.cwd, sid(ctx));
+    const host: Host = {
+      notify: (job) => {
+        // This host's ctx/api belong to the currently active session; if it was invalidated without a shutdown event
+        // (or during teardown), never let a completion handler escape as an uncaught exception.
+        try { paint(ctx); wake(api, job); } catch { /* job record is already saved; nothing useful to wake */ }
+      },
+    };
+    SHARED.hosts.set(key, host);
+    currentHost = { key, host };
+    return host;
+  };
   api.registerShortcut("shift+left", { description: "Expand or collapse background jobs", handler: async (ctx) => { expanded = !expanded; paint(ctx); } });
   api.on("session_start", (_event, ctx) => {
     // One prune per session, before anything is painted: the widget counts what survives, and a list that is bounded
     // but reads a directory of hundreds of records is only half-fixed.
     prune(ctx.cwd, sid(ctx));
+    adoptHost(ctx);
     paint(ctx);
+  });
+  api.on("session_shutdown", () => {
+    if (currentHost && SHARED.hosts.get(currentHost.key) === currentHost.host) SHARED.hosts.delete(currentHost.key);
+    currentHost = undefined;
   });
   api.registerTool({
     name: "background",
@@ -141,7 +170,7 @@ export default function activate(api: ExtensionAPI): void {
         return { content: [{ type: "text", text: `${job.state}${job.exit_code === undefined || job.exit_code === null ? "" : ` exit ${job.exit_code}`} · ${job.command}\n${job.output || "(no output)"}` }], details: { job } };
       }
       if (params.action === "cancel") {
-        const id = String(params.jobId ?? ""); const child = children.get(id);
+        const id = String(params.jobId ?? ""); const child = SHARED.children.get(childKey(ctx.cwd, session, id));
         if (!child) return { content: [{ type: "text", text: `No running background job ${id}.` }], details: { error: "not running" } };
         child.kill("SIGTERM"); paint(ctx); return { content: [{ type: "text", text: `Cancellation requested for ${id}.` }], details: { id } };
       }
@@ -149,12 +178,22 @@ export default function activate(api: ExtensionAPI): void {
       if (!command) return { content: [{ type: "text", text: "background start needs a command." }], details: { error: "empty command" } };
       if (command.length > MAX_COMMAND) return { content: [{ type: "text", text: `Command is limited to ${MAX_COMMAND} characters.` }], details: { error: "command too long" } };
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const job: Job = { id, command, state: "running", started_at: new Date().toISOString() }; save(ctx.cwd, session, job); paint(ctx);
-      const child = spawn("sh", ["-lc", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] }); children.set(id, child);
+      // Capture what the async close handler needs now. The captured ctx becomes stale on session replacement/reload,
+      // and reading even ctx.cwd then throws (the 2026-12-19 slop-factory crash), so the handler below uses only these
+      // plain strings and whichever host is active for that session when the child exits.
+      const cwd = ctx.cwd;
+      const key = sharedKey(cwd, session);
+      adoptHost(ctx);
+      const job: Job = { id, command, state: "running", started_at: new Date().toISOString() }; save(cwd, session, job); paint(ctx);
+      const child = spawn("sh", ["-lc", command], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      const runningKey = childKey(cwd, session, id);
+      SHARED.children.set(runningKey, child);
       let output = ""; const collect = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-MAX_OUTPUT); };
       child.stdout?.on("data", collect); child.stderr?.on("data", collect);
       child.on("close", (code, signal) => {
-        children.delete(id); job.state = signal ? "cancelled" : code === 0 ? "succeeded" : "failed"; job.exit_code = code; job.signal = signal ?? undefined; job.finished_at = new Date().toISOString(); job.output = output; save(ctx.cwd, session, job); paint(ctx); wake(api, job);
+        SHARED.children.delete(runningKey); job.state = signal ? "cancelled" : code === 0 ? "succeeded" : "failed"; job.exit_code = code; job.signal = signal ?? undefined; job.finished_at = new Date().toISOString(); job.output = output;
+        try { save(cwd, session, job); } catch { /* best effort; never throw out of a child close handler */ }
+        SHARED.hosts.get(key)?.notify(job);
       });
       child.unref();
       return { content: [{ type: "text", text: `Started background job ${id}. It will wake this session when complete.` }], details: { id, command } };

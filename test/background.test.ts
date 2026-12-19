@@ -113,3 +113,59 @@ describe("background jobs", () => {
     expect(listed.details).toEqual({ jobs: [] });
   });
 });
+
+describe("background jobs across session replacement/reload", () => {
+  it("never touches a stale captured ctx when the child finishes, and the reloaded session still gets the wake", async () => {
+    const { pi, context, cwd } = await setup();
+    const tool = pi.tools.get("background")!;
+    await pi.emit("session_start", { type: "session_start", reason: "startup" }, context as any);
+
+    // A proxy standing in for the ctx the old extension instance captured: after session replacement/reload every
+    // property access throws the exact stale-ctx error Pi uses, like the 2026-12-19 slop-factory crash.
+    let stale = false;
+    const oldCtx = new Proxy(context as any, {
+      get(target, prop) {
+        if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
+        return (target as any)[prop];
+      },
+    });
+    const started = await tool.execute!("call-1", { action: "start", command: "sleep 0.25; printf 'survived reload'" }, undefined, undefined, oldCtx);
+    const id = (started.details as { id: string }).id;
+
+    // Old session survives; old ctx becomes stale; same-session extension reloads with a fresh pi/context.
+    stale = true;
+    await pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, context as any);
+    const reloadedPi = createFakePi();
+    const reloaded = createContext({ cwd, sessionId: SID, hasUI: true });
+    const { default: activate } = await import(MODULE);
+    activate(reloadedPi as any);
+    await reloadedPi.emit("session_start", { type: "session_start", reason: "reload" }, reloaded.context as any);
+
+    const job = await waitFor(() => {
+      try {
+        const current = JSON.parse(readFileSync(path.join(cwd, ".pi/background", SID, `${id}.json`), "utf8"));
+        return current.state === "running" ? undefined : current;
+      } catch { return undefined; }
+    });
+    expect(job.state).toBe("succeeded");
+    expect(job.output).toContain("survived reload");
+    await waitFor(() => reloadedPi.sentUserMessages.find((message) => String((message as { content?: unknown }).content).includes("Background job")));
+  });
+
+  it("does not wake anything for a job that finishes after the session is gone", async () => {
+    const { pi, context, cwd } = await setup();
+    const tool = pi.tools.get("background")!;
+    const started = await tool.execute!("call-1", { action: "start", command: "sleep 0.2; exit 7" }, undefined, undefined, context as any);
+    const id = (started.details as { id: string }).id;
+    await pi.emit("session_shutdown", { type: "session_shutdown", reason: "switch" }, context as any);
+    const job = await waitFor(() => {
+      try {
+        const current = JSON.parse(readFileSync(path.join(cwd, ".pi/background", SID, `${id}.json`), "utf8"));
+        return current.state === "running" ? undefined : current;
+      } catch { return undefined; }
+    });
+    expect(job.state).toBe("failed");
+    expect(job.exit_code).toBe(7);
+    expect(pi.sentUserMessages).toHaveLength(0);
+  });
+});
