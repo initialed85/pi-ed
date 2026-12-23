@@ -240,7 +240,7 @@ export function buildPrompt(options: {
     `Your team-room name is "${name}". Mode: ${mode}${mode === "fork" ? " (this session was forked from the parent's history; the task below is new work for you)" : " (fresh context)"}.`,
     `You have the parent's working directory, model, thinking level, tools and AGENTS.md.`,
     `You may contact the parent at any time with the team_room tool: action=ask, agent="${parentName}". The parent can contact you by your name "${name}".`,
-    `When you finish, send the parent a concise result with team_room action=ask agent="${parentName}" text="DONE: <summary>", then call the subagent tool with action="done" and summary="<summary>" so the parent's watchdog records that you are finished. If blocked, send "BLOCKED: <why>" and call subagent action="done" with the same summary.`,
+    `When you finish, send the parent a concise result with team_room action=ask agent="${parentName}" text="DONE: <summary>", then call the subagent tool with action="done" and summary="<summary>" so the parent's watchdog records that you are finished; that call also shuts this subagent down and removes its tmux pane, so do not linger. If blocked, send "BLOCKED: <why>" and call subagent action="done" with the same summary.`,
     `Do not start further subagents.`,
     ``,
     `Task:`,
@@ -415,12 +415,44 @@ function alive(record: SubagentRecord): boolean {
   if (record.runner === "process" && typeof record.pid === "number") {
     try {
       process.kill(record.pid, 0);
-      return true;
     } catch (error: any) {
       return error?.code === "EPERM";
     }
+    // A pid from an old record can be recycled by an unrelated process; on Linux confirm the exact launcher
+    // argv still points at this record's script before a watchdog cleanup may kill its process group.
+    if (!record.script || !existsSync("/proc")) return true;
+    try {
+      const argv = readFileSync(`/proc/${record.pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+      return argv.includes(record.script);
+    } catch {
+      return false;
+    }
   }
   return false;
+}
+
+function closeRunner(record: SubagentRecord): boolean {
+  let closed = false;
+  if (record.runner === "tmux" && record.tmux_pane) {
+    if (alive(record)) {
+      const killed = tmux(["kill-pane", "-t", record.tmux_pane]);
+      closed = killed.ok;
+    }
+    if (closed && record.tmux_window) tmux(["select-layout", "-t", record.tmux_window, "even-horizontal"]);
+  } else if (record.runner === "process" && typeof record.pid === "number" && alive(record)) {
+    try {
+      process.kill(-record.pid, "SIGTERM");
+      closed = true;
+    } catch {
+      try {
+        process.kill(record.pid, "SIGTERM");
+        closed = true;
+      } catch {
+        closed = false; /* already gone or not permitted */
+      }
+    }
+  }
+  return closed;
 }
 
 function wakeParent(api: ExtensionAPI, kind: "idle" | "exit", record: SubagentRecord, detail: string): boolean {
@@ -452,8 +484,24 @@ export function checkSubagents(api: ExtensionAPI, cwd: string, sessionId: string
   const actions: string[] = [];
   const records = loadRecords(cwd, sessionId);
   for (const snapshot of records) {
-    if (snapshot.status !== "starting" && snapshot.status !== "running") continue;
     const path = recordPath(cwd, sessionId, snapshot.id);
+    if (snapshot.status === "done" || snapshot.status === "cancelled" || snapshot.status === "failed") {
+      // Completion now shuts the child down, but old records (or a runner that ignored shutdown) can
+      // still have a live pane/process. Close it and stamp closed_at so the window does not grow forever.
+      if (!snapshot.closed_at) {
+        const wasAlive = alive(snapshot);
+        const closed = wasAlive && closeRunner(snapshot);
+        // A failed kill must stay retryable: only stamp closed_at when the runner is confirmed gone.
+        if (closed || !wasAlive) {
+          updateRecord(path, (record) => {
+            if (!record.closed_at) record.closed_at = now();
+          });
+        }
+        if (closed) actions.push(`closed:${snapshot.id}`);
+      }
+      continue;
+    }
+    if (snapshot.status !== "starting" && snapshot.status !== "running") continue;
     const exitCode = readExit(snapshot);
     if (exitCode !== undefined) {
       const failed = updateRecord(path, (record) => {
@@ -744,6 +792,7 @@ function openPanelOverlay(state: PanelState, ctx: ExtensionContext | any): void 
 export default function activate(pi: ExtensionAPI) {
   const panel = newPanelState();
   let watchTimer: ReturnType<typeof setInterval> | undefined;
+  let childShutdownScheduled = false;
 
   const paint = (ctx: any) => {
     if (!ctx.hasUI || isChildSession()) return;
@@ -868,7 +917,7 @@ export default function activate(pi: ExtensionAPI) {
     name: "subagent",
     label: "Subagent",
     description:
-      "Spawn and manage child Pi sessions for a task. mode=clean starts fresh context; mode=fork forks this session's history. Children inherit this session's cwd, model, thinking level and tools, get the implicit --name <parent>-<mode>-subagent-<n>, run as tmux columns when inside tmux (otherwise detached background processes), and talk to the parent over team_room under that name. The child reports DONE over team_room then calls action=done; the parent is woken after 10m idle without done or if a child exits without reporting. Actions: start (task, mode), list, show (subagent), cancel (subagent), done (subagent, summary; also the child's self-report action).",
+      "Spawn and manage child Pi sessions for a task. mode=clean starts fresh context; mode=fork forks this session's history. Children inherit this session's cwd, model, thinking level and tools, get the implicit --name <parent>-<mode>-subagent-<n>, run as tmux columns when inside tmux (otherwise detached background processes), and talk to the parent over team_room under that name. The child reports DONE over team_room then calls action=done, which also shuts the child down and closes its pane; a parent action=done also closes the runner. The parent is woken after 10m idle without done or if a child exits without reporting; the watchdog also closes runners left behind by done/cancelled/failed records. Actions: start (task, mode), list, show (subagent), cancel (subagent), done (subagent, summary; also the child's self-report action).",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("start"), Type.Literal("list"), Type.Literal("show"), Type.Literal("cancel"), Type.Literal("done")]),
       task: Type.Optional(Type.String({ description: "Task brief for action=start" })),
@@ -892,8 +941,20 @@ export default function activate(pi: ExtensionAPI) {
         }
         const summary = String(params.summary ?? "").slice(0, MAX_RESULT);
         const updated = markDone(path, summary);
+        // Let the tool result reach the transcript/parent, then exit gracefully so the launcher writes its
+        // exit code and the tmux pane closes instead of leaving an idle child Pi behind.
+        if (!childShutdownScheduled) {
+          childShutdownScheduled = true;
+          setTimeout(() => {
+            try {
+              ctx.shutdown();
+            } catch {
+              process.exit(0);
+            }
+          }, 100);
+        }
         return {
-          content: [{ type: "text", text: `Recorded done for ${updated?.name ?? "this subagent"}.` }],
+          content: [{ type: "text", text: `Recorded done for ${updated?.name ?? "this subagent"}; shutting down.` }],
           details: { id: updated?.id, name: updated?.name, status: updated?.status },
         };
       }
@@ -947,11 +1008,19 @@ export default function activate(pi: ExtensionAPI) {
         if (!record) {
           return { content: [{ type: "text", text: `No subagent matching ${String(params.subagent ?? "(missing)")}.` }], details: { error: "not-found" } };
         }
-        const updated = markDone(recordPath(ctx.cwd, sessionId, record.id), String(params.summary ?? record.result ?? ""));
+        const recordFile = recordPath(ctx.cwd, sessionId, record.id);
+        const updated = markDone(recordFile, String(params.summary ?? record.result ?? ""));
+        const wasAlive = alive(record);
+        const closed = wasAlive && closeRunner(record);
+        if (closed || !wasAlive) {
+          updateRecord(recordFile, (r) => {
+            if (!r.closed_at) r.closed_at = now();
+          });
+        }
         paint(ctx);
         return {
-          content: [{ type: "text", text: `Marked ${record.id} (${record.name}) done.` }],
-          details: { id: record.id, status: updated?.status },
+          content: [{ type: "text", text: `Marked ${record.id} (${record.name}) done${closed ? " and closed its runner" : ""}.` }],
+          details: { id: record.id, status: updated?.status, closed },
         };
       }
 
@@ -961,17 +1030,7 @@ export default function activate(pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `No subagent matching ${String(params.subagent ?? "(missing)")}.` }], details: { error: "not-found" } };
         }
         const active = record.status === "starting" || record.status === "running";
-        if (record.runner === "tmux" && record.tmux_pane) {
-          tmux(["kill-pane", "-t", record.tmux_pane]);
-        } else if (record.runner === "process" && typeof record.pid === "number") {
-          try {
-            process.kill(-record.pid, "SIGTERM");
-          } catch {
-            try {
-              process.kill(record.pid, "SIGTERM");
-            } catch { /* already gone */ }
-          }
-        }
+        closeRunner(record);
         const updated = updateRecord(recordPath(ctx.cwd, sessionId, record.id), (r) => {
           if (active && (r.status === "starting" || r.status === "running")) {
             r.status = "cancelled";

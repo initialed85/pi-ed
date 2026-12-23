@@ -108,7 +108,7 @@ async function run(
   options: Parameters<typeof createContext>[0] = {},
 ) {
   const pi = await load();
-  const { context, ui } = createContext({
+  const { context, ui, calls } = createContext({
     model: { provider: "sushi", id: "qwen3.8-flash-next", maxTokens: 32000 },
     // A cwd of its own: every ladder run now writes a phase row, and a shared `/work` would leave rows behind for
     // the next file to read.
@@ -116,7 +116,7 @@ async function run(
     ...options,
   });
   const [result] = await pi.emit("session_before_compact", event, context);
-  return { result, ui, context, event };
+  return { result, ui, context, event, calls };
 }
 
 const GOOD = "goal: ship it; state: tests green; next: push";
@@ -128,7 +128,7 @@ beforeEach(() => {
 
 describe("compaction summary guard", () => {
   it("summarises with a bounded response and no thinking", async () => {
-    const { event, result } = await run(makeEvent());
+    const { calls, event, result } = await run(makeEvent());
     expect(result).toEqual({
       compaction: expect.objectContaining({ summary: GOOD }),
     });
@@ -137,8 +137,8 @@ describe("compaction summary guard", () => {
     const args = mockCompact.mock.calls[0]!;
     expect(args[1]).toMatchObject({ id: "qwen3.8-flash-next" });
     expect(args[2]).toBe("test-api-key");
-    // reserveTokens is only read here to size the response cap; the copy keeps the session's
-    // real trigger threshold intact.
+    // reserveTokens is kept on the copy so the session's real trigger threshold stays untouched; the
+    // response cap is sent explicitly on the summary request because Pi core does not pass it.
     expect(args[0].settings.reserveTokens).toBe(
       Math.ceil(SUMMARY_OUTPUT_TOKENS / 0.8),
     );
@@ -147,6 +147,19 @@ describe("compaction summary guard", () => {
     expect(args[0]).not.toBe(event.preparation);
     expect(args[5]).toBe(event.signal);
     expect(args[6]).toBe("off");
+    expect(args[7]).toBeTypeOf("function");
+    // Invoke the wrapped stream function compact() will use and verify the wire request carries maxTokens.
+    args[7](
+      { provider: "openrouter", id: "deepseek-v4.1-flash-1214" },
+      { messages: [] },
+      { sessionId: "sess-1", maxTokens: 999_999, signal: event.signal },
+    );
+    const streamCall = calls.find((c: any) => c.name === "modelRegistry.streamSimple");
+    expect(streamCall?.args[2]).toMatchObject({
+      maxTokens: SUMMARY_OUTPUT_TOKENS,
+      sessionId: "sess-1",
+      signal: event.signal,
+    });
   });
 
   it("keeps the caller's focus and adds the length budget", async () => {

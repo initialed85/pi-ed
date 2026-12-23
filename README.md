@@ -61,9 +61,13 @@ still alive on the network). After `PI_SUBAGENT_IDLE_MS` (default 10 minutes) wi
 `pi-subagent-wake` message that triggers a turn and tells it to check on the child. One idle wake is sent per activity
 streak, persisted on the record (`.pi/subagents/<session-id>/sub-<n>.json`) so a restarted parent does not repeat it.
 The child's own `team_room` result message is what wakes the parent on normal completion; `action: "done"` is the
-bookkeeping the watchdog keys off. `shift+right` opens the drawer in the same `▌`-railed style as the plan and
-team-room panels (`shift+left`/`shift+down`/`shift+up` are the others); `/subagents` is the text list. `subagent
-action: "list" | "show" | "cancel" | "done"` manage them, and cancelling kills the pane or process group.
+bookkeeping the watchdog keys off. **Completion now cleans up after itself:** the child's `action: "done"` schedules a
+graceful shutdown so its launcher writes the exit code and the tmux pane closes; the parent's `action: "done"` also
+closes a still-live runner; and the watchdog closes runners left behind by `done`/`cancelled`/`failed` records,
+stamping `closed_at` once so the tmux window does not grow one column per historical subagent. `shift+right` opens
+the drawer in the same `▌`-railed style as the plan and team-room panels (`shift+left`/`shift+down`/`shift+up` are
+the others); `/subagents` is the text list. `subagent action: "list" | "show" | "cancel" | "done"` manage them,
+and cancelling kills the pane or process group.
 
 ## Install
 
@@ -165,7 +169,19 @@ the previous summary forward, so summaries grew until every attempt hit the cap.
 It keeps Pi's own `compact()` (same structured format, previous-summary merge, split-turn handling, cut
 point) and only changes the summarization request: bounded response cap, reasoning off, a hard length
 budget in the prompt, validation of the actual output, and up to two compressed retries when a summary
-still comes back oversized. Worth ~1–2 minutes per compaction on a local model, purely because the budget
+still comes back oversized.
+
+**The cap has to be on the wire, not just in `reserveTokens`.** Pi core's `compact()` leaves `max_tokens`
+unset on the summary request. Near the ceiling OpenRouter then sizes the completion to the whole remaining
+window from its own token estimate, and if the upstream provider counts a few thousand more prompt tokens,
+prompt+completion exceeds the hard limit and compaction fails exactly when it is needed. Evidence: the
+slop-factory root session `01a2a00e-9065-7209-aadf-92a852d51618` on 2026-12-23 grew to 1,048,550 tokens with
+zero compaction entries; the summary dialogue was rejected with `529200 input + 523799 completion =
+1052999 > 1048576`, then `397` `Operation aborted` errors left the session pinned too full to compact.
+`compaction-summary-guard` now wraps the stream function passed to `compact()` and pins
+`maxTokens: SUMMARY_OUTPUT_TOKENS` (8192) on every summary request. It keeps `reserveTokens` copied on the
+preparation only so the session's own trigger threshold is untouched; the response cap no longer relies on
+that field. Worth ~1–2 minutes per compaction on a local model, purely because the budget
 goes into the summary instead of into thinking.
 
 What it does when it still cannot get under budget: **uses the summary anyway.** A summary 30% over is
@@ -909,6 +925,12 @@ diff, re-read when the file changes, so a nightly `git pull` can add tomorrow's 
 anything. Slash commands and the tool **refuse to edit it** — a committed file is changed in a diff, not
 from a running session. Jobs created in-session go to `.pi/schedule/jobs.jsonl` as operations
 (add/pause/resume/remove), replayed from scratch on each read.
+
+**Subagent children do not run schedules.** A child inherits the parent's cwd and therefore the shared
+`.pi/schedule/jobs.jsonl`, but it must not poll, announce or create the parent's jobs (or wake on their guard
+changes). When `PI_SUBAGENT_RECORD`, `PI_SUBAGENT_ID` or `PI_SUBAGENT_NAME` is present in the environment,
+`schedule.ts` returns before registering commands, tool, lifecycle hooks or timers: no job ticks, no skip
+entries in the child transcript, no events, no state directory.
 
 **Catch-up is about downtime, not polling.** An occurrence is fired if it is no older than the job's
 window, and the window never falls below two ticks — so a live session notices a run that came due while

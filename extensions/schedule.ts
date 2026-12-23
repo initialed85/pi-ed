@@ -86,6 +86,10 @@
  * to the prompt and the digest becomes the new baseline. A non-zero exit, timeout or spawn failure skips
  * without touching the baseline. `/schedule run <id>` is a manual override and bypasses the guard.
  *
+ * Subagent children (PI_SUBAGENT_RECORD / PI_SUBAGENT_ID / PI_SUBAGENT_NAME in env) are inert: the extension
+ * returns before registering commands, tools, hooks or timers, because sharing the parent's cwd must not mean
+ * sharing its schedules.
+ *
  * Configuration is env and flag: `--schedules-off`, `--schedule-name <name>`, `--schedule-tz <IANA>`,
  * `--schedule-tick <ms>`, and SCHEDULE_NAME / SCHEDULE_TZ / SCHEDULE_TICK_MS / SCHEDULE_OFF /
  * SCHEDULE_REQUIRE_OWNER / SCHEDULE_STATE_DIR / PI_TEAM_ROOM_STATE (for tests and unusual layouts).
@@ -1127,7 +1131,18 @@ interface ScheduleEntryData {
   prompt?: string;
 }
 
+/** Subagent children inherit the parent's cwd (and therefore the shared repo schedule), not the parent's
+ * right to run it: they must not poll, announce or create scheduled jobs. */
+export function isSubagentChild(): boolean {
+  return Boolean(
+    process.env.PI_SUBAGENT_RECORD?.trim() ||
+      process.env.PI_SUBAGENT_ID?.trim() ||
+      process.env.PI_SUBAGENT_NAME?.trim(),
+  );
+}
+
 export default function (pi: ExtensionAPI) {
+  if (isSubagentChild()) return;
   let jobs = new Map<string, Job>();
   let declaredDefaults: Defaults = {};
   let viewStampValue = "";

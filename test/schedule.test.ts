@@ -280,6 +280,9 @@ function freshSandbox(): Sandbox {
   delete process.env.SCHEDULE_NAME;
   // The pod's own NAME (slopyphus exports it) would otherwise decide identity in every test.
   delete process.env.NAME;
+  delete process.env.PI_SUBAGENT_RECORD;
+  delete process.env.PI_SUBAGENT_ID;
+  delete process.env.PI_SUBAGENT_NAME;
   delete process.env.SCHEDULE_OFF;
   delete process.env.SCHEDULE_TICK_MS;
   return sandbox;
@@ -369,6 +372,27 @@ describe("wiring", () => {
       expect.arrayContaining(["schedules-off", "schedule-name", "schedule-tz", "schedule-tick"]),
     );
     expect(pi.lifecycleEvents).toEqual(expect.arrayContaining(["session_start", "session_shutdown"]));
+  });
+
+  it("stays completely inert in a subagent child, so it cannot inherit or poll the parent's schedules", async () => {
+    process.env.PI_SUBAGENT_RECORD = path.join(box.state, "sub-1.json");
+    try {
+      vi.resetModules();
+      const mod = await import(MODULE);
+      ui = { notifications: [], statuses: new Map(), widgets: new Map() };
+      pi = createFakePi();
+      (mod as { default: (api: unknown) => void }).default(pi as any);
+      expect(pi.tools.size).toBe(0);
+      expect(pi.commands.size).toBe(0);
+      expect(pi.lifecycleEvents).toEqual([]);
+      expect(ui.statuses.get("schedules")).toBeUndefined();
+      expect(existsSync(box.state)).toBe(false);
+      expect(pi.sentMessages).toEqual([]);
+    } finally {
+      delete process.env.PI_SUBAGENT_RECORD;
+      delete process.env.PI_SUBAGENT_ID;
+      delete process.env.PI_SUBAGENT_NAME;
+    }
   });
 
   it("writes nothing and fires nothing in print mode, and says why", async () => {

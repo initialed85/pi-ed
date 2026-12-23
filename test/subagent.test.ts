@@ -54,7 +54,7 @@ function setup(overrides: any = {}) {
     model: { provider: "rooter", id: "auto", maxTokens: 131000 },
     ...overrides,
   });
-  return { pi, context: record.context, ui: record.ui };
+  return { pi, context: record.context, ui: record.ui, calls: record.calls };
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 1500): Promise<void> {
@@ -267,8 +267,8 @@ exit 0
 });
 
 describe("subagent completion and watchdog", () => {
-  it("records a child's done summary and stamps activity on child events", async () => {
-    const { pi, context } = setup();
+  it("records a child's done summary, shuts the child down, and stamps activity on child events", async () => {
+    const { pi, context, calls } = setup();
     await callTool(pi, "subagent", { action: "start", task: "report" }, context);
     const path = recordPath("sub-1");
     touchChildActivity(path, "turn started");
@@ -277,17 +277,59 @@ describe("subagent completion and watchdog", () => {
     process.env.PI_SUBAGENT_RECORD = path;
     const done: any = await callTool(pi, "subagent", { action: "done", summary: "fixed it" }, context);
     expect(done.details).toMatchObject({ id: "sub-1", status: "done" });
+    expect(done.content[0].text).toContain("shutting down");
     const record = readRecord("sub-1");
     expect(record.status).toBe("done");
     expect(record.result).toBe("fixed it");
     expect(record.done_at).toBeTruthy();
+    await waitFor(() => calls.some((c: any) => c.name === "shutdown"));
 
-    // A done record already reported through team_room must never produce an idle wake.
+    // A done record already reported through team_room must never produce an idle wake. The watchdog may
+    // close its stale runner, but sending a wake message would be a bug.
     record.last_activity_at = new Date(Date.now() - 20 * 60_000).toISOString();
     writeFileSync(path, JSON.stringify(record));
     pi.sentMessages.length = 0;
-    expect(checkSubagents(pi as any, root, SID)).toEqual([]);
+    const actions = checkSubagents(pi as any, root, SID);
+    expect(actions.filter((a) => a.startsWith("idle:") || a.startsWith("exit:") || a.startsWith("gone:"))).toEqual([]);
     expect(pi.sentMessages).toHaveLength(0);
+    expect(readRecord("sub-1").closed_at).toBeTruthy();
+  });
+
+  it("closes the runner when the parent marks a subagent done, and the watchdog cleans up stale done runners", async () => {
+    const { pi, context } = setup();
+    await callTool(pi, "subagent", { action: "start", task: "long job" }, context);
+    const pid = readRecord("sub-1").pid!;
+    const done: any = await callTool(pi, "subagent", { action: "done", subagent: "sub-1", summary: "enough" }, context);
+    expect(done.details).toMatchObject({ id: "sub-1", status: "done", closed: true });
+    expect(readRecord("sub-1").closed_at).toBeTruthy();
+    await waitFor(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+
+    // An old record that is already done but still has a live runner (as the root session accumulated).
+    await callTool(pi, "subagent", { action: "start", task: "old job" }, context);
+    const secondPid = readRecord("sub-2").pid!;
+    const stale = readRecord("sub-2");
+    stale.status = "done";
+    stale.done_at = new Date().toISOString();
+    delete stale.closed_at;
+    writeFileSync(recordPath("sub-2"), JSON.stringify(stale));
+    const actions = checkSubagents(pi as any, root, SID);
+    expect(actions).toContain("closed:sub-2");
+    expect(readRecord("sub-2").closed_at).toBeTruthy();
+    await waitFor(() => {
+      try {
+        process.kill(secondPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
   });
 
   it("wakes the parent once per idle streak after >10m without done, and again after fresh activity", async () => {
@@ -339,8 +381,10 @@ describe("subagent completion and watchdog", () => {
     expect(pi.sentMessages[0].message.content).toContain("subagent exited");
     expect(pi.sentMessages[0].message.content).toContain("exited with status 3");
 
-    expect(checkSubagents(pi as any, root, SID)).toEqual([]);
+    // The next watchdog pass closes the runner left behind by the failed record, without another wake.
+    expect(checkSubagents(pi as any, root, SID)).toEqual(["closed:sub-1"]);
     expect(pi.sentMessages).toHaveLength(1);
+    expect(readRecord("sub-1").closed_at).toBeTruthy();
   });
 
   it("markDone is idempotent and buildPiArgs orders fork/name/model/thinking before the prompt", () => {

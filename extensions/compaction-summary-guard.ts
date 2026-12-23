@@ -17,8 +17,9 @@
  * This handler keeps Pi's own compaction implementation (`compact()` — same
  * structured format, previous-summary merge, split-turn handling, file lists,
  * cut point) and only changes the summarization request:
- * 1. a bounded response cap (reserveTokens is only read for that cap here; the
- *    cut point is already computed before this event fires);
+ * 1. a bounded response cap passed explicitly on the summary request (`maxTokens` on the
+ *    stream function; Pi's `compact()` leaves it unset and near the context ceiling a provider
+ *    can size the completion to the remaining window, so prompt+completion exceeds the limit);
  * 2. reasoning disabled for the summary call (faster, and the budget goes to the
  *    summary instead of thinking — worth ~1-2 min per compaction on local models);
  * 3. a length budget in the prompt plus validation of actual output tokens/text;
@@ -573,7 +574,8 @@ export default function (pi: ExtensionAPI) {
 		const headers = headerEntries.length > 0 ? Object.fromEntries(headerEntries) : undefined;
 
 		// generateSummaryWithUsage derives maxTokens from this value; a copy keeps the
-		// session's real reserveTokens (trigger threshold) untouched.
+		// session's real reserveTokens (trigger threshold) untouched. Pi core no longer reads these for the
+		// response cap; boundedSummaryStream below sends the cap explicitly.
 		const prepared = {
 			...preparation,
 			settings: { ...preparation.settings, reserveTokens: Math.ceil(SUMMARY_OUTPUT_TOKENS / 0.8) },
@@ -662,13 +664,23 @@ export default function (pi: ExtensionAPI) {
 		const logLadder = (how: string, result?: CompactionResult) =>
 			logRow(ctx.cwd, { kind: "ladder", reason, how, attempts, requestMs, handlerMs: Date.now() - handlerStarted, summaryChars: result?.summary.length });
 
+		// Pi's compact() calls generateSummaryWithUsage(), which does not send max_tokens (#9512 uses the model's
+		// output limit, but the OpenAI-compatible request builder leaves it unset). OpenRouter then sizes the
+		// completion to the remaining window from its own token estimate; if the upstream provider counts a few
+		// thousand more prompt tokens, prompt+completion exceeds the ceiling and summarisation fails exactly when
+		// the session needs it. A wrapped stream function pins the cap on the wire.
+		const boundedSummaryStream = ((m: any, c: any, o: any) =>
+			ctx.modelRegistry.streamSimple(m, c, { ...(o ?? {}), maxTokens: SUMMARY_OUTPUT_TOKENS })) as NonNullable<
+			Parameters<typeof compact>[7]
+		>;
+
 		const summarize = (extra: string | undefined): Promise<CompactionResult> => {
 			const instructions = [customInstructions, LENGTH_BUDGET, RETRACTION_RULE, extra, retractionNote, validationFix].filter(Boolean).join("\n\n");
 			// "off" here only affects the summarization call; the session keeps its thinking level.
 			attempts += 1;
 			const startedRequest = Date.now();
 			try {
-				return compact(prepared, model, auth.apiKey, headers, instructions, signal, "off", undefined, auth.env, RETRY_POLICY);
+				return compact(prepared, model, auth.apiKey, headers, instructions, signal, "off", boundedSummaryStream, auth.env, RETRY_POLICY);
 			} finally {
 				requestMs += Date.now() - startedRequest;
 			}
