@@ -79,12 +79,21 @@
  * fired if it is no older than the window, and the window is never smaller than two ticks, so a schedule
  * is noticed within one tick of being due even with catch-up off.
  *
+ * A per-job `guard` (`--guard <shell>`, `guard` in schedule.json or the tool) is a deterministic gate that
+ * runs in the repository cwd before the model is woken. The shell command must exit 0; its stdout is
+ * hashed, and the first successful poll only records the baseline. Later polls skip without waking the
+ * model while that digest is unchanged; when it changes, the occurrence fires with the new output appended
+ * to the prompt and the digest becomes the new baseline. A non-zero exit, timeout or spawn failure skips
+ * without touching the baseline. `/schedule run <id>` is a manual override and bypasses the guard.
+ *
  * Configuration is env and flag: `--schedules-off`, `--schedule-name <name>`, `--schedule-tz <IANA>`,
  * `--schedule-tick <ms>`, and SCHEDULE_NAME / SCHEDULE_TZ / SCHEDULE_TICK_MS / SCHEDULE_OFF /
  * SCHEDULE_REQUIRE_OWNER / SCHEDULE_STATE_DIR / PI_TEAM_ROOM_STATE (for tests and unusual layouts).
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join, resolve } from "node:path";
 
@@ -116,6 +125,10 @@ const TEAM_STALE_MS = 90_000;
 const CRON_SEARCH_DAYS = 800;
 const AUDIT_TAIL_LINES = 4000;
 const MAX_PROMPT_IN_ENTRY = 160;
+/** A guard runs inside the tick, so it must not hang the scheduler forever or buffer unbounded output. */
+const GUARD_TIMEOUT_MS = 20_000;
+const GUARD_MAX_BUFFER = 1024 * 1024;
+const MAX_GUARD_OUTPUT = 4000;
 
 const UNITS: Record<string, number> = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
@@ -898,6 +911,7 @@ function parseRecurrence(
 //   .pi/schedule/jobs.jsonl            local jobs, as operations (add/remove/pause/resume)
 //   .pi/schedule/events.jsonl          every fire and every skip, append-only
 //   .pi/schedule/locks/<job>/<key>     one file per occurrence: whoever created it runs it
+//   .pi/schedule/guards/<job>.json     last guard output digest: the deterministic gate before a wake
 //   .pi/schedule/.gitignore            written once, so none of the above dirties the repository
 // ---------------------------------------------------------------------------
 
@@ -908,6 +922,9 @@ interface Job {
   note?: string;
   /** Session-name pattern (or comma-separated patterns). Empty means any session may run it. */
   owner?: string;
+  /** Deterministic shell check: exit 0 and stdout is the state; the first poll is the baseline and only a
+   * change in that digest wakes the model (a failure or timeout never wakes it either). */
+  guard?: string;
   tz: string;
   schedule: Schedule;
   enabled: boolean;
@@ -945,6 +962,7 @@ interface JobRecord {
   prompt?: string;
   note?: string;
   owner?: string;
+  guard?: string;
   tz?: string;
   schedule?: Schedule;
   enabled?: boolean;
@@ -953,6 +971,14 @@ interface JobRecord {
   catchupMs?: number;
   announce?: boolean;
   repo?: string;
+}
+
+interface GuardState {
+  command: string;
+  digest: string;
+  baselineAt: number;
+  checkedAt: number;
+  changedAt?: number;
 }
 
 interface EventRecord {
@@ -977,11 +1003,41 @@ function slugFromText(value: string): string {
   return safeId(words.slice(0, 6).join("-") || "job");
 }
 
+function splitFlagTokens(text: string): string[] {
+  // Keep quotes attached to their token so `--guard "gh issue view 7 --json comments"` arrives as one
+  // value; previously `--tz "Australia/Perth"` got lucky because it had no spaces.
+  const tokens: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  for (const char of text.trim()) {
+    if (quote) {
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += char;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
 function parseFlagBlock(text: string): { flags: Record<string, string>; rest: string[] } {
-  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  const tokens = splitFlagTokens(text);
   const flags: Record<string, string> = {};
   const rest: string[] = [];
-  const valueful = new Set(["tz", "owner", "id", "note", "catchup", "deliver", "repo", "announce", "every", "cron", "at"]);
+  const valueful = new Set(["tz", "owner", "guard", "id", "note", "catchup", "deliver", "repo", "announce", "every", "cron", "at"]);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (!token.startsWith("--")) {
@@ -1081,6 +1137,7 @@ export default function (pi: ExtensionAPI) {
   let declaredPath = "";
   let eventsPath = "";
   let locksPath = "";
+  let guardsPath = "";
   const firedKeys = new Set<string>();
   /** Occurrences this session has already decided on, fired or not. Without it a lost lease would be
    * re-decided, and re-announced, on every tick until it aged out of the catch-up window. */
@@ -1185,9 +1242,11 @@ export default function (pi: ExtensionAPI) {
     declaredPath = process.env.SCHEDULE_FILE ?? join(ctx.cwd, CONFIG_DIR_NAME, "schedule.json");
     eventsPath = join(dir, "events.jsonl");
     locksPath = join(dir, "locks");
+    guardsPath = join(dir, "guards");
     try {
       mkdirSync(dir, { recursive: true });
       mkdirSync(locksPath, { recursive: true });
+      mkdirSync(guardsPath, { recursive: true });
       const ignore = join(dir, ".gitignore");
       if (!existsSync(ignore)) writeFileSync(ignore, "# Written by the pi-ed schedules extension: everything in here is\n# runtime state (jobs created in-session, fired/skipped audit, occurrence leases).\n*\n!.gitignore\n");
     } catch (error) {
@@ -1247,6 +1306,7 @@ export default function (pi: ExtensionAPI) {
     owner?: string;
     enabled?: boolean;
     skipIfBusy?: boolean;
+    guard?: string;
     deliverAs?: DeliverAs;
     deliverAsUnread?: string;
     catchupMs?: number;
@@ -1265,6 +1325,7 @@ export default function (pi: ExtensionAPI) {
       prompt: input.prompt.trim(),
       note: input.note?.trim() || undefined,
       owner: input.owner?.trim() || undefined,
+      guard: input.guard?.trim() || undefined,
       tz: input.schedule.tz,
       schedule: serializeSchedule(input.schedule),
       enabled: input.enabled !== false,
@@ -1326,6 +1387,7 @@ export default function (pi: ExtensionAPI) {
         source: "declared",
         note: typeof record.note === "string" ? record.note : undefined,
         owner: typeof record.owner === "string" ? record.owner : declaredDefaults.owner,
+        guard: typeof record.guard === "string" ? record.guard : undefined,
         enabled: record.enabled !== false,
         skipIfBusy: record.skip_if_busy === true || record.skipIfBusy === true,
         deliverAs: readDeliverAs(record.deliver_as).deliverAs,
@@ -1380,6 +1442,7 @@ export default function (pi: ExtensionAPI) {
           source: "local",
           note: record.note,
           owner: record.owner,
+          guard: record.guard,
           enabled: record.enabled,
           skipIfBusy: record.skipIfBusy,
           deliverAs: readDeliverAs(record.deliverAs).deliverAs,
@@ -1560,6 +1623,75 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // --- deterministic guards ------------------------------------------------
+
+  function guardStatePath(job: Job): string {
+    return join(guardsPath, `${job.id}.json`);
+  }
+
+  function readGuardState(job: Job): GuardState | null {
+    try {
+      const raw = JSON.parse(readFileSync(guardStatePath(job), "utf8")) as Partial<GuardState>;
+      if (!raw || typeof raw.command !== "string" || typeof raw.digest !== "string") return null;
+      return {
+        command: raw.command,
+        digest: raw.digest,
+        baselineAt: typeof raw.baselineAt === "number" ? raw.baselineAt : 0,
+        checkedAt: typeof raw.checkedAt === "number" ? raw.checkedAt : 0,
+        changedAt: typeof raw.changedAt === "number" ? raw.changedAt : undefined,
+      };
+    } catch {
+      // No state file yet, or a torn/foreign one: treat it as "no baseline" so the next successful
+      // poll records one instead of waking the model on a state we cannot compare.
+      return null;
+    }
+  }
+
+  function writeGuardState(job: Job, state: GuardState): void {
+    try {
+      mkdirSync(guardsPath, { recursive: true });
+      const target = guardStatePath(job);
+      const temp = `${target}.${process.pid}.tmp`;
+      writeFileSync(temp, JSON.stringify(state, null, 2));
+      renameSync(temp, target);
+    } catch {
+      // A guard baseline is runtime state; failing to persist it degrades to re-baselining (or one
+      // repeated wake after a send), which is better than crashing the tick.
+    }
+  }
+
+  function runGuard(job: Job, cwd: string): { ok: true; output: string; digest: string } | { ok: false; why: string } {
+    const command = job.guard ?? "";
+    const shell = existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
+    const result = spawnSync(shell, ["-c", command], {
+      cwd,
+      env: process.env,
+      encoding: "utf8",
+      timeout: GUARD_TIMEOUT_MS,
+      maxBuffer: GUARD_MAX_BUFFER,
+      killSignal: "SIGKILL",
+    });
+    if (result.error) {
+      const code = (result.error as NodeJS.ErrnoException).code;
+      if (code === "ETIMEDOUT") return { ok: false, why: `guard timed out after ${GUARD_TIMEOUT_MS}ms` };
+      return { ok: false, why: `guard could not run: ${result.error.message}` };
+    }
+    if (result.signal) return { ok: false, why: `guard killed by ${result.signal}` };
+    if (result.status !== 0) {
+      const stderr = (result.stderr ?? "").trim().split(/\r?\n/).slice(-1)[0]?.slice(0, 160) ?? "";
+      return { ok: false, why: `guard exited ${result.status ?? "without a status"}${stderr ? `: ${stderr}` : ""}` };
+    }
+    const output = result.stdout ?? "";
+    return { ok: true, output, digest: createHash("sha256").update(output).digest("hex") };
+  }
+
+  function clipGuardOutput(output: string): string {
+    if (!output.length) return "(empty output)";
+    if (output.length <= MAX_GUARD_OUTPUT) return output;
+    const half = Math.floor(MAX_GUARD_OUTPUT / 2);
+    return `${output.slice(0, half)}\n...[guard output truncated: ${output.length} chars total]...\n${output.slice(-half)}`;
+  }
+
   // --- firing -------------------------------------------------------------
 
   function logEvent(event: EventRecord): void {
@@ -1618,20 +1750,57 @@ export default function (pi: ExtensionAPI) {
       if (lease === "error") return { ran: false, why: `lease could not be created in ${locksPath}` };
     }
 
+    // The guard is a deterministic shell check evaluated before the model is woken. The first
+    // successful poll records the baseline and does NOT wake the model; later polls compare the
+    // stdout digest to that baseline, and only a change wakes it. Failures/timeouts skip without
+    // touching the baseline so a transient `gh`/network error cannot trigger a spurious run.
+    let guardNote = "";
+    let guardDetails: { command: string; digest: string; previousDigest: string; output: string } | undefined;
+    let pendingGuardState: GuardState | undefined;
+    if (job.guard && !options.force) {
+      const check = runGuard(job, ctx.cwd);
+      if (!check.ok) return { ran: false, why: check.why };
+      const now = nowMs();
+      const state = readGuardState(job);
+      if (!state || state.command !== job.guard) {
+        writeGuardState(job, { command: job.guard, digest: check.digest, baselineAt: now, checkedAt: now });
+        return { ran: false, why: `guard baseline recorded (${check.digest.slice(0, 12)})` };
+      }
+      if (state.digest === check.digest) {
+        writeGuardState(job, { ...state, checkedAt: now });
+        return { ran: false, why: `guard unchanged (${check.digest.slice(0, 12)})` };
+      }
+      const output = clipGuardOutput(check.output);
+      guardNote = `\n\n(guard: state changed since the last poll — command \`${job.guard}\`; current output:\n${output}\n)`;
+      guardDetails = { command: job.guard, digest: check.digest, previousDigest: state.digest, output };
+      pendingGuardState = {
+        command: job.guard,
+        digest: check.digest,
+        baselineAt: state.baselineAt || state.checkedAt || now,
+        checkedAt: now,
+        changedAt: now,
+      };
+    }
+
     // The agent gets told which runbook this is, and whether it is the scheduled event or a rehearsal.
     const aside = options.force
       ? `run by hand at ${describeInstant(instant, job.tz)}; the schedule itself is unchanged`
       : options.note && options.note !== "scheduled"
         ? `scheduled run: ${options.note}`
         : "";
-    const effective = aside ? `${job.prompt}\n\n(${aside})` : job.prompt;
+    const effective = `${aside ? `${job.prompt}\n\n(${aside})` : job.prompt}${guardNote}`;
     const text = `${job.id} · ${key} (${describeInstant(instant, job.tz)})${options.note ? ` · ${options.note}` : ""}${job.note ? ` · ${job.note}` : ""}`;
     try {
       // triggerTurn is what makes a 02:00 run happen in an idle session. deliverAs decides what happens
       // when it is not idle. "nextTurn" deliberately does not trigger: that job waits for a turn to attach
       // to instead of starting one of its own.
       pi.sendMessage(
-        { customType: RUN_TYPE, content: effective, display: false, details: { jobId: job.id, occurrence: key, tz: job.tz, note: job.note } },
+        {
+          customType: RUN_TYPE,
+          content: effective,
+          display: false,
+          details: { jobId: job.id, occurrence: key, tz: job.tz, note: job.note, ...(guardDetails ? { guard: guardDetails } : {}) },
+        },
         { triggerTurn: job.deliverAs !== "nextTurn", deliverAs: job.deliverAs },
       );
     } catch (error) {
@@ -1639,6 +1808,7 @@ export default function (pi: ExtensionAPI) {
       return { ran: false, why: `sendMessage failed: ${error instanceof Error ? error.message : String(error)}` };
     }
 
+    if (pendingGuardState) writeGuardState(job, pendingGuardState);
     recordFired(job, key, instant, options.note ?? (options.force ? "manual run" : "scheduled"));
     // A scheduled fire is the end of a `once` job: the wall-clock instant it promised has happened, and a
     // one-shot that quietly survives its own firing would fire again for a session that restarted.
@@ -1696,7 +1866,15 @@ export default function (pi: ExtensionAPI) {
 
   function jobFlags(job: Job): string {
     const catchup = job.catchupMs === Number.POSITIVE_INFINITY ? "always" : job.catchupMs > 0 ? formatDuration(job.catchupMs) : "off";
-    return [`owner ${ownerPatterns(job).join(",") || "(any session)"}`, `deliver ${job.deliverAs}${job.deliverAsUnread ? ` (unread "${job.deliverAsUnread}")` : ""}`, `catch-up ${catchup}`, job.skipIfBusy ? "skip-if-busy" : "queue when busy", job.announce ? "announce" : "quiet"].join("  ");
+    const guard = job.guard ? `guard ${job.guard.length > 48 ? `${job.guard.slice(0, 45)}...` : job.guard}` : "";
+    return [
+      `owner ${ownerPatterns(job).join(",") || "(any session)"}`,
+      `deliver ${job.deliverAs}${job.deliverAsUnread ? ` (unread "${job.deliverAsUnread}")` : ""}`,
+      `catch-up ${catchup}`,
+      job.skipIfBusy ? "skip-if-busy" : "queue when busy",
+      job.announce ? "announce" : "quiet",
+      ...(guard ? [guard] : []),
+    ].join("  ");
   }
 
   function describeJob(job: Job, now: number): string[] {
@@ -1707,6 +1885,14 @@ export default function (pi: ExtensionAPI) {
     lines.push(`  ${next === null ? "no future occurrence" : `next ${describeInstant(next, job.tz)} (in ${formatDuration(next - now)})`}${job.schedule.kind === "once" ? "   [removed after it fires]" : ""}`);
     if (job.note) lines.push(`  note ${job.note}`);
     lines.push(`  ${jobFlags(job)}`);
+    if (job.guard) {
+      const guardState = readGuardState(job);
+      const baseline = !guardState || guardState.command !== job.guard
+        ? "no baseline yet (first poll records one without waking the model)"
+        : `baseline ${isoUtc(guardState.baselineAt)} · last checked ${isoUtc(guardState.checkedAt)}${guardState.changedAt ? ` · last change ${isoUtc(guardState.changedAt)}` : ""}`;
+      lines.push(`  guard: ${job.guard}`);
+      lines.push(`  ${baseline}`);
+    }
     if (!gate.ok) lines.push(`  !! ${gate.why}`);
     return lines;
   }
@@ -1764,6 +1950,7 @@ export default function (pi: ExtensionAPI) {
   function applyFlags(job: Job, flags: Record<string, string>): Job | string {
     if (flags.id) job.id = safeId(flags.id);
     if (flags.owner) job.owner = flags.owner;
+    if (flags.guard) job.guard = flags.guard.trim() || undefined;
     if (flags.note) job.note = flags.note;
     if (flags.repo) job.repo = flags.repo;
     if (flags.deliver) {
@@ -1850,6 +2037,7 @@ export default function (pi: ExtensionAPI) {
       prompt: job.prompt,
       note: job.note,
       owner: job.owner,
+      guard: job.guard,
       tz: job.tz,
       schedule: serializeSchedule({ ...job.schedule, tz: job.tz }),
       enabled: job.enabled,
@@ -2168,6 +2356,7 @@ export default function (pi: ExtensionAPI) {
       at: Type.Optional(Type.String({ description: "When, in the shapes /at accepts: `in 20m`, `2am perth`, `every day at 2am perth`, `every 6h`, `2026-11-06T02:00`, or a five-field cron such as `0 2 * * *`. A leading `cron` keyword is also accepted, so a string copied out of `list` can be handed straight back to `add`." })),
       cron: Type.Optional(Type.String({ description: "Cron expression such as `0 2 * * *`, alternative to `at`" })),
       prompt: Type.Optional(Type.String({ description: "Text to inject when the job fires. Self-contained: a scheduled run has no conversation context." })),
+      guard: Type.Optional(Type.String({ description: "Deterministic shell gate checked before waking the model (runs in the repo cwd, exit 0 required, 20s timeout). Its stdout is hashed: the first successful poll records the baseline and does not wake the model; later polls wake it only when the stdout changes, and the changed output is appended to the prompt. Failures/timeouts never wake it. Omit or use /schedule run <id> to force a run." })),
       tz: Type.Optional(Type.String({ description: "IANA zone the schedule is expressed in, for example Australia/Perth. Defaults to the machine zone." })),
       owner: Type.Optional(Type.String({ description: "Session-name pattern allowed to fire this job, for example home-ops or home-*. Defaults to this session's name when it has one; '*' means any session." })),
       note: Type.Optional(Type.String({ description: "Context shown with the prompt: which runbook to read, which checkout to act on." })),
@@ -2204,6 +2393,7 @@ export default function (pi: ExtensionAPI) {
               owner: ownerPatterns(job).join(",") || null,
               canFireHere: ownerAllows(job).ok,
               deliverAs: job.deliverAs,
+              guard: job.guard ?? null,
             };
           });
         if (action === "next") {
@@ -2224,6 +2414,7 @@ export default function (pi: ExtensionAPI) {
         if (!parsed) return toolText(`could not read "${whenText}" as a time. Try \`in 20m\`, \`2am perth\`, \`every 6h\`, \`every day at 2am perth\`, or a five-field cron`);
         const flags: Record<string, string> = {};
         if (params.owner) flags.owner = params.owner;
+        if (params.guard) flags.guard = params.guard;
         if (params.note) flags.note = params.note;
         if (params.skipIfBusy) flags["skip-if-busy"] = "true";
         if (params.deliverAs) flags.deliver = params.deliverAs;

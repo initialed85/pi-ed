@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -897,5 +897,103 @@ describe("the schedule_jobs tool", () => {
     expect(upcoming[0]).toMatchObject({ id: "ping-the-fleet", next: isoUtc(T("2026-11-05T10:00:00Z")) });
     expect(toolText(await callTool(pi, "schedule_jobs", { action: "add", at: "in 10m" }, context))).toContain("needs a prompt");
     expect(toolText(await callTool(pi, "schedule_jobs", { action: "show", id: "nope" }, context))).toContain('no job "nope"');
+  });
+});
+
+describe("the deterministic guard", () => {
+  it("baselines the first poll without waking the model, then wakes only when stdout changes", async () => {
+    await boot({ at: "2026-11-05T09:00:00Z", session: "home-ops" });
+    const issueState = path.join(box.cwd, "issue-state.txt");
+    writeFileSync(issueState, "comments: 0\n");
+    await command("every", `1m --guard "cat ${issueState}" check issue 333`);
+
+    // First scheduled poll at 09:01 records the baseline and stays silent.
+    await advance(65_000);
+    expect(pi.sentMessages).toHaveLength(0);
+    expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard baseline recorded") });
+    expect(pi.appendedEntries.at(-1)).toMatchObject({ type: ENTRY_TYPE, data: { op: "skipped" } });
+
+    // Unchanged at 09:02 is skipped too, and still never wakes the model.
+    await advance(60_000);
+    expect(pi.sentMessages).toHaveLength(0);
+    expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard unchanged") });
+
+    // A new comment changes stdout: 09:03 fires once and carries the new output.
+    writeFileSync(issueState, "comments: 0\nnew comment: hello\n");
+    await advance(60_000);
+    expect(pi.sentMessages).toHaveLength(1);
+    expect(pi.sentMessages[0].message.content).toContain("check issue 333");
+    expect(pi.sentMessages[0].message.content).toContain("new comment: hello");
+    expect(pi.sentMessages[0].message.content).toContain("guard: state changed");
+    expect(pi.sentMessages[0].message.details.guard).toMatchObject({ command: `cat ${issueState}` });
+
+    // The new output is now the baseline, so the same state at 09:04 does not wake it again.
+    await advance(60_000);
+    expect(pi.sentMessages).toHaveLength(1);
+
+    // A second change at 09:05 wakes it exactly once more.
+    writeFileSync(issueState, "comments: 0\nnew comment: hello\nanother comment\n");
+    await advance(60_000);
+    expect(pi.sentMessages).toHaveLength(2);
+  });
+
+  it("does not baseline or wake on a guard failure, and retries the first poll on recovery", async () => {
+    await boot({ at: "2026-11-05T09:00:00Z", session: "home-ops" });
+    const issueState = path.join(box.cwd, "issue-state.txt");
+    const ready = path.join(box.cwd, "ready");
+    const script = path.join(box.cwd, "guard.sh");
+    writeFileSync(issueState, "comments: 0\n");
+    writeFileSync(script, `#!/bin/sh\nif [ -f "${ready}" ]; then cat "${issueState}"; else echo "transient failure" >&2; exit 7; fi\n`);
+    chmodSync(script, 0o755);
+    await command("every", `1m --guard "${script}" watch issue 333`);
+
+    // 09:01: the guard fails; the model is not woken and no baseline is recorded.
+    await advance(65_000);
+    expect(pi.sentMessages).toHaveLength(0);
+    expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard exited 7") });
+    expect(existsSync(path.join(box.state, "guards", "watch-issue-333.json"))).toBe(false);
+
+    // 09:02: it recovers, but that is the first successful poll, so it records the baseline silently.
+    writeFileSync(ready, "");
+    await advance(60_000);
+    expect(pi.sentMessages).toHaveLength(0);
+    expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard baseline recorded") });
+
+    // 09:03: an actual change now wakes it.
+    writeFileSync(issueState, "comments: 0\nnew comment\n");
+    await advance(60_000);
+    expect(pi.sentMessages).toHaveLength(1);
+  });
+
+  it("re-baselines when the guard command changes, and lets /schedule run bypass the guard", async () => {
+    await boot({ at: "2026-11-05T09:00:00Z", session: "home-ops" });
+    await command("every", "1m --id watch --guard \"printf stable\" check issue");
+    await advance(65_000);
+    expect(pi.sentMessages).toHaveLength(0);
+    expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard baseline recorded") });
+
+    // Same job id, different guard command: the old digest belongs to another command, so it baselines
+    // the new command instead of firing on a difference that is really just a different check.
+    await command("schedule", "remove watch");
+    await command("every", "1m --id watch --guard \"printf changed\" check issue");
+    await advance(65_000);
+    expect(pi.sentMessages).toHaveLength(0);
+    expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard baseline recorded") });
+
+    // A manual run is an explicit override, not a poll, so it fires even when the guard is unchanged.
+    await command("schedule", "run watch");
+    expect(pi.sentMessages).toHaveLength(1);
+    expect(pi.sentMessages[0].message.content).not.toContain("guard: state changed");
+    await command("schedule", "show watch");
+    expect(lastNotice()).toContain('guard: printf changed');
+    expect(lastNotice()).toContain("baseline");
+  });
+
+  it("accepts guard through the schedule_jobs tool and lists it", async () => {
+    await boot({ at: "2026-11-05T09:00:00Z" });
+    const added = await callTool(pi, "schedule_jobs", { action: "add", at: "every 1m", prompt: "watch issue 333", guard: "gh issue view 333 --json comments" }, context);
+    expect(toolText(added)).toContain("guard gh issue view 333");
+    const listed = toolJson(await callTool(pi, "schedule_jobs", { action: "list" }, context));
+    expect(listed.jobs[0].guard).toBe("gh issue view 333 --json comments");
   });
 });

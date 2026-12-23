@@ -915,6 +915,23 @@ window, and the window never falls below two ticks — so a live session notices
 its tick was mid-flight, while a cluster that was down for a week does not run a week-old maintenance job
 at boot. `--catchup <duration>`, `--catchup none`, `--catchup always`.
 
+**A deterministic guard keeps a poll from waking the model.** A per-job `--guard <shell command>` (or
+`guard` in `.pi/schedule.json` / `schedule_jobs`) runs in the repository cwd before the model is woken.
+The command exits non-zero on failure and writes its current state to stdout. The first successful poll
+records the SHA-256 of stdout as the baseline and does **not** wake the model; later polls with the same
+stdout are recorded as skipped and still do not wake it. Only when stdout changes does the job fire — with
+the changed output appended to the prompt — and that new output becomes the baseline, so a change wakes
+the model once rather than every poll. A guard failure or 20 s timeout skips without changing the
+baseline, so a transient `gh`/network error cannot look like a state change. `/schedule run <id>` is a
+manual override and bypasses the guard.
+
+```bash
+# watch issue 333 every minute, but only wake the model when the issue's comments/state actually change
+/cron "*/1 * * * *" --guard "gh issue view 333 --json state,title,comments --jq '{state,title,comments:[.comments[].body]}'"   check issue 333 and reply to any new comment
+# in .pi/schedule.json:
+# { "id": "watch-issue-333", "schedule": "every 1m", "guard": "gh issue view 333 --json comments --jq '[.comments[].body]'", "prompt": "..." }
+```
+
 **What a fired job looks like.** `pi.sendMessage` with `customType: "schedule-run"`, `display: false` and
 `triggerTurn: true` — `triggerTurn` is the whole reason a 02:00 run happens in an idle session at all.
 `--deliver followUp|steer|nextTurn` chooses what happens when the session is *not* idle; `nextTurn`
@@ -971,10 +988,10 @@ for line in open(".pi/schedule/events.jsonl"):
 | | |
 | --- | --- |
 | Commands | `/at <when> <prompt>` · `/every <recurrence> <prompt>` · `/cron <expr> <prompt>` · `/schedule <verb>` |
-| Tool | `schedule_jobs` — `list · show · add · pause · resume · remove · run · next`; `add` writes local jobs only, and accepts the per-job flags below as parameters (`deliverAs`, `catchup`, `repo`, `announce`, `owner`, `note`, `tz`, `skipIfBusy`) so the tool is not a subset of the CLI |
+| Tool | `schedule_jobs` — `list · show · add · pause · resume · remove · run · next`; `add` writes local jobs only, and accepts the per-job flags below as parameters (`deliverAs`, `catchup`, `repo`, `announce`, `owner`, `note`, `guard`, `tz`, `skipIfBusy`) so the tool is not a subset of the CLI |
 | Flags | `--schedules-off` · `--schedule-name <name>` · `--schedule-tz <IANA>` · `--schedule-tick <ms>` |
 | Env | `SCHEDULE_OFF` · `SCHEDULE_NAME` · `SCHEDULE_TZ` · `SCHEDULE_TICK_MS` · `SCHEDULE_REQUIRE_OWNER` · `SCHEDULE_STATE_DIR` · `PI_TEAM_ROOM_STATE` · `NODE_NAME` |
-| Per job | `--tz` · `--owner <pattern>` (defaults to this session's name; `*` = any session) · `--note <text>` · `--id <name>` · `--deliver followUp\|steer\|nextTurn` · `--catchup <dur>\|none\|always` · `--skip-if-busy` · `--quiet` · `--repo <path>` |
+| Per job | `--tz` · `--owner <pattern>` (defaults to this session's name; `*` = any session) · `--note <text>` · `--id <name>` · `--guard <shell>` (deterministic stdout-change gate; quote it if it has spaces) · `--deliver followUp\|steer\|nextTurn` · `--catchup <dur>\|none\|always` · `--skip-if-busy` · `--quiet` · `--repo <path>` |
 | Round trip | `list`/`show` render a cron schedule as `cron 0 10 * * * <tz>`, and `add` accepts that string back verbatim — a leading `cron` keyword is tolerated, because an agent copies what it was shown and should not be told its own output is unreadable |
 
 The invariant, because it was violated for a long time and is easy to re-violate: **every per-job flag must be
@@ -984,8 +1001,8 @@ accurately describing a capability an agent did not have. The worst case was `ne
 scheduled prompt starting a turn in an idle session, because that is exactly what an agent reaches for when its
 schedules are colliding with live work. If a flag is added to `applyFlags`, it goes in the tool schema and the
 `add` path in the same change.
-| State | `.pi/schedule.json` (committed) · `.pi/schedule/jobs.jsonl` · `.pi/schedule/events.jsonl` · `.pi/schedule/locks/<job>/<occurrence>.lock` |
-| Knobs | `DEFAULT_TICK_MS` (20000), `DEFAULT_CATCHUP_MS` (3h), `CATCHUP_PERIOD_CAP_MS` (24h), `LOCK_PRUNE_MS` (30d), `CRON_SEARCH_DAYS` (800), `TEAM_STALE_MS` (90000, pi-team-room's own window) |
+| State | `.pi/schedule.json` (committed) · `.pi/schedule/jobs.jsonl` · `.pi/schedule/events.jsonl` · `.pi/schedule/locks/<job>/<occurrence>.lock` · `.pi/schedule/guards/<job>.json` |
+| Knobs | `DEFAULT_TICK_MS` (20000), `DEFAULT_CATCHUP_MS` (3h), `CATCHUP_PERIOD_CAP_MS` (24h), `LOCK_PRUNE_MS` (30d), `CRON_SEARCH_DAYS` (800), `TEAM_STALE_MS` (90000, pi-team-room's own window), `GUARD_TIMEOUT_MS` (20000) |
 
 ### `auto-resume.ts` — `/auto-resume`: a resumed session knows where it stopped
 
