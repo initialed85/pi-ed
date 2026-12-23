@@ -21,6 +21,13 @@
  * script, exit code file and, for the detached fallback, log). The wrapper writes the exit code on exit
  * so a crash or a closed pane is distinguishable from a subagent still thinking.
  *
+ * Nesting:
+ *
+ *   - root is depth 0; children inherit PI_SUBAGENT_DEPTH = parent + 1 and may spawn their own children until
+ *     PI_SUBAGENT_MAX_DEPTH (default 3), where a further start is refused with `depth-limit`.
+ *   - every child session runs the watchdog/panel for its own children; depth is stored on records and shown
+ *     in list/show/panel, so the chain is visible from the root's records down.
+ *
  * Completion and liveness:
  *
  *   - the child reports done by calling `subagent action="done"` (bookkeeping) and, per its brief,
@@ -50,6 +57,7 @@ const MAX_TASK = 16000;
 const MAX_RESULT = 8000;
 const DEFAULT_IDLE_MS = 10 * 60_000;
 const DEFAULT_WATCH_MS = 15_000;
+const DEFAULT_MAX_DEPTH = 3;
 const PANEL_MAX_ROWS = 14;
 
 type SubagentMode = "clean" | "fork";
@@ -65,6 +73,7 @@ export type SubagentRecord = {
   status: SubagentStatus;
   parent_name: string;
   parent_session_id: string;
+  depth?: number;
   cwd: string;
   model?: string;
   thinking?: string;
@@ -87,6 +96,7 @@ export type SubagentRecord = {
   idle_woke_for?: string;
   exit_woke_at?: string;
   closed_at?: string;
+  subtree_closed_at?: string;
   child_session_id?: string;
   child_session_file?: string;
 };
@@ -94,6 +104,19 @@ export type SubagentRecord = {
 const now = () => new Date().toISOString();
 const idleMs = () => positiveEnv("PI_SUBAGENT_IDLE_MS", DEFAULT_IDLE_MS);
 const watchMs = () => Math.max(250, positiveEnv("PI_SUBAGENT_WATCH_MS", DEFAULT_WATCH_MS));
+const maxDepth = () => Math.max(1, Math.floor(positiveEnv("PI_SUBAGENT_MAX_DEPTH", DEFAULT_MAX_DEPTH)));
+/** Root session is depth 0; old child records without depth are treated as depth 1. */
+export function currentDepth(): number {
+  const raw = process.env.PI_SUBAGENT_DEPTH;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  }
+  return process.env.PI_SUBAGENT_RECORD?.trim() ? 1 : 0;
+}
+export function recordDepth(record: Pick<SubagentRecord, "depth">): number {
+  return typeof record.depth === "number" && Number.isFinite(record.depth) ? record.depth : 1;
+}
 function positiveEnv(name: string, fallback: number): number {
   const parsed = Number(process.env[name]);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -233,15 +256,23 @@ export function buildPrompt(options: {
   name: string;
   mode: SubagentMode;
   task: string;
+  depth?: number;
+  maxDepth?: number;
 }): string {
   const { parentName, parentSessionId, name, mode, task } = options;
+  const depth = options.depth ?? 1;
+  const limit = options.maxDepth ?? maxDepth();
+  const spawnLine =
+    depth >= limit
+      ? `You are at the subagent depth limit (${depth}/${limit}); do not start further subagents.`
+      : `You are at subagent depth ${depth}/${limit}; if the task genuinely splits you may start your own subagents with the subagent tool (max depth ${limit}), but finish or cancel them before you report done.`;
   return [
-    `You are a subagent of Pi session "${parentName}" (session id ${parentSessionId}).`,
+    `You are a subagent of Pi session "${parentName}" (session id ${parentSessionId}) at depth ${depth}/${limit}.`,
     `Your team-room name is "${name}". Mode: ${mode}${mode === "fork" ? " (this session was forked from the parent's history; the task below is new work for you)" : " (fresh context)"}.`,
     `You have the parent's working directory, model, thinking level, tools and AGENTS.md.`,
     `You may contact the parent at any time with the team_room tool: action=ask, agent="${parentName}". The parent can contact you by your name "${name}".`,
-    `When you finish, send the parent a concise result with team_room action=ask agent="${parentName}" text="DONE: <summary>", then call the subagent tool with action="done" and summary="<summary>" so the parent's watchdog records that you are finished; that call also shuts this subagent down and removes its tmux pane, so do not linger. If blocked, send "BLOCKED: <why>" and call subagent action="done" with the same summary.`,
-    `Do not start further subagents.`,
+    `When you finish, send the parent a concise result with team_room action=ask agent="${parentName}" text="DONE: <summary>", then call the subagent tool with action="done" and summary="<summary>" (no subagent field — that reports your own completion) so the parent's watchdog records that you are finished; that call also shuts this subagent down and removes its tmux pane, so do not linger. If blocked, send "BLOCKED: <why>" and call subagent action="done" with the same summary.`,
+    spawnLine,
     ``,
     `Task:`,
     task,
@@ -431,6 +462,28 @@ function alive(record: SubagentRecord): boolean {
   return false;
 }
 
+/** Cancel and close a session's recorded children and all of their descendants. */
+function closeSubtree(cwd: string, sessionId: string, reason: string): void {
+  for (const child of loadRecords(cwd, sessionId)) {
+    const wasActive = child.status === "starting" || child.status === "running";
+    if (child.subtree_closed_at && !wasActive) continue;
+    const childFile = recordPath(cwd, sessionId, child.id);
+    if (wasActive) closeRunner(child);
+    updateRecord(childFile, (record) => {
+      if (record.status === "starting" || record.status === "running") {
+        record.status = "cancelled";
+        record.cancelled_at = now();
+        record.failure = reason;
+        record.last_activity_at = now();
+        record.last_activity = "cancelled";
+      }
+      if (!record.closed_at) record.closed_at = now();
+      record.subtree_closed_at = now();
+    });
+    if (child.child_session_id) closeSubtree(cwd, child.child_session_id, reason);
+  }
+}
+
 function closeRunner(record: SubagentRecord): boolean {
   let closed = false;
   if (record.runner === "tmux" && record.tmux_pane) {
@@ -499,6 +552,7 @@ export function checkSubagents(api: ExtensionAPI, cwd: string, sessionId: string
         }
         if (closed) actions.push(`closed:${snapshot.id}`);
       }
+      if (snapshot.child_session_id) closeSubtree(cwd, snapshot.child_session_id, "parent runner closed");
       continue;
     }
     if (snapshot.status !== "starting" && snapshot.status !== "running") continue;
@@ -633,7 +687,7 @@ function buildSubagentBox(records: SubagentRecord[], theme: PanelTheme, expanded
       [
         rail,
         statusMark(theme, record.status),
-        theme.fg("muted", record.id),
+        theme.fg("muted", `${record.id} d${recordDepth(record)}/${maxDepth()}`),
         theme.fg("text", truncate(record.name, 44)),
         modeText,
         status,
@@ -657,7 +711,7 @@ function subagentLines(records: SubagentRecord[], expanded: boolean): string[] {
   lines.push(`${records.length ? shortCounts(records) : "no subagents"}`);
   if (expanded) {
     for (const record of records) {
-      lines.push(`${record.id} ${record.name} [${record.mode}] ${record.status} idle=${ageText(idleAge(record))}`);
+      lines.push(`${record.id} ${record.name} [${record.mode}] depth=${recordDepth(record)}/${maxDepth()} ${record.status} idle=${ageText(idleAge(record))}`);
       if (record.result || record.task) lines.push(`  ${truncate(record.result || record.task, 180)}`);
       if (record.failure) lines.push(`  failed: ${record.failure}`);
     }
@@ -795,7 +849,7 @@ export default function activate(pi: ExtensionAPI) {
   let childShutdownScheduled = false;
 
   const paint = (ctx: any) => {
-    if (!ctx.hasUI || isChildSession()) return;
+    if (!ctx.hasUI) return;
     const records = loadRecords(ctx.cwd, sid(ctx));
     panel.data = records;
     if (!records.length && !panelVisible) {
@@ -840,7 +894,6 @@ export default function activate(pi: ExtensionAPI) {
     watchTimer = undefined;
   };
   const startWatch = (ctx: any) => {
-    if (isChildSession()) return;
     stopWatch();
     const tick = () => {
       try {
@@ -871,18 +924,18 @@ export default function activate(pi: ExtensionAPI) {
           record.child_session_file = ctx.sessionManager.getSessionFile?.();
         });
       }
-      return;
     }
+    // Nested subagents need their own watchdog too, so the child session watches its own children.
     startWatch(ctx);
   });
   pi.on("turn_start", () => touch("turn started"));
   pi.on("tool_call", (event: any) => touch(`tool ${String(event?.toolName ?? event?.name ?? "call")}`));
   pi.on("turn_end", () => touch("turn ended"));
   pi.on("agent_settled", () => touch("agent settled"));
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx: any) => {
     if (isChildSession()) {
       touch("session shutdown");
-      return;
+      if (ctx?.cwd && ctx?.sessionManager) closeSubtree(ctx.cwd, sid(ctx), "parent subagent shut down");
     }
     stopWatch();
     closePanelOverlay(panel);
@@ -917,7 +970,7 @@ export default function activate(pi: ExtensionAPI) {
     name: "subagent",
     label: "Subagent",
     description:
-      "Spawn and manage child Pi sessions for a task. mode=clean starts fresh context; mode=fork forks this session's history. Children inherit this session's cwd, model, thinking level and tools, get the implicit --name <parent>-<mode>-subagent-<n>, run as tmux columns when inside tmux (otherwise detached background processes), and talk to the parent over team_room under that name. The child reports DONE over team_room then calls action=done, which also shuts the child down and closes its pane; a parent action=done also closes the runner. The parent is woken after 10m idle without done or if a child exits without reporting; the watchdog also closes runners left behind by done/cancelled/failed records. Actions: start (task, mode), list, show (subagent), cancel (subagent), done (subagent, summary; also the child's self-report action).",
+      "Spawn and manage child Pi sessions for a task. mode=clean starts fresh context; mode=fork forks this session's history. Children inherit this session's cwd, model, thinking level and tools, get the implicit --name <parent>-<mode>-subagent-<n>, run as tmux columns when inside tmux (otherwise detached background processes), and talk to the parent over team_room under that name. Subagents may nest up to PI_SUBAGENT_MAX_DEPTH (default 3): a child at depth < max can start its own children; depth is on every record and shown in list/show/panel. The child reports DONE over team_room then calls action=done (with no subagent field for itself), which also shuts the child down and closes its pane; a parent action=done with subagent also closes the runner. The parent is woken after 10m idle without done or if a child exits without reporting; the watchdog also closes runners left behind by done/cancelled/failed records. Actions: start (task, mode), list, show (subagent), cancel (subagent), done (subagent, summary; also the child's self-report action).",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("start"), Type.Literal("list"), Type.Literal("show"), Type.Literal("cancel"), Type.Literal("done")]),
       task: Type.Optional(Type.String({ description: "Task brief for action=start" })),
@@ -927,19 +980,16 @@ export default function activate(pi: ExtensionAPI) {
     }),
     async execute(_callId, params: any, _signal, _update, ctx: any) {
       const path = childEnv();
-      if (path) {
-        // Child sessions only self-report completion. Starting a subagent from a subagent is refused on purpose:
-        // recursive spawning without a human watching is a good way to fill a tmux window and a budget.
-        if (params.action !== "done") {
-          return {
-            content: [{ type: "text", text: "Subagents may only call subagent action=\"done\" to report completion." }],
-            details: { error: "not-allowed" },
-          };
-        }
-        if (!existsSync(path)) {
+      const selfReport = Boolean(path) && params.action === "done" && !String(params.subagent ?? "").trim();
+      if (selfReport) {
+        // A child's action=done without a subagent field reports its own completion; other actions (including
+        // managing its own nested children with a subagent field) run through the same parent-side paths below.
+        if (!path || !existsSync(path)) {
           return { content: [{ type: "text", text: "This subagent's record is missing." }], details: { error: "not-found" } };
         }
         const summary = String(params.summary ?? "").slice(0, MAX_RESULT);
+        // A child reporting done must not leave its own nested children running without a parent.
+        if (ctx?.cwd && ctx?.sessionManager) closeSubtree(ctx.cwd, sid(ctx), "parent subagent finished");
         const updated = markDone(path, summary);
         // Let the tool result reach the transcript/parent, then exit gracefully so the launcher writes its
         // exit code and the tmux pane closes instead of leaving an idle child Pi behind.
@@ -973,12 +1023,17 @@ export default function activate(pi: ExtensionAPI) {
         const lines = records.length
           ? records.map(
               (r) =>
-                `${r.id} ${r.name} [${r.mode}] ${r.status} · idle ${ageText(idleAge(r))}${r.result ? ` · ${truncate(r.result, 60)}` : r.failure ? ` · ${r.failure}` : ""}`,
+                `${r.id} ${r.name} [${r.mode}] depth=${recordDepth(r)}/${maxDepth()} ${r.status} · idle ${ageText(idleAge(r))}${r.result ? ` · ${truncate(r.result, 60)}` : r.failure ? ` · ${r.failure}` : ""}`,
             )
           : ["No subagents for this session."];
         return {
           content: [{ type: "text", text: lines.join("\n") }],
-          details: { count: records.length, subagents: records.map((r) => ({ id: r.id, name: r.name, mode: r.mode, status: r.status })) },
+          details: {
+            count: records.length,
+            depth: currentDepth(),
+            maxDepth: maxDepth(),
+            subagents: records.map((r) => ({ id: r.id, name: r.name, mode: r.mode, depth: recordDepth(r), status: r.status })),
+          },
         };
       }
 
@@ -989,7 +1044,7 @@ export default function activate(pi: ExtensionAPI) {
         }
         const text = [
           `${record.id} ${record.name} [${record.mode}] ${record.status}`,
-          `parent: ${record.parent_name} · runner: ${record.runner}${record.tmux_pane ? ` · pane ${record.tmux_pane}` : record.pid ? ` · pid ${record.pid}` : ""}`,
+          `parent: ${record.parent_name} (depth ${recordDepth(record)}/${maxDepth()}) · runner: ${record.runner}${record.tmux_pane ? ` · pane ${record.tmux_pane}` : record.pid ? ` · pid ${record.pid}` : ""}`,
           `model: ${record.model ?? "(default)"}${record.thinking ? ` · thinking ${record.thinking}` : ""}`,
           `started: ${record.started_at} · last activity: ${record.last_activity ?? "none"} (${ageText(idleAge(record))} ago)`,
           ...(record.done_at ? [`done: ${record.done_at}`] : []),
@@ -1017,6 +1072,7 @@ export default function activate(pi: ExtensionAPI) {
             if (!r.closed_at) r.closed_at = now();
           });
         }
+        if (record.child_session_id) closeSubtree(ctx.cwd, record.child_session_id, "parent marked done");
         paint(ctx);
         return {
           content: [{ type: "text", text: `Marked ${record.id} (${record.name}) done${closed ? " and closed its runner" : ""}.` }],
@@ -1031,6 +1087,7 @@ export default function activate(pi: ExtensionAPI) {
         }
         const active = record.status === "starting" || record.status === "running";
         closeRunner(record);
+        if (record.child_session_id) closeSubtree(ctx.cwd, record.child_session_id, "parent cancelled");
         const updated = updateRecord(recordPath(ctx.cwd, sessionId, record.id), (r) => {
           if (active && (r.status === "starting" || r.status === "running")) {
             r.status = "cancelled";
@@ -1067,6 +1124,20 @@ export default function activate(pi: ExtensionAPI) {
           details: { error: "task-too-long" },
         };
       }
+      const depth = currentDepth();
+      const limit = maxDepth();
+      if (depth >= limit) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Cannot start a subagent at depth ${depth}/${limit}: the nested-subagent limit is ${limit}. Finish this task or report blocked.`,
+            },
+          ],
+          details: { error: "depth-limit", depth, maxDepth: limit },
+        };
+      }
+      const childDepth = depth + 1;
       const mode: SubagentMode = params.mode === "fork" ? "fork" : "clean";
       const sessionFile = ctx.sessionManager.getSessionFile?.();
       if (mode === "fork" && !sessionFile) {
@@ -1084,7 +1155,7 @@ export default function activate(pi: ExtensionAPI) {
       const id = `sub-${index}`;
       const model = modelSpec(ctx);
       const thinking = thinkingSpec(pi, ctx);
-      const prompt = buildPrompt({ parentName, parentSessionId: sessionId, name, mode, task });
+      const prompt = buildPrompt({ parentName, parentSessionId: sessionId, name, mode, task, depth: childDepth, maxDepth: limit });
       const args = buildPiArgs({ mode, sessionFile, name, model, thinking, prompt });
       const directory = dirOf(ctx.cwd, sessionId);
       mkdirSync(directory, { recursive: true });
@@ -1098,6 +1169,7 @@ export default function activate(pi: ExtensionAPI) {
         PI_SUBAGENT_PARENT: parentName,
         PI_SUBAGENT_PARENT_SESSION_ID: sessionId,
         PI_SUBAGENT_RECORD: recordFile,
+        PI_SUBAGENT_DEPTH: String(childDepth),
       };
       const runner: Runner = tmuxAvailable() && process.env.TMUX && process.env.TMUX_PANE ? "tmux" : "process";
       const envFile = runner === "tmux" ? join(directory, `env-${id}.sh`) : undefined;
@@ -1113,6 +1185,7 @@ export default function activate(pi: ExtensionAPI) {
         status: "starting",
         parent_name: parentName,
         parent_session_id: sessionId,
+        depth: childDepth,
         cwd: ctx.cwd,
         model: model.provider && model.id ? `${model.provider}/${model.id}` : undefined,
         thinking,
@@ -1155,14 +1228,14 @@ export default function activate(pi: ExtensionAPI) {
           ? `tmux pane ${launched.pane ?? "?"}`
           : `background pid ${launched.pid ?? "?"} (log ${logPath})`;
       const lines = [
-        `Started ${id} ${name} (${mode}, model ${initial.model ?? "session default"}) in ${where}.`,
+        `Started ${id} ${name} (${mode}, depth ${childDepth}/${limit}, model ${initial.model ?? "session default"}) in ${where}.`,
         `Talk to it with team_room action="ask" agent="${name}"; it will report DONE back to "${parentName}".`,
         `The watchdog wakes this session after ${Math.round(idleMs() / 60_000)}m idle without done, or immediately if it dies.`,
         ...(launched.warning ? [`Note: ${launched.warning}.`] : []),
       ];
       return {
         content: [{ type: "text", text: lines.join("\n") }],
-        details: { id, name, mode, runner: launched.runner, pane: launched.pane, pid: launched.pid, status: updated?.status ?? "starting" },
+        details: { id, name, mode, depth: childDepth, maxDepth: limit, runner: launched.runner, pane: launched.pane, pid: launched.pid, status: updated?.status ?? "starting" },
       };
     },
   });

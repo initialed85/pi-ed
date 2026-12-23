@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -43,6 +43,10 @@ function readRecord(id: string): SubagentRecord {
   return JSON.parse(readFileSync(recordPath(id), "utf8")) as SubagentRecord;
 }
 
+function readAllRecords(sessionId: string): SubagentRecord[] {
+  return loadRecords(root, sessionId);
+}
+
 function setup(overrides: any = {}) {
   const pi = createFakePi();
   pi.setSessionName("ed");
@@ -84,12 +88,19 @@ beforeEach(() => {
   fakePiScript("sleep 30");
   process.env.PI_SUBAGENT_NO_TMUX = "1";
   delete process.env.PI_SUBAGENT_RECORD;
+  delete process.env.PI_SUBAGENT_DEPTH;
+  delete process.env.PI_SUBAGENT_MAX_DEPTH;
 });
 
 afterEach(() => {
   try {
-    for (const name of ["sub-1", "sub-2", "sub-3"]) {
-      if (existsSync(recordPath(name))) killIfAlive(readRecord(name).pid);
+    const base = join(root, ".pi", "subagents");
+    for (const dir of readdirSync(base)) {
+      for (const file of readdirSync(join(base, dir))) {
+        if (!/^sub-\d+\.json$/.test(file)) continue;
+        const record = JSON.parse(readFileSync(join(base, dir, file), "utf8")) as SubagentRecord;
+        killIfAlive(record.pid);
+      }
     }
   } catch { /* best effort */ }
   rmSync(root, { recursive: true, force: true });
@@ -256,13 +267,89 @@ exit 0
     expect(readFileSync(tmuxLog, "utf8")).toContain("kill-pane -t %9");
   });
 
-  it("does not let a child start another subagent", async () => {
+  it("allows nested subagents up to depth 3, exposes the depth, and refuses one level deeper", async () => {
     const { pi, context } = setup();
-    await callTool(pi, "subagent", { action: "start", task: "parent work" }, context);
+    const rootStart: any = await callTool(pi, "subagent", { action: "start", task: "parent work" }, context);
+    expect(rootStart.details).toMatchObject({ depth: 1, maxDepth: 3 });
+    expect(readRecord("sub-1").depth).toBe(1);
+
+    // Act as sub-1 (depth 1) in its own session and start a depth-2 child.
     process.env.PI_SUBAGENT_RECORD = recordPath("sub-1");
-    const nested: any = await callTool(pi, "subagent", { action: "start", task: "nested" }, context);
-    expect(nested.details.error).toBe("not-allowed");
-    expect(loadRecords(root, SID)).toHaveLength(1);
+    process.env.PI_SUBAGENT_DEPTH = "1";
+    const childContext = createContext({
+      cwd: root,
+      sessionId: "child-sess-1",
+      sessionName: "ed-clean-subagent-1",
+      model: { provider: "rooter", id: "auto", maxTokens: 131000 },
+    }).context;
+    const nested: any = await callTool(pi, "subagent", { action: "start", task: "nested work" }, childContext);
+    expect(nested.details).toMatchObject({ id: "sub-1", depth: 2, maxDepth: 3 });
+    expect(nested.content[0].text).toContain("depth 2/3");
+    const childRecords = loadRecords(root, "child-sess-1");
+    expect(childRecords).toHaveLength(1);
+    expect(childRecords[0]).toMatchObject({ depth: 2, parent_session_id: "child-sess-1" });
+    expect(readFileSync(childRecords[0].script, "utf8")).toContain("PI_SUBAGENT_DEPTH='2'");
+
+    // The child can list/show its own nested subagent, with depth visible.
+    const listed: any = await callTool(pi, "subagent", { action: "list" }, childContext);
+    expect(listed.content[0].text).toContain("depth=2/3");
+    expect(listed.details.subagents[0].depth).toBe(2);
+    const shown: any = await callTool(pi, "subagent", { action: "show", subagent: "sub-1" }, childContext);
+    expect(shown.content[0].text).toContain("depth 2/3");
+
+    // Depth 2 starts depth 3, which is allowed; depth 3 cannot start a depth-4 child.
+    process.env.PI_SUBAGENT_RECORD = join(root, ".pi", "subagents", "child-sess-1", "sub-1.json");
+    process.env.PI_SUBAGENT_DEPTH = "2";
+    const grandContext = createContext({
+      cwd: root,
+      sessionId: "grand-sess-1",
+      sessionName: "ed-clean-subagent-1-clean-subagent-1",
+      model: { provider: "rooter", id: "auto", maxTokens: 131000 },
+    }).context;
+    const deepest: any = await callTool(pi, "subagent", { action: "start", task: "deepest work" }, grandContext);
+    expect(deepest.details).toMatchObject({ id: "sub-1", depth: 3, maxDepth: 3 });
+    expect(loadRecords(root, "grand-sess-1")[0].depth).toBe(3);
+
+    process.env.PI_SUBAGENT_RECORD = join(root, ".pi", "subagents", "grand-sess-1", "sub-1.json");
+    process.env.PI_SUBAGENT_DEPTH = "3";
+    const refused: any = await callTool(pi, "subagent", { action: "start", task: "too deep" }, grandContext);
+    expect(refused.details).toEqual({ error: "depth-limit", depth: 3, maxDepth: 3 });
+    expect(refused.content[0].text).toContain("depth 3/3");
+    expect(loadRecords(root, "grand-sess-1")).toHaveLength(1);
+
+    // Link the fake sessions' child ids as the real child extensions would on session_start.
+    const rootChild = readRecord("sub-1");
+    rootChild.child_session_id = "child-sess-1";
+    writeFileSync(recordPath("sub-1"), JSON.stringify(rootChild));
+    const nestedChild = loadRecords(root, "child-sess-1")[0];
+    nestedChild.child_session_id = "grand-sess-1";
+    writeFileSync(join(root, ".pi", "subagents", "child-sess-1", "sub-1.json"), JSON.stringify(nestedChild));
+    const grandChild = loadRecords(root, "grand-sess-1")[0];
+    grandChild.child_session_id = "great-sess-1";
+    writeFileSync(join(root, ".pi", "subagents", "grand-sess-1", "sub-1.json"), JSON.stringify(grandChild));
+
+    // A child still self-reports with action=done and no subagent field, even when it has children; that
+    // shuts the child down and cancels its active descendants.
+    process.env.PI_SUBAGENT_RECORD = recordPath("sub-1");
+    process.env.PI_SUBAGENT_DEPTH = "1";
+    const selfDone: any = await callTool(pi, "subagent", { action: "done", summary: "finished nested work" }, childContext);
+    expect(selfDone.details).toMatchObject({ id: "sub-1", status: "done" });
+    expect(readRecord("sub-1").status).toBe("done");
+    expect(readAllRecords("child-sess-1")[0]).toMatchObject({ status: "cancelled", failure: "parent subagent finished" });
+    expect(readAllRecords("grand-sess-1")[0]).toMatchObject({ status: "cancelled", failure: "parent subagent finished" });
+    for (const session of ["child-sess-1", "grand-sess-1"]) {
+      const pid = readAllRecords(session)[0].pid;
+      if (pid) {
+        await waitFor(() => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        });
+      }
+    }
   });
 });
 

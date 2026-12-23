@@ -51,8 +51,16 @@ laid out `even-horizontal`, so subagents line up as adjacent full-height columns
 visible. A tmux pane inherits the tmux server's environment rather than this process's, so the parent environment is
 snapshotted to a mode-0600 file in the subagent's state directory for the launcher to source and delete (never put on
 the tmux command line where `ps` can read it). Outside tmux, or if a tmux split refuses, the child is a detached background
-process with stdout/stderr in a log file under `.pi/subagents/<session-id>/`. Subagents cannot start further
-subagents.
+process with stdout/stderr in a log file under `.pi/subagents/<session-id>/`.
+
+**Subagents can nest, up to depth 3 by default.** The root session is depth 0; its children are depth 1, their
+children depth 2, and so on. Each child carries `PI_SUBAGENT_DEPTH` in its environment (overridable limit:
+`PI_SUBAGENT_MAX_DEPTH`, default 3); records store `depth`, and `subagent action: "list" | "show"`, the panel
+(`d2/3`) and `/subagents` all display it. A child at depth < 3 can start its own children through the same tool
+and gets its own watchdog and panel; a child at depth 3 gets a `depth-limit` refusal instead of spawning a
+fourth layer. `action: "done"` with no `subagent` field reports the child's own completion; with a `subagent`
+field it manages that child like any parent. Completing or cancelling a child (or its session shutting down)
+recursively cancels its active descendants and closes their runners, so a nested tree cannot outlive its root.
 
 The parent-side watchdog ticks while the session lives. The child extension stamps `last_activity_at` on its own
 turn/tool/agent-settled events (never from the team-room heartbeat, so an idle child stays idle while its session is
