@@ -996,4 +996,18 @@ describe("the deterministic guard", () => {
     const listed = toolJson(await callTool(pi, "schedule_jobs", { action: "list" }, context));
     expect(listed.jobs[0].guard).toBe("gh issue view 333 --json comments");
   });
+
+  it("times out a hung guard without waking the model or recording a baseline", async () => {
+    await boot({ at: "2026-11-05T09:00:00Z", session: "home-ops" });
+    process.env.SCHEDULE_GUARD_TIMEOUT_MS = "80";
+    try {
+      await command("every", "1m --guard \"sleep 2\" watch the slow issue");
+      await advance(65_000);
+      expect(pi.sentMessages).toHaveLength(0);
+      expect(records(box.events).at(-1)).toMatchObject({ op: "skipped", reason: expect.stringContaining("guard timed out after 80ms") });
+      expect(existsSync(path.join(box.state, "guards", "watch-the-slow-issue.json"))).toBe(false);
+    } finally {
+      delete process.env.SCHEDULE_GUARD_TIMEOUT_MS;
+    }
+  });
 });

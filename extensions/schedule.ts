@@ -80,7 +80,7 @@
  * is noticed within one tick of being due even with catch-up off.
  *
  * A per-job `guard` (`--guard <shell>`, `guard` in schedule.json or the tool) is a deterministic gate that
- * runs in the repository cwd before the model is woken. The shell command must exit 0; its stdout is
+ * runs in the session's working directory before the model is woken. The shell command must exit 0; its stdout is
  * hashed, and the first successful poll only records the baseline. Later polls skip without waking the
  * model while that digest is unchanged; when it changes, the occurrence fires with the new output appended
  * to the prompt and the digest becomes the new baseline. A non-zero exit, timeout or spawn failure skips
@@ -129,6 +129,10 @@ const MAX_PROMPT_IN_ENTRY = 160;
 const GUARD_TIMEOUT_MS = 20_000;
 const GUARD_MAX_BUFFER = 1024 * 1024;
 const MAX_GUARD_OUTPUT = 4000;
+function guardTimeoutMs(): number {
+  const parsed = Number(process.env.SCHEDULE_GUARD_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : GUARD_TIMEOUT_MS;
+}
 
 const UNITS: Record<string, number> = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
@@ -1647,33 +1651,36 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function writeGuardState(job: Job, state: GuardState): void {
+  function writeGuardState(job: Job, state: GuardState): boolean {
     try {
       mkdirSync(guardsPath, { recursive: true });
       const target = guardStatePath(job);
       const temp = `${target}.${process.pid}.tmp`;
       writeFileSync(temp, JSON.stringify(state, null, 2));
       renameSync(temp, target);
+      return true;
     } catch {
-      // A guard baseline is runtime state; failing to persist it degrades to re-baselining (or one
-      // repeated wake after a send), which is better than crashing the tick.
+      // Callers decide whether a failed baseline write is fatal; a changed occurrence refuses to wake
+      // the model rather than promising a transition it cannot remember next poll.
+      return false;
     }
   }
 
   function runGuard(job: Job, cwd: string): { ok: true; output: string; digest: string } | { ok: false; why: string } {
     const command = job.guard ?? "";
+    const timeout = guardTimeoutMs();
     const shell = existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
     const result = spawnSync(shell, ["-c", command], {
       cwd,
       env: process.env,
       encoding: "utf8",
-      timeout: GUARD_TIMEOUT_MS,
+      timeout,
       maxBuffer: GUARD_MAX_BUFFER,
       killSignal: "SIGKILL",
     });
     if (result.error) {
       const code = (result.error as NodeJS.ErrnoException).code;
-      if (code === "ETIMEDOUT") return { ok: false, why: `guard timed out after ${GUARD_TIMEOUT_MS}ms` };
+      if (code === "ETIMEDOUT") return { ok: false, why: `guard timed out after ${timeout}ms` };
       return { ok: false, why: `guard could not run: ${result.error.message}` };
     }
     if (result.signal) return { ok: false, why: `guard killed by ${result.signal}` };
@@ -1756,7 +1763,7 @@ export default function (pi: ExtensionAPI) {
     // touching the baseline so a transient `gh`/network error cannot trigger a spurious run.
     let guardNote = "";
     let guardDetails: { command: string; digest: string; previousDigest: string; output: string } | undefined;
-    let pendingGuardState: GuardState | undefined;
+    let guardStateBeforeFire: GuardState | undefined;
     if (job.guard && !options.force) {
       const check = runGuard(job, ctx.cwd);
       if (!check.ok) return { ran: false, why: check.why };
@@ -1773,13 +1780,20 @@ export default function (pi: ExtensionAPI) {
       const output = clipGuardOutput(check.output);
       guardNote = `\n\n(guard: state changed since the last poll — command \`${job.guard}\`; current output:\n${output}\n)`;
       guardDetails = { command: job.guard, digest: check.digest, previousDigest: state.digest, output };
-      pendingGuardState = {
+      const nextGuardState: GuardState = {
         command: job.guard,
         digest: check.digest,
         baselineAt: state.baselineAt || state.checkedAt || now,
         checkedAt: now,
         changedAt: now,
       };
+      // Persist the new baseline BEFORE waking the model: if we cannot remember the change, waking
+      // would repeat on every poll. A send failure below restores the old baseline so the change is
+      // retried on the next occurrence instead of being lost.
+      if (!writeGuardState(job, nextGuardState)) {
+        return { ran: false, why: `guard state could not be written in ${guardsPath}` };
+      }
+      guardStateBeforeFire = state;
     }
 
     // The agent gets told which runbook this is, and whether it is the scheduled event or a rehearsal.
@@ -1804,11 +1818,14 @@ export default function (pi: ExtensionAPI) {
         { triggerTurn: job.deliverAs !== "nextTurn", deliverAs: job.deliverAs },
       );
     } catch (error) {
+      let restoreNote = "";
+      if (guardStateBeforeFire && !writeGuardState(job, guardStateBeforeFire)) {
+        restoreNote = `; guard baseline restore also failed in ${guardsPath}`;
+      }
       releaseLease(job, instant);
-      return { ran: false, why: `sendMessage failed: ${error instanceof Error ? error.message : String(error)}` };
+      return { ran: false, why: `sendMessage failed: ${error instanceof Error ? error.message : String(error)}${restoreNote}` };
     }
 
-    if (pendingGuardState) writeGuardState(job, pendingGuardState);
     recordFired(job, key, instant, options.note ?? (options.force ? "manual run" : "scheduled"));
     // A scheduled fire is the end of a `once` job: the wall-clock instant it promised has happened, and a
     // one-shot that quietly survives its own firing would fire again for a session that restarted.
@@ -2356,7 +2373,7 @@ export default function (pi: ExtensionAPI) {
       at: Type.Optional(Type.String({ description: "When, in the shapes /at accepts: `in 20m`, `2am perth`, `every day at 2am perth`, `every 6h`, `2026-11-06T02:00`, or a five-field cron such as `0 2 * * *`. A leading `cron` keyword is also accepted, so a string copied out of `list` can be handed straight back to `add`." })),
       cron: Type.Optional(Type.String({ description: "Cron expression such as `0 2 * * *`, alternative to `at`" })),
       prompt: Type.Optional(Type.String({ description: "Text to inject when the job fires. Self-contained: a scheduled run has no conversation context." })),
-      guard: Type.Optional(Type.String({ description: "Deterministic shell gate checked before waking the model (runs in the repo cwd, exit 0 required, 20s timeout). Its stdout is hashed: the first successful poll records the baseline and does not wake the model; later polls wake it only when the stdout changes, and the changed output is appended to the prompt. Failures/timeouts never wake it. Omit or use /schedule run <id> to force a run." })),
+      guard: Type.Optional(Type.String({ description: "Deterministic shell gate checked before waking the model (runs in the session working directory, exit 0 required, 20s timeout). Its stdout is hashed: the first successful poll records the baseline and does not wake the model; later polls wake it only when the stdout changes, and the changed output is appended to the prompt. Failures/timeouts never wake it. Omit or use /schedule run <id> to force a run." })),
       tz: Type.Optional(Type.String({ description: "IANA zone the schedule is expressed in, for example Australia/Perth. Defaults to the machine zone." })),
       owner: Type.Optional(Type.String({ description: "Session-name pattern allowed to fire this job, for example home-ops or home-*. Defaults to this session's name when it has one; '*' means any session." })),
       note: Type.Optional(Type.String({ description: "Context shown with the prompt: which runbook to read, which checkout to act on." })),

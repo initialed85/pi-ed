@@ -916,7 +916,7 @@ its tick was mid-flight, while a cluster that was down for a week does not run a
 at boot. `--catchup <duration>`, `--catchup none`, `--catchup always`.
 
 **A deterministic guard keeps a poll from waking the model.** A per-job `--guard <shell command>` (or
-`guard` in `.pi/schedule.json` / `schedule_jobs`) runs in the repository cwd before the model is woken.
+`guard` in `.pi/schedule.json` / `schedule_jobs`) runs in the session's working directory before the model is woken.
 The command exits non-zero on failure and writes its current state to stdout. The first successful poll
 records the SHA-256 of stdout as the baseline and does **not** wake the model; later polls with the same
 stdout are recorded as skipped and still do not wake it. Only when stdout changes does the job fire — with
@@ -1002,7 +1002,7 @@ scheduled prompt starting a turn in an idle session, because that is exactly wha
 schedules are colliding with live work. If a flag is added to `applyFlags`, it goes in the tool schema and the
 `add` path in the same change.
 | State | `.pi/schedule.json` (committed) · `.pi/schedule/jobs.jsonl` · `.pi/schedule/events.jsonl` · `.pi/schedule/locks/<job>/<occurrence>.lock` · `.pi/schedule/guards/<job>.json` |
-| Knobs | `DEFAULT_TICK_MS` (20000), `DEFAULT_CATCHUP_MS` (3h), `CATCHUP_PERIOD_CAP_MS` (24h), `LOCK_PRUNE_MS` (30d), `CRON_SEARCH_DAYS` (800), `TEAM_STALE_MS` (90000, pi-team-room's own window), `GUARD_TIMEOUT_MS` (20000) |
+| Knobs | `DEFAULT_TICK_MS` (20000), `DEFAULT_CATCHUP_MS` (3h), `CATCHUP_PERIOD_CAP_MS` (24h), `LOCK_PRUNE_MS` (30d), `CRON_SEARCH_DAYS` (800), `TEAM_STALE_MS` (90000, pi-team-room's own window), `GUARD_TIMEOUT_MS` (20000, overridable with `SCHEDULE_GUARD_TIMEOUT_MS`) |
 
 ### `auto-resume.ts` — `/auto-resume`: a resumed session knows where it stopped
 
