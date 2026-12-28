@@ -95,8 +95,10 @@ export default function activate(api: ExtensionAPI): void {
     const host: Host = {
       notify: (job) => {
         // This host's ctx/api belong to the currently active session; if it was invalidated without a shutdown event
-        // (or during teardown), never let a completion handler escape as an uncaught exception.
-        try { paint(ctx); wake(api, job); } catch { /* job record is already saved; nothing useful to wake */ }
+        // (or during teardown), never let a completion handler escape as an uncaught exception. Paint and wake are
+        // separated so a UI-only failure (e.g. stale ctx on the widget call) cannot swallow the wake itself.
+        try { paint(ctx); } catch { /* the widget is cosmetic; the job record is already saved */ }
+        try { wake(api, job); } catch { /* wake is best-effort too, but on its own */ }
       },
     };
     SHARED.hosts.set(key, host);

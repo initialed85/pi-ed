@@ -44,6 +44,15 @@ describe("background jobs", () => {
     await waitFor(() => pi.sentUserMessages.find((message) => String((message as { content?: unknown }).content).includes("Background job")));
   });
 
+  it("wakes even if painting the widget throws", async () => {
+    const { pi, context, ui } = await setup();
+    const tool = pi.tools.get("background")!;
+    const result = await tool.execute!("call-1", { action: "start", command: "sleep 0.15; printf 'ui-broken'" }, undefined, undefined, context as any);
+    expect((result.details as { error?: string }).error).toBeUndefined();
+    (ui as any).setWidget = () => { throw new Error("stale ctx"); };
+    await waitFor(() => pi.sentUserMessages.find((message) => String((message as { content?: unknown }).content).includes("ui-broken")));
+  });
+
   it("keeps the list bounded no matter how much output the jobs hold", async () => {
     // The failure this exists for: 2026-12-10 on rooter, `list` returned every job with its full command and output,
     // 1.06-1.11 MB per call, ~280k tokens - twice the window - seventeen times in five minutes, with 60 compactions
